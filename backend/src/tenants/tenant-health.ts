@@ -1,4 +1,4 @@
-import { type AttentionProvenance, accessProvenance, collectorAttentionProvenance, limitedEvidenceProvenance, tenantFindingProvenance } from './attention-provenance.js'
+import { type AttentionProvenance, accessProvenance, auditEvidenceLimitationProvenance, collectorAttentionProvenance, limitedEvidenceProvenance, tenantFindingProvenance } from './attention-provenance.js'
 import { sanitizeHealthMessage } from './sanitize-health-message.js'
 import { classifyEvidence, isKnownMicrosoftSystemEvent, PRIMARY_CHANGE_CLASSIFICATIONS } from '../changes/change-classification.js'
 import type { PilotEvidenceProjection } from './collection-readiness.js'
@@ -224,6 +224,32 @@ function syncIssueLabel(resourceType: string) {
   return labels[resourceType] ?? `${resourceType.replaceAll('_', ' ').toLowerCase()} synchronization needs attention`
 }
 
+/**
+ * The single attention key for incomplete audit coverage.
+ *
+ * Deliberately NOT prefixed `audit-`: that prefix is the three-finding budget
+ * `input.auditEvents` is capped by, and a limitation must never consume a slot
+ * an observed finding could have used.
+ */
+export const AUDIT_COVERAGE_LIMITATION_KEY = 'evidence-audit-window'
+
+/**
+ * Fixed copy, selected by the reader's fixed reason vocabulary. No raw error,
+ * payload, statement text or count reaches it, and the fallback covers both a
+ * COMPLETE read that withheld a value and any reason added later.
+ */
+const AUDIT_COVERAGE_REASON_COPY: Readonly<Record<string, string>> = Object.freeze({
+  NOT_READ: "HawkView did not read this tenant's audit window for this evaluation, so no audit findings being listed is not evidence that none exist.",
+  READ_FAILED: "HawkView could not read this tenant's audit window for this evaluation, so no audit findings being listed is not evidence that none exist.",
+  TENANT_EVENT_CAP_REACHED: 'This tenant had more audit events in the window than one evaluation reads, so the older events were not examined.',
+  PAYLOAD_FIELD_OVERSIZE: 'Some audit event details were too large to transfer, so those events were not fully examined.',
+  PAYLOAD_BYTES_WITHHELD: "Some audit event details were withheld to stay inside this tenant's transfer limit, so those events were not fully examined.",
+  SCOPE_MISMATCH: 'HawkView refused audit evidence that did not match this tenant, so this window was not examined.',
+  ROW_VALIDATION_FAILED: 'HawkView refused audit evidence that did not have the expected shape, so this window was not examined.',
+})
+const AUDIT_COVERAGE_FALLBACK_COPY =
+  "HawkView does not have a complete audit window for this evaluation, so no audit findings being listed is not evidence that none exist."
+
 export function deriveTenantHealth(input: HealthInput & { microsoftRiskSummary?: MicrosoftRiskSummary }) {
   const now = input.now ?? new Date(); const attention: TenantAttention[] = []; const settingsUrl = `/tenants/${encodeURIComponent(input.tenantId)}/settings`
   // Audit coverage, resolved before any status is derived. CAPPED, UNREAD and
@@ -233,6 +259,31 @@ export function deriveTenantHealth(input: HealthInput & { microsoftRiskSummary?:
   const suppliedAuditEvidence = input.auditEvidence ?? unreadTenantAuditEvidence(now)
   const auditWindowUnknown = tenantAuditWindowUnknown(suppliedAuditEvidence)
   const auditEvidence: TenantAuditEvidenceSummary = { ...suppliedAuditEvidence, windowComplete: !auditWindowUnknown }
+  // Exactly one bounded limitation when the window is unknown, and none for a
+  // COMPLETE read with nothing withheld.
+  //
+  // It is held OUT of the `attention` array below and appended only to the
+  // RETURNED list. That is what keeps it from entering the finding counts, the
+  // recommendation total, the score penalty, the adverse precedence and the
+  // three-audit-finding budget, every one of which is computed from that array.
+  // Its identity is fixed: no assessment time, no event count, so unchanged
+  // coverage still deduplicates history while a coverage transition does not.
+  const auditCoverageLimitation: TenantAttention[] = auditWindowUnknown
+    ? [{
+        provenance: auditEvidenceLimitationProvenance(),
+        key: AUDIT_COVERAGE_LIMITATION_KEY,
+        label: 'Audit evidence coverage is incomplete',
+        severity: 'low',
+        why: AUDIT_COVERAGE_REASON_COPY[auditEvidence.reason] ?? AUDIT_COVERAGE_FALLBACK_COPY,
+        // Missing evidence has no observation time.
+        detectedAt: null,
+        // Read-only navigation, deliberately not a refresh, reconnect,
+        // provider or permission action: nothing here is for the customer to
+        // remediate.
+        actionLabel: 'View evidence coverage',
+        actionUrl: `/tenants/${encodeURIComponent(input.tenantId)}`,
+      }]
+    : []
   const connection: { status: ConnectionStatus; reasonCode: string | null; message: string; lastCheckedAt: string | null; lastSuccessfulAt: string | null } = input.connectionStatus === 'REVOKED' || input.connectionStatus === 'ERROR' || input.effectiveStatus === 'disconnected' ? { status: 'DISCONNECTED', reasonCode: input.connectionStatus?.toLowerCase() ?? 'disconnected', message: 'Microsoft connection cannot be used to synchronize this tenant.', lastCheckedAt: input.connectionLastVerifiedAt?.toISOString() ?? null, lastSuccessfulAt: null } : input.connectionStatus === 'PENDING_CONSENT' || input.effectiveStatus === 'pending' ? { status: 'PENDING', reasonCode: 'consent-pending', message: 'Microsoft administrator consent is still required.', lastCheckedAt: input.connectionLastVerifiedAt?.toISOString() ?? null, lastSuccessfulAt: null } : input.connectionStatus === 'CONNECTED' || input.connectionStatus === 'ACTIVE' ? { status: 'HEALTHY', reasonCode: null, message: 'Microsoft connection verified.', lastCheckedAt: input.connectionLastVerifiedAt?.toISOString() ?? null, lastSuccessfulAt: input.connectionLastVerifiedAt?.toISOString() ?? null } : { status: 'UNKNOWN', reasonCode: 'no-connection-evidence', message: 'No current Microsoft connection evidence is available.', lastCheckedAt: null, lastSuccessfulAt: null }
   if (connection.status === 'DISCONNECTED') attention.push({ provenance: accessProvenance('CONNECTION_UNAVAILABLE', input.connectionStatus === 'REVOKED'), key: 'connection-unavailable', label: 'Tenant is no longer connected to HawkView', severity: 'critical', why: connection.message, detectedAt: latestDate(input.syncStates.map((s) => s.lastAttemptAt)), actionLabel: 'Reconnect tenant', actionUrl: settingsUrl })
   else if (connection.status === 'PENDING' || input.missingPermissions.length > 0) attention.push({ provenance: accessProvenance('AUTHORIZATION_REQUIRED', input.connectionStatus === 'PENDING_CONSENT' || input.missingPermissions.length > 0), key: 'authorization-required', label: input.missingPermissions.length ? 'Required Microsoft permissions are missing' : 'Microsoft authorization is required', severity: 'high', why: input.missingPermissions.length ? `Missing: ${input.missingPermissions.join(', ')}.` : connection.message, detectedAt: latestDate(input.syncStates.map((s) => s.lastAttemptAt)), actionLabel: 'Review permissions', actionUrl: settingsUrl })
@@ -327,5 +378,5 @@ export function deriveTenantHealth(input: HealthInput & { microsoftRiskSummary?:
   // but must never hide a critical finding or a failed synchronization job.
   const overallStatus: OverallStatus = connection.status === 'DISCONNECTED' ? 'DISCONNECTED' : security.status === 'CRITICAL' || operations.status === 'FAILED' ? 'CRITICAL' : requiredProblems.length > 0 || operations.status === 'DEGRADED' || security.highFindings >= 2 ? 'DEGRADED' : connection.status === 'PENDING' ? 'PENDING' : data.status === 'PARTIAL' || security.status === 'AT_RISK' || security.status === 'NEEDS_REVIEW' || unsupported.length > 0 ? 'ATTENTION' : !auditWindowUnknown && connection.status === 'HEALTHY' && data.status === 'COMPLETE' && data.freshnessStatus === 'CURRENT' && security.status === 'HEALTHY' && operations.status === 'HEALTHY' ? 'HEALTHY' : 'UNKNOWN'
   const penalty = attention.reduce((total, item) => total + (item.severity === 'critical' ? 30 : item.severity === 'high' ? 20 : item.severity === 'medium' ? 10 : 5), 0)
-  return { healthModelVersion: TENANT_HEALTH_MODEL_VERSION, overallStatus, connection, data, security, operations, auditEvidence, resourceHealth: resources, evaluatedAt: now.toISOString(), legacyHealthStatus: overallStatus === 'HEALTHY' ? 'healthy' : overallStatus === 'PENDING' ? 'pending' : overallStatus === 'DISCONNECTED' ? 'disconnected' : 'attention', healthScore: Math.max(0, 100 - penalty), mfaCoverage: coverage, riskyIdentityCount: microsoftRiskSummary?.activeDistinctUserCount ?? null, microsoftRiskSummary: microsoftRiskSummary ?? null, attention }
+  return { healthModelVersion: TENANT_HEALTH_MODEL_VERSION, overallStatus, connection, data, security, operations, auditEvidence, resourceHealth: resources, evaluatedAt: now.toISOString(), legacyHealthStatus: overallStatus === 'HEALTHY' ? 'healthy' : overallStatus === 'PENDING' ? 'pending' : overallStatus === 'DISCONNECTED' ? 'disconnected' : 'attention', healthScore: Math.max(0, 100 - penalty), mfaCoverage: coverage, riskyIdentityCount: microsoftRiskSummary?.activeDistinctUserCount ?? null, microsoftRiskSummary: microsoftRiskSummary ?? null, attention: [...attention, ...auditCoverageLimitation] }
 }

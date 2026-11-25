@@ -975,7 +975,15 @@ test('history deduplication keeps completeness and finding changes', async () =>
   // Nothing else moved: the same finding at the same severity, the same overall
   // status, and the same freshness terms the signature reads.
   assert.deepEqual(auditKeys(withheld), auditKeys(baselineTenant))
-  assert.deepEqual(withheld.tenantHealth.attention, baselineTenant.tenantHealth.attention)
+  // The findings are identical. The attention LISTS now differ by exactly the
+  // audit-coverage limitation, which the incomplete read is supposed to add.
+  const withoutLimitation = (row: typeof withheld) =>
+    row.tenantHealth.attention.filter(item => item.key !== 'evidence-audit-window')
+  assert.deepEqual(withoutLimitation(withheld), withoutLimitation(baselineTenant))
+  assert.deepEqual(baselineTenant.tenantHealth.attention.map(item => item.key)
+    .filter(key => key === 'evidence-audit-window'), [], 'a complete read emits none')
+  assert.deepEqual(withheld.tenantHealth.attention.map(item => item.key)
+    .filter(key => key === 'evidence-audit-window'), ['evidence-audit-window'], 'an incomplete read emits exactly one')
   assert.equal(withheld.tenantHealth.overallStatus, baselineTenant.tenantHealth.overallStatus)
   assert.equal(withheld.tenantHealth.security.criticalFindings,
     baselineTenant.tenantHealth.security.criticalFindings)
@@ -1194,6 +1202,58 @@ test('a persistence failure fails neither the list nor the tenants after it', as
   const serialized = JSON.stringify(result)
   assert.equal(serialized.includes('secret://value'), false)
   assert.equal(serialized.includes('synthetic persistence failure'), false)
+})
+
+test('the saved payload carries the audit-coverage limitation, and unchanged coverage still deduplicates', async () => {
+  // Reuses the qualified harness and the qualified unchanged-poll shape; the new
+  // assertions are the limitation in the ACTUAL persisted payload and the
+  // dedupe behaviour while that limitation is present.
+  const previous = new Map<string, any>()
+  const unreadStore = { override: () => new Error('synthetic read failure') }
+  const first = harness({ seeds: [], previous, ...unreadStore })
+  const initial = (await first.service.listForIdentity(identity, { now: () => new Date(NOW.getTime()) })).tenants[0]!
+  assert.equal(initial.tenantHealth.auditEvidence.status, 'UNREAD')
+  assert.equal(first.writes.length, 1)
+  const saved = first.writes[0]
+  const savedPayload = saved.payload as any
+
+  // The saved payload carries BOTH the coverage summary and the limitation.
+  assert.equal(savedPayload.auditEvidence.status, 'UNREAD')
+  assert.equal(savedPayload.auditEvidence.reason, 'READ_FAILED')
+  assert.equal(savedPayload.auditEvidence.windowComplete, false)
+  const savedLimitations = (savedPayload.attention as Array<{ key: string; provenance: unknown }>)
+    .filter(item => item.key === 'evidence-audit-window')
+  assert.equal(savedLimitations.length, 1, 'exactly one limitation is persisted')
+  assert.deepEqual(savedLimitations[0]!.provenance,
+    { version: 1, origin: 'EVIDENCE_LIMITATION', kind: 'INCOMPLETE_AUDIT_EVIDENCE', remediationOwner: 'UNDETERMINED' })
+
+  previous.set(QUIET, {
+    overallStatus: saved.overallStatus,
+    payload: JSON.parse(JSON.stringify(savedPayload)),
+    healthModelVersion: saved.healthModelVersion,
+    evaluatedAt: saved.evaluatedAt,
+  })
+
+  // Same coverage and findings a minute later: no redundant row.
+  const LATER = new Date(NOW.getTime() + 60_000)
+  const unchanged = harness({ seeds: [], previous, ...unreadStore })
+  const polled = (await unchanged.service.listForIdentity(identity, { now: () => new Date(LATER.getTime()) })).tenants[0]!
+  assert.equal(polled.tenantHealth.auditEvidence.status, 'UNREAD')
+  assert.deepEqual(
+    polled.tenantHealth.attention.map(item => [item.key, item.severity]),
+    initial.tenantHealth.attention.map(item => [item.key, item.severity]),
+    'the limitation identity is stable across the clock')
+  assert.equal(unchanged.writes.length, 0, 'unchanged coverage with the limitation present still deduplicates')
+  assert.deepEqual(unchanged.warnings, [])
+
+  // A coverage transition back to complete is retained, and drops the item.
+  const recovered = harness({ seeds: [], previous })
+  const complete = (await recovered.service.listForIdentity(identity, { now: () => new Date(LATER.getTime()) })).tenants[0]!
+  assert.equal(complete.tenantHealth.auditEvidence.status, 'COMPLETE')
+  assert.deepEqual(complete.tenantHealth.attention.filter(item => item.key === 'evidence-audit-window'), [])
+  assert.equal(recovered.writes.length, 1, 'a coverage transition is never suppressed')
+  assert.deepEqual((recovered.writes[0].payload as any).attention
+    .filter((item: { key: string }) => item.key === 'evidence-audit-window'), [])
 })
 
 test('the saved payload adds only the bounded audit summary to the existing projection', async () => {

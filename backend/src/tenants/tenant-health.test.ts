@@ -717,10 +717,25 @@ test('a health call that supplies no audit completeness fails closed', () => {
   assert.equal(result.auditEvidence.assessedAt, ASSESSED_AT, 'the summary carries the evaluation clock')
   assert.notEqual(result.security.status, 'HEALTHY')
   assert.notEqual(result.overallStatus, 'HEALTHY')
-  // An empty event array is NOT evidence that nothing adverse exists: the old
-  // default could reach a clean assessment, and this is the control that the
-  // defaulted path can no longer do so.
-  assert.deepEqual(result.attention, [])
+  // An empty event array is NOT evidence that nothing adverse exists. The
+  // defaulted path can no longer reach a clean assessment, and it now SAYS so
+  // in the attention list: exactly one bounded evidence limitation, which is
+  // what carries the gap to the unchanged customer-attention consumer.
+  assert.equal(result.attention.length, 1)
+  const limitation = result.attention[0]!
+  assert.equal(limitation.key, 'evidence-audit-window')
+  assert.deepEqual(limitation.provenance,
+    { version: 1, origin: 'EVIDENCE_LIMITATION', kind: 'INCOMPLETE_AUDIT_EVIDENCE', remediationOwner: 'UNDETERMINED' })
+  assert.equal(limitation.severity, 'low')
+  assert.equal(limitation.detectedAt, null, 'missing evidence has no observation time')
+  // It is a limitation, not a finding, and it adds no count, recommendation or
+  // score penalty.
+  assert.equal(result.security.criticalFindings, 0)
+  assert.equal(result.security.highFindings, 0)
+  assert.equal(result.security.mediumFindings, 0)
+  assert.equal(result.security.lowFindings, 0)
+  assert.equal(result.security.recommendationCount, 0)
+  assert.equal(result.healthScore, 100, 'a missing-evidence limitation is not a score penalty')
 })
 
 test('unknown audit coverage preserves adverse findings and cannot outrank existing precedence', () => {
