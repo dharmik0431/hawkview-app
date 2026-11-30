@@ -48,6 +48,8 @@ const expected = [
   "tenants/existing-tenant-consent.database-integration.test.ts",
   "tenants/scheduled-sync-cursor.database-integration.test.ts",
   "tenants/tenant-health-audit-evidence.database-integration.test.ts",
+  "tenants/tenant-health-input-writers.database-integration.test.ts",
+  "tenants/tenant-health-publication.database-integration.test.ts",
   "tenants/tenant-health-source-authority.database-integration.test.ts",
   "tenants/tenant-directory.database-integration.test.ts",
   "tenants/tenant-visit-audit-atomic.database-integration.test.ts",

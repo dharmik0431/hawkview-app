@@ -3343,11 +3343,18 @@ for (const deleteTarget of ['tenant', 'organization'] as const) {
     })
 }
 
+// Alphabetical, because the query below orders by name. The two writers added
+// by 20261130190200 belong here: they are invoker-side trigger functions that
+// touch the authority scope, so the same prosecdef and row_security guards must
+// hold for them, and leaving them out would have let two new writers escape the
+// only assertion that checks those settings.
 const healthGuardFunctions = [
   'tenant_health_authorize_on_tenant_insert',
   'tenant_health_invalidate_on_audit_change',
   'tenant_health_invalidate_on_input_snapshot_change',
   'tenant_health_invalidate_on_sync_state_change',
+  'tenant_health_invalidate_on_tenant_input_change',
+  'tenant_health_invalidate_on_tenant_update',
   'tenant_health_tombstone_on_tenant_delete',
 ] as const
 
