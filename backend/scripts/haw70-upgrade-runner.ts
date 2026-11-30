@@ -741,9 +741,24 @@ function freshFixtureIdentifiers(): Haw70FixtureIdentifiers {
  * inventory previously could not observe the mechanism the cleanup assertion
  * depends on.
  */
+/**
+ * The relations whose SOURCE-WRITER triggers the upgrade witness inventories.
+ *
+ * It must stay identical to the relation list in
+ * `HAW70_WITNESS_QUERIES.writerTriggers`: the observed side comes from that
+ * query and the expected side from this filter, so a relation present in one
+ * and absent from the other fails every run with a mismatch that says nothing
+ * about the database.
+ *
+ * The last five were added by 20261130190000 and 20261130190200. Leaving them
+ * out would have let the witness pass with the four new invalidators missing
+ * after an upgrade, which is the one thing this inventory exists to catch.
+ */
 export const HAW70_WRITER_TRIGGER_RELATIONS: readonly string[] = Object.freeze([
   'customer_tenants', 'directory_audit_logs', 'sync_states', 'tenant_entra_snapshots',
   'tenant_health_snapshots', 'tenant_health_source_authorities',
+  'tenant_connections', 'tenant_licenses', 'tenant_collection_field_states',
+  'm365_activity_subscriptions', 'tenant_health_source_invalidations',
 ])
 
 export const HAW70_REVIEWED_MAIN_ANCHOR = '53e2df6b7371e4479f747aaac3365c9c7bf9dc2b'

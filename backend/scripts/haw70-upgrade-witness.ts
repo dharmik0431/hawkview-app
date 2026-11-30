@@ -275,7 +275,16 @@ export const HAW70_WITNESS_QUERIES = Object.freeze({
                     'sync_states'::regclass,
                     'tenant_entra_snapshots'::regclass,
                     'tenant_health_snapshots'::regclass,
-                    'tenant_health_source_authorities'::regclass)
+                    'tenant_health_source_authorities'::regclass,
+                    -- The four child sources 20261130190200 made participating
+                    -- saved-health inputs. Omitting them would let the upgrade
+                    -- witness pass with their invalidators missing, which is
+                    -- precisely what this inventory exists to prevent.
+                    'tenant_connections'::regclass,
+                    'tenant_licenses'::regclass,
+                    'tenant_collection_field_states'::regclass,
+                    'm365_activity_subscriptions'::regclass,
+                    'tenant_health_source_invalidations'::regclass)
     ORDER BY c."relname", t."tgname"`,
   observationSequence: `SELECT last_value, is_called FROM "tenant_health_observation_sequence"`,
   fixtureOrganizations: `SELECT "id", "name", "slug", "status"::text AS status

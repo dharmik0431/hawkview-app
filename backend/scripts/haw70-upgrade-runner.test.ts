@@ -13,6 +13,7 @@ import {
   executeHaw70UpgradeStages, haw70ApplyTriggerDeclarations, haw70ChildLaunchRequest,
   haw70ClientOptions, haw70DirtyExecutableSource, haw70StatusCommand, runHaw70StagedUpgrade,
 } from './haw70-upgrade-runner.js'
+import { HAW70_WITNESS_QUERIES } from './haw70-upgrade-witness.js'
 import type {
   Haw70DeployOutcome, Haw70DeployRequest, Haw70QualifyRequest, Haw70Session,
   Haw70TriggerDeclaration, Haw70UpgradeBoundary,
@@ -759,7 +760,7 @@ test('a correct fake progression crosses every stage in order with three deploym
   assert.equal(outcome.phase, 'completed')
   assert.equal(outcome.counts.baselineMigrations, 81)
   assert.equal(outcome.counts.candidateMigrations, 98)
-  assert.equal(outcome.counts.additions, 14)
+  assert.equal(outcome.counts.additions, 17)
   assert.equal(outcome.counts.fixtureTenants, 3)
   assert.equal(outcome.counts.fixtureSnapshots, 3)
   assert.equal(outcome.counts.authorityRows, 3)
@@ -2310,10 +2311,47 @@ test('nothing in this suite started a database, a CLI or a migration', () => {
   assert.ok(stagedRoot.startsWith(scratch))
   assert.ok(existsSync(join(stagedRoot, 'baseline', 'schema.prisma')))
   assert.ok(existsSync(join(stagedRoot, 'candidate', 'schema.prisma')))
-  // The SIX relations the HAW-70 invalidators are installed on. The earlier
+  // The relations the HAW-70 invalidators are installed on. The earlier
   // three-relation list omitted sync_states, whose delete invalidator is what
-  // advances the sibling authority during cleanup.
-  assert.deepEqual([...HAW70_WRITER_TRIGGER_RELATIONS].sort(),
-    ['customer_tenants', 'directory_audit_logs', 'sync_states', 'tenant_entra_snapshots',
-      'tenant_health_snapshots', 'tenant_health_source_authorities'])
+  // advances the sibling authority during cleanup, and the six-relation list
+  // that replaced it omitted the four child sources 20261130190200 made
+  // participating. The named set and its agreement with the catalog query are
+  // asserted by the control below; this records only that the constant is in
+  // scope for this nonconnecting suite.
+  assert.equal(HAW70_WRITER_TRIGGER_RELATIONS.length, 11)
+})
+
+test('the writer inventory observes exactly the relations its expectation filters', () => {
+  // The observed side comes from `HAW70_WITNESS_QUERIES.writerTriggers` and the
+  // expected side from `HAW70_WRITER_TRIGGER_RELATIONS`. A relation in one and
+  // not the other fails every upgrade with a mismatch that says nothing about
+  // the database -- which is exactly what happened when 20261130190200 added
+  // four participating sources to the migrations and to the fake inventory but
+  // not to this scope. Both lists are read from the shipped values, not from
+  // the file text, so the control cannot drift from what runs.
+  const query = HAW70_WITNESS_QUERIES.writerTriggers
+  const scoped = query.slice(0, query.indexOf('ORDER BY'))
+  const observed = [...new Set([...scoped.matchAll(/'([a-z0-9_]+)'::regclass/g)]
+    .map(match => match[1]))].sort()
+  const expected = [...new Set(HAW70_WRITER_TRIGGER_RELATIONS)].sort()
+  assert.deepEqual(observed, expected,
+    'the writerTriggers query and its expectation filter must name the same relations')
+  // And the set is the participating sources, named rather than counted, so
+  // adding a source without inventorying it is a failure here too.
+  assert.deepEqual(expected, [
+    'customer_tenants',
+    'directory_audit_logs',
+    'm365_activity_subscriptions',
+    'sync_states',
+    'tenant_collection_field_states',
+    'tenant_connections',
+    'tenant_entra_snapshots',
+    'tenant_health_snapshots',
+    'tenant_health_source_authorities',
+    'tenant_health_source_invalidations',
+    'tenant_licenses',
+  ])
+  // TRUNCATE triggers are excluded from this query, so the writer inventory
+  // cannot be satisfied by a refusal guard standing in for an invalidator.
+  assert.match(scoped, /\(t\."tgtype" & 32\) = 0/)
 })
