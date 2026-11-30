@@ -124,13 +124,17 @@ const TRUNCATE_GUARDS = [
 ]
 
 /**
- * ALL TWENTY-FOUR source-writer triggers on the eight scoped relations,
+ * ALL TWENTY-FIVE source-writer triggers on the nine scoped relations,
  * transcribed from the migration SQL. The earlier list held two, because the
  * scope held three relations and omitted exactly the ones the HAW-70
  * invalidators live on -- `sync_states` above all, whose delete invalidator is
  * what advances the sibling authority during cleanup. It then held eleven on
  * six relations; 20261130190200 added the tenant row's missing UPDATE and the
- * four child sources, each with all three operations.
+ * four child sources, each with all three operations; and 20261130190300 added
+ * the overflow headroom guard on the append log, which is a non-TRUNCATE
+ * trigger on a scoped relation and therefore part of this inventory. It is the
+ * guard that keeps revision overflow failing at the SOURCE rather than moving
+ * to the fold and to every read of the folding view.
  *
  * The driver derives this set from the STAGED SQL and sorts it by
  * `relation:trigger`, so this transcription is ordered the same way and a
@@ -187,6 +191,8 @@ const WRITER_TRIGGERS = [
     'tenant_health_invalidate_on_input_snapshot_change', 'AFTER', 'STATEMENT', { on_insert: true }),
   writer('tenant_entra_snapshots', 'tenant_health_input_snapshot_update_invalidate',
     'tenant_health_invalidate_on_input_snapshot_change', 'AFTER', 'STATEMENT', { on_update: true }),
+  writer('tenant_health_source_invalidations', 'tenant_health_assert_fold_headroom',
+    'tenant_health_assert_fold_headroom', 'AFTER', 'STATEMENT', { on_insert: true }),
   writer('tenant_licenses', 'tenant_health_license_delete_invalidate',
     'tenant_health_invalidate_on_tenant_input_change', 'AFTER', 'STATEMENT', { on_delete: true }),
   writer('tenant_licenses', 'tenant_health_license_insert_invalidate',
@@ -2406,4 +2412,54 @@ test('the required gate refuses every prerequisite outcome except success', () =
   const unset = run(undefined)
   assert.equal(unset.status, 1, 'an unset result must refuse')
   assert.match(unset.stdout, /<unset>/)
+})
+
+test('the fake trigger inventory equals what the driver derives from the committed SQL', () => {
+  // THE CHECK THAT SHOULD HAVE EXISTED THREE MIGRATIONS AGO. The driver derives
+  // its expectation from the staged migration SQL and compares it against what
+  // the database reports; the fake database reports these transcriptions. When
+  // a migration adds a trigger and the transcription does not, every fake
+  // progression fails with an opaque `writer trigger inventory` mismatch deep
+  // inside a twelve-minute run, and the failure says nothing about which
+  // trigger. That happened twice: once for the four child sources, and once for
+  // the append log's overflow headroom guard.
+  //
+  // This compares the two directly, by name, in milliseconds.
+  const root = join(repositoryRoot, 'backend/prisma/migrations')
+  const created = new Map<string, Haw70TriggerDeclaration>()
+  for (const name of readdirSync(root, { withFileTypes: true })
+    .filter(entry => entry.isDirectory() && /^[0-9]{14}_/.test(entry.name))
+    .map(entry => entry.name).sort()) {
+    haw70ApplyTriggerDeclarations(created, readFileSync(join(root, name, 'migration.sql'), 'utf8'))
+  }
+  const key = (relation: string, trigger: string, fn: string, timing: string,
+    mode: string, events: string) => `${relation}:${trigger}:${fn}:${timing}:${mode}:${events}`
+  const derivedWriters = [...created.values()]
+    .filter(row => !row.truncate && HAW70_WRITER_TRIGGER_RELATIONS.includes(row.relation))
+    .map(row => key(row.relation, row.trigger, row.fn, row.timing,
+      row.forEachRow ? 'ROW' : 'STATEMENT', row.events)).sort()
+  const transcribed = WRITER_TRIGGERS.map(row => key(row.relname, row.tgname, row.function_name,
+    row.timing, row.mode,
+    [row.on_insert ? 'INSERT' : '', row.on_update ? 'UPDATE' : '', row.on_delete ? 'DELETE' : '']
+      .filter(event => event !== '').join('+'))).sort()
+  assert.deepEqual(transcribed, derivedWriters,
+    'the transcribed writer inventory must equal the derivation, trigger for trigger')
+
+  // The TRUNCATE guards too, which is the other half of the same inventory.
+  const derivedGuards = [...created.values()].filter(row => row.truncate)
+    .map(row => `${row.relation}:${row.trigger}:${row.always ? 'A' : 'O'}`).sort()
+  const transcribedGuards = TRUNCATE_GUARDS
+    .map(row => `${row.relname}:${row.tgname}:${row.tgenabled}`).sort()
+  assert.deepEqual(transcribedGuards, derivedGuards,
+    'the transcribed truncate guards must equal the derivation')
+
+  // And every writer relation the migrations touch is inside the inventory
+  // scope, so a source cannot be added outside the gate at all.
+  const invalidators = [...created.values()].filter(row => !row.truncate
+    && row.fn.startsWith('tenant_health_'))
+  assert.ok(invalidators.length > 0)
+  for (const row of invalidators) {
+    assert.ok(HAW70_WRITER_TRIGGER_RELATIONS.includes(row.relation),
+      `${row.relation}.${row.trigger} is a HAW-70 writer outside the inventory scope`)
+  }
 })
