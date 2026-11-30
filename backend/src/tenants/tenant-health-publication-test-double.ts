@@ -77,6 +77,16 @@ export function createHealthPublicationDouble(options: {
    * as not-newest rather than exercising the dedupe path under test.
    */
   firstObservation?: bigint
+  /**
+   * Appends that land AFTER the capture statement has run and before the fold.
+   *
+   * This is the deterministic injection point for the gap between the capture
+   * and the final input read: a writer committing there makes the captured
+   * version stale relative to the inputs that were read, which must surface as
+   * a NOT-CURRENT response rather than as calculated health. Nothing else can
+   * produce that ordering from outside a single `await`.
+   */
+  appendAfterCapture?: bigint
 } = {}): HealthPublicationDouble {
   const authority = options.authority ?? (() => syntheticAuthority())
   const overrides = new Map<string, SyntheticAuthority | null>()
@@ -116,6 +126,14 @@ export function createHealthPublicationDouble(options: {
             const observation = nextObservation
             nextObservation += 1n
             allocated.push(observation)
+            if ((options.appendAfterCapture ?? 0n) > 0n) {
+              // Committed by someone else between this capture and the fold.
+              // The capture's reported revision therefore excludes it while the
+              // fold will consume it.
+              overrides.set(key({ organizationId, customerTenantId }), {
+                ...state, pending: state.pending + options.appendAfterCapture!,
+              })
+            }
             rows.push({
               organization_id: organizationId,
               customer_tenant_id: customerTenantId,

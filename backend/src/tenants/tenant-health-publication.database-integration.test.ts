@@ -732,15 +732,28 @@ test('HAW-70 the measured 1,001-tenant publication budget: plan, bytes, memory, 
     // real parameter. `nextval` is volatile, so this executes the capture for
     // real; that is intended -- a plan for a statement nobody runs proves
     // nothing.
-    const explained = await f.observer.query<{ plan: unknown[] }>(
+    // `EXPLAIN (FORMAT JSON)` returns a column literally named `QUERY PLAN`. A
+    // TypeScript generic renames no runtime column, so reading `.plan` yielded
+    // undefined and threw on the next line -- before a single metric was
+    // measured. The column is read by its real name and its shape is checked
+    // rather than assumed.
+    const explained = await f.observer.query<Record<'QUERY PLAN', unknown>>(
       `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
        SELECT state.organization_id::text, state.customer_tenant_id::text,
               nextval('public.tenant_health_observation_sequence')::text,
               state.incarnation::text, state.source_revision::text, state.live
          FROM public.tenant_health_source_authority_state AS state
         WHERE state.organization_id = ANY($1::uuid[])`, [[f.organizationId]])
-    const plan = (explained.rows[0].plan as Array<{ Plan: Record<string, unknown>;
-      'Execution Time': number }>)[0]
+    assert.equal(explained.rows.length, 1)
+    const planColumn = explained.rows[0]['QUERY PLAN']
+    assert.ok(Array.isArray(planColumn),
+      `EXPLAIN FORMAT JSON must return an array under "QUERY PLAN", got ${typeof planColumn}`)
+    assert.equal(planColumn.length, 1)
+    const plan = planColumn[0] as { Plan: Record<string, unknown>; 'Execution Time': number }
+    assert.ok(plan !== null && typeof plan === 'object' && typeof plan.Plan === 'object',
+      'the plan entry must carry a Plan object')
+    assert.equal(typeof plan['Execution Time'], 'number',
+      'ANALYZE must report an execution time, or this is not an analysed plan')
     const nodes: Array<Record<string, unknown>> = []
     const walk = (node: Record<string, unknown>) => {
       nodes.push(node)

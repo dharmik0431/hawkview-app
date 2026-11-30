@@ -299,4 +299,23 @@ test('HAW-70 overflow still fails the source transaction rather than moving to t
   assert.match(allMigrations,
     /AFTER INSERT ON public\.tenant_health_source_invalidations\nREFERENCING NEW TABLE AS appended_rows\nFOR EACH STATEMENT/,
     'the guard covers every append, whichever invalidator produced it')
+
+  // THE RESERVE, and why it is a reserve rather than a lock. Counting pending
+  // rows is not serialized: two concurrent same-scope transactions each see
+  // only their own append, so at MAX-1 both found one unit of room and both
+  // passed. Serializing the guard would mean taking a per-scope lock inside a
+  // source statement, which is the authority/source lock inversion the whole
+  // append design exists to avoid. The guard instead refuses while 2^20 units
+  // remain, which no realistic number of concurrent transactions can span.
+  assert.match(guard, /public\.tenant_health_fold_headroom_reserve\(\)/,
+    'the guard must subtract the reserve')
+  const reserve = effectiveFunction('tenant_health_fold_headroom_reserve')
+  assert.match(reserve, /1048576::bigint/)
+  assert.match(reserve, /IMMUTABLE/)
+  // No coordination primitive of any kind inside the guard.
+  assert.doesNotMatch(guard, /pg_advisory/,
+    'the guard must not take an advisory lock')
+  assert.doesNotMatch(guard, /FOR (NO KEY )?UPDATE|FOR SHARE/,
+    'the guard must not lock the authority or the source')
+  assert.doesNotMatch(guard, /LOCK TABLE/)
 })

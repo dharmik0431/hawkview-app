@@ -1813,6 +1813,29 @@ test('physical serving: an unconfirmed tenant fails closed in the response, per 
     assert.equal(unconfirmed.tenantHealth.sourceAuthority.reason, 'SOURCE_UNAUTHORIZED')
     assert.notEqual(unconfirmed.tenantHealth.overallStatus, 'HEALTHY')
     assert.notEqual(unconfirmed.tenantHealth.legacyHealthStatus, 'healthy')
+    // BOTH REPRESENTATIONS, against a real database. `mapTenant` spreads the
+    // health projection into the top level as well as naming it, and the first
+    // serving gate replaced only the nested copy -- so a refused publication
+    // still served a reassuring top-level HEALTHY to every caller reading the
+    // legacy fields. Every projection key must agree across the two.
+    const row = unconfirmed as unknown as Record<string, unknown>
+    const nested = unconfirmed.tenantHealth as unknown as Record<string, unknown>
+    for (const field of Object.keys(nested).filter(key => key !== 'sourceAuthority')) {
+      assert.deepEqual(row[field], nested[field],
+        `top-level ${field} disagrees with the nested projection`)
+    }
+    assert.deepEqual(row.sourceAuthority, nested.sourceAuthority)
+    assert.notEqual(row.overallStatus, 'HEALTHY', 'the top-level status must be demoted too')
+    assert.notEqual(row.legacyHealthStatus, 'healthy')
+    assert.equal((row.attention as Array<{ key: string }>)
+      .filter(item => item.key === 'evidence-source-authority').length, 1,
+    'and the limitation reaches the top-level attention list exactly once')
+    // The confirmed sibling agrees across both representations as well, so the
+    // check is not passing because everything happens to be demoted.
+    const healthyRow = authorized as unknown as Record<string, unknown>
+    assert.deepEqual(healthyRow.sourceAuthority,
+      (authorized.tenantHealth as unknown as Record<string, unknown>).sourceAuthority)
+    assert.equal((healthyRow.sourceAuthority as { current: boolean }).current, true)
     const limitation = unconfirmed.tenantHealth.attention
       .filter(item => item.key === 'evidence-source-authority')
     assert.equal(limitation.length, 1, 'exactly one bounded limitation')

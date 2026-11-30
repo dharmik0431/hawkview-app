@@ -582,3 +582,85 @@ test('HAW-70 truncation of an added source or of the log is refused in every rep
     assert.equal((await f.observer.query('SELECT 1 FROM tenant_licenses WHERE id = $1',
       [license])).rowCount, 1)
   })
+
+test('HAW-70 concurrent same-scope appends cannot pass the overflow headroom together',
+  { skip: !RUN, timeout: 120_000 }, async context => {
+    const f = await inputWriterFixture(context)
+    const tenantId = f.tenants[0]
+    const competitor = new pg.Client({ connectionString: URL!, statement_timeout: 20_000 })
+    await competitor.connect()
+    try {
+      const reserve = BigInt((await f.observer.query<{ reserve: string }>(
+        'SELECT public.tenant_health_fold_headroom_reserve()::text AS reserve')).rows[0].reserve)
+      // Read from the installed function rather than transcribing it, so the
+      // witness and the guard cannot disagree.
+      assert.ok(reserve > 1n)
+      const MAX = 9223372036854775807n
+
+      const license = async (client: pg.Client) => client.query(
+        `INSERT INTO tenant_licenses (id, organization_id, customer_tenant_id,
+            microsoft_sku_id, sku_part_number, service_plans, updated_at)
+          VALUES (gen_random_uuid(), $1, $2, gen_random_uuid(), 'HAW70_HEADROOM',
+                  '[{"witness":"headroom"}]'::jsonb, now())`,
+        [f.organizationId, tenantId])
+      const setRevision = (value: bigint) => f.observer.query(
+        `UPDATE tenant_health_source_authorities SET source_revision = $3::bigint
+          WHERE organization_id = $1 AND customer_tenant_id = $2`,
+        [f.organizationId, tenantId, value.toString()])
+      const overflow = (error: unknown): boolean => {
+        assert.ok(sqlState('22003')(error) && error instanceof Error)
+        assert.equal(error.message, 'TENANT_HEALTH_SOURCE_REVISION_OVERFLOW')
+        return true
+      }
+
+      // ---- THE RACE, with the reserve in place ---------------------------
+      //
+      // At MAX-1 the previous guard counted only the appends each transaction
+      // could SEE: the other's was uncommitted and invisible, so both found
+      // exactly one unit of room, both passed, and the effective revision
+      // overflowed afterwards. Sequential witnesses cannot observe that.
+      //
+      // Both transactions must now be refused, and refused INDEPENDENTLY --
+      // neither waits for the other, because the guard takes no per-scope lock
+      // and therefore cannot reintroduce the authority/source lock inversion.
+      await setRevision(MAX - 1n)
+      await f.writer.query('BEGIN')
+      await competitor.query('BEGIN')
+      const both = await Promise.all([
+        f.writer.query('SELECT 1').then(() => license(f.writer)).catch(error => ({ error })),
+        competitor.query('SELECT 1').then(() => license(competitor)).catch(error => ({ error })),
+      ])
+      for (const outcome of both) {
+        assert.ok('error' in outcome, 'both concurrent appends must be refused at MAX-1')
+        assert.ok(overflow((outcome as { error: unknown }).error))
+      }
+      await Promise.all([f.writer.query('ROLLBACK'), competitor.query('ROLLBACK')])
+
+      // ---- THE RESERVE BOUNDARY, exactly -----------------------------------
+      // At MAX minus the reserve, any append is refused: the guard leaves the
+      // reserve unspent, which is what absorbs an under-count by the invisible
+      // append race.
+      await setRevision(MAX - reserve)
+      await assert.rejects(license(f.writer), overflow)
+      // One unit further down, a single append is admitted, so the refusal is a
+      // boundary rather than a blanket refusal.
+      await setRevision(MAX - reserve - 2n)
+      assert.equal((await license(f.writer)).rowCount, 1)
+      assert.equal((await f.state(f.observer, tenantId)).pending_invalidations, '1')
+
+      // ---- AND THE ORDINARY CASE IS UNAFFECTED -----------------------------
+      await setRevision(1n)
+      await f.observer.query(`DELETE FROM tenant_health_source_invalidations
+        WHERE organization_id = $1 AND customer_tenant_id = $2`, [f.organizationId, tenantId])
+      await f.writer.query('BEGIN')
+      await competitor.query('BEGIN')
+      assert.equal((await license(f.writer)).rowCount, 1)
+      assert.equal((await license(competitor)).rowCount, 1)
+      await Promise.all([f.writer.query('COMMIT'), competitor.query('COMMIT')])
+      assert.equal((await f.state(f.observer, tenantId)).pending_invalidations, '2',
+        'two concurrent appends at a normal revision both commit')
+    } finally {
+      await competitor.query('ROLLBACK').catch(() => undefined)
+      await competitor.end()
+    }
+  })

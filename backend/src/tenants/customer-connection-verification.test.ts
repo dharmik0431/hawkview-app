@@ -203,9 +203,22 @@ test('A1 clean customer success publishes with captured dispatch, grants and unc
   assert.equal(response.tenant.tenantHealth.legacyHealthStatus, 'attention')
   assert.equal(response.tenant.tenantHealth.attention.length, 1)
   assert.equal(response.tenant.tenantHealth.attention[0].key, 'evidence-source-authority')
-  // And nothing else is added to the response.
+  // BOTH REPRESENTATIONS. The mapper spreads the health projection into the top
+  // level as well as naming it under `tenantHealth`, so the serving gate has to
+  // reach both: replacing only the nested copy left top-level `overallStatus`
+  // and `legacyHealthStatus` reassuring while the nested copy said otherwise.
+  const served = response.tenant as unknown as Record<string, unknown>
+  const nested = response.tenant.tenantHealth as unknown as Record<string, unknown>
+  for (const field of Object.keys(nested).filter(key => key !== 'sourceAuthority')) {
+    assert.deepEqual(served[field], nested[field], `top-level ${field} disagrees`)
+  }
+  assert.deepEqual(served.sourceAuthority, nested.sourceAuthority)
+  assert.notEqual(served.overallStatus, 'HEALTHY')
+  assert.notEqual(served.legacyHealthStatus, 'healthy')
+  // And nothing beyond the projection and the stub's own field is added.
   assert.deepEqual(Object.keys(response).sort(), ['connected', 'tenant'])
-  assert.deepEqual(Object.keys(response.tenant).sort(), ['name', 'tenantHealth'])
+  assert.deepEqual(Object.keys(response.tenant).sort(),
+    ['attention', 'legacyHealthStatus', 'name', 'overallStatus', 'sourceAuthority', 'tenantHealth'])
   assert.deepEqual(f.dispatch, ['legacy'])
   assert.deepEqual(f.verifierInputs, [{ microsoftTenantId: MSFT, connectionMode: 'CUSTOMER_MANAGED', clientId: CLIENT_OLD, credentialReference: REF_OLD }])
   assert.deepEqual(f.providerArgs, [[MSFT, { clientId: CLIENT_OLD, clientSecret: 'resolved-secret' }]])

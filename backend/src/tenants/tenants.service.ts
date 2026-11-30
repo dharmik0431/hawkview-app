@@ -117,12 +117,19 @@ export const preserveOptionalExchangeConsent = (
 ]
 
 /**
- * A mapped tenant whose health has passed the serving boundary: the health
- * projection carries its own `sourceAuthority` verdict and nothing else
- * changes. Every response shape that used the raw mapper now uses this one, so
- * an ungated projection cannot reach a caller by omission.
+ * A mapped tenant whose health has passed the serving boundary, in BOTH
+ * representations the response carries.
+ *
+ * `mapTenant` spreads the health projection into the top level AND names it
+ * under `tenantHealth`. Replacing only the nested copy left the established
+ * top-level `overallStatus`, `legacyHealthStatus` and `attention` at their raw
+ * values, so a refused publication still served a reassuring HEALTHY result to
+ * every caller reading the legacy fields. The served projection is therefore
+ * applied once and spread over both, which is also why this type intersects it:
+ * a future field added to the projection is covered without another edit here.
  */
-type ServedHealthRow<Row> = Omit<Row, 'tenantHealth'> & { tenantHealth: ServedTenantHealth }
+type ServedHealthRow<Row> = Omit<Row, 'tenantHealth'> & ServedTenantHealth
+  & { tenantHealth: ServedTenantHealth }
 
 /** How long an unchanged evaluation suppresses a new history row. */
 const HEALTH_HISTORY_DEDUPE_WINDOW_MS = 15 * 60 * 1000
@@ -738,22 +745,13 @@ export class TenantsService {
           'HawkView could not access this Microsoft tenant. Reauthorize the connection or remove the tenant.'
         )
       }
-      // The capture sits between the publication write above and the read
-      // below, so a mutation arriving in that window makes this response report
-      // itself unconfirmed instead of serving a calculated result as current.
-      const observation = await this.captureOneObservation({
-        organizationId: captured.tenant.organizationId, customerTenantId: captured.tenant.id })
-      const refreshed = await this.prisma.customerTenant.findUniqueOrThrow({
-        where: { id: captured.tenant.id },
-        select: this.tenantSelect(),
-      })
       // VERIFICATION-1 of 7 mapper calls. No audit read happens on this path, so
       // the mapper is told so explicitly: the evaluation reports an UNREAD window
-      // rather than inferring a complete one from an empty event list. Adding a
-      // second database read here is deliberately out of scope, and no provider,
-      // verification or reconnect semantics change.
-      return { tenant: await this.serveTenant(refreshed, null, new Date(), observation),
-        connected: published.connected }
+      // rather than inferring a complete one from an empty event list. No
+      // provider, verification or reconnect semantics change.
+      return { tenant: await this.captureThenServe(
+        { organizationId: captured.tenant.organizationId, customerTenantId: captured.tenant.id },
+        null, new Date()), connected: published.connected }
     }
 
     const capture = await captureConnectionVerification(this.prisma, {
@@ -786,22 +784,13 @@ export class TenantsService {
         'HawkView could not access this Microsoft tenant. Reauthorize the connection or remove the tenant.'
       )
     }
-    // The capture sits between the publication write above and the read below,
-    // so a mutation arriving in that window makes this response report itself
-    // unconfirmed instead of serving a calculated result as current.
-    const observation = await this.captureOneObservation({
-      organizationId: tenant.organizationId, customerTenantId: tenant.id })
-    const refreshed = await this.prisma.customerTenant.findUniqueOrThrow({
-      where: { id: tenant.id },
-      select: this.tenantSelect(),
-    })
     // VERIFICATION-2 of 7 mapper calls. No audit read happens on this path, so
     // the mapper is told so explicitly: the evaluation reports an UNREAD window
-    // rather than inferring a complete one from an empty event list. Adding a
-    // second database read here is deliberately out of scope, and no provider,
-    // verification or reconnect semantics change.
-    return { tenant: await this.serveTenant(refreshed, null, new Date(), observation),
-      connected: published.connected }
+    // rather than inferring a complete one from an empty event list. No
+    // provider, verification or reconnect semantics change.
+    return { tenant: await this.captureThenServe(
+      { organizationId: tenant.organizationId, customerTenantId: tenant.id },
+      null, new Date()), connected: published.connected }
   }
 
   private tenantSelect() {
@@ -1145,7 +1134,49 @@ export class TenantsService {
     const row = this.mapTenant(tenant, audit, now)
     const outcome = await this.persistTenantHealthSnapshot(
       tenant, row.tenantHealth, row.syncFreshness, observation)
-    return { ...row, tenantHealth: serveTenantHealth(row.tenantHealth, tenant.id, outcome.currency) }
+    const served = serveTenantHealth(row.tenantHealth, tenant.id, outcome.currency)
+    // BOTH REPRESENTATIONS, from ONE projection. `mapTenant` spreads the health
+    // fields into the top level as well as naming them under `tenantHealth`, so
+    // replacing only the nested copy left top-level `overallStatus` and
+    // `legacyHealthStatus` reassuring while the nested copy said otherwise. The
+    // spread order is what guarantees agreement: the row's raw health keys
+    // first, then every key of the served projection over them.
+    return { ...row, ...served, tenantHealth: served }
+  }
+
+  /**
+   * CAPTURE, THEN READ, THEN SERVE: the single-tenant serving path.
+   *
+   * The ordering is the whole point and it is enforced here rather than at each
+   * call site, because getting it wrong at a call site is invisible. The capture
+   * must come AFTER this request's own writes -- otherwise the response reports
+   * itself superseded by its own work -- and BEFORE the final read of the
+   * inputs, otherwise inputs read earlier are labelled with a version that
+   * already includes a later change and are served as CURRENT when they are
+   * not.
+   *
+   * Three paths got that wrong by reading their input inside the same statement
+   * that wrote it and capturing afterwards: two of them then marked the USERS
+   * sync state between the read and the capture, so the version recorded
+   * strictly post-dated the inputs with no concurrency at all, and the third
+   * left a window in which another writer could commit between the select and
+   * the capture. A write-and-select statement does NOT close that window: the
+   * capture is a separate statement.
+   *
+   * The cost is one extra read on these paths, which are onboarding, reconnect
+   * and verification rather than the tenant list.
+   */
+  private async captureThenServe(
+    scope: { organizationId: string; customerTenantId: string },
+    audit: AuditEvidenceForTenant | null,
+    now: Date,
+  ): Promise<ServedHealthRow<ReturnType<typeof this.mapTenant>>> {
+    const observation = await this.captureOneObservation(scope)
+    const tenant = await this.prisma.customerTenant.findUniqueOrThrow({
+      where: { id: scope.customerTenantId },
+      select: this.tenantSelect(),
+    })
+    return this.serveTenant(tenant, audit, now, observation)
   }
 
   /**
@@ -1347,36 +1378,28 @@ export class TenantsService {
           })
         })
         await this.markInitialSyncDue(tenant.id, organizationIds[0])
-        // Every write on this path is complete, including the initial-sync
-        // marking, so the capture goes here: this response describes the
-        // post-write state, and capturing before those writes would make it
-        // report itself superseded by its own work.
-        const observation = await this.captureOneObservation({
-          organizationId: organizationIds[0], customerTenantId: tenant.id })
         // RECONNECT-1 of 7 mapper calls. No audit read happens on this path, so the
         // mapper is told so explicitly: the evaluation reports an UNREAD window
-        // rather than inferring a complete one from an empty event list. Adding a
-        // second database read here is deliberately out of scope, and no provider,
-        // verification or reconnect semantics change.
-        return { tenant: await this.serveTenant(tenant, null, new Date(), observation),
-          requiresConsent: false }
+        // rather than inferring a complete one from an empty event list. No
+        // provider, verification or reconnect semantics change.
+        //
+        // The tenant selected INSIDE the update above is deliberately not the
+        // object served: `markInitialSyncDue` wrote the USERS sync state after
+        // that select, so capturing afterwards would label pre-marking inputs
+        // with the post-marking version and serve them as current. The helper
+        // captures after this request's writes and re-reads the inputs.
+        return { tenant: await this.captureThenServe(
+          { organizationId: organizationIds[0], customerTenantId: tenant.id },
+          null, new Date()), requiresConsent: false }
       }
 
-      // This branch performs no write, so the capture precedes the read, which
-      // is what lets a concurrent mutation in that window be detected.
-      const observation = await this.captureOneObservation({
-        organizationId: organizationIds[0], customerTenantId: existing.id })
-      const tenant = await this.prisma.customerTenant.findUniqueOrThrow({
-        where: { id: existing.id },
-        select: this.tenantSelect(),
-      })
       // RECONNECT-2 of 7 mapper calls. No audit read happens on this path, so the
       // mapper is told so explicitly: the evaluation reports an UNREAD window
-      // rather than inferring a complete one from an empty event list. Adding a
-      // second database read here is deliberately out of scope, and no provider,
-      // verification or reconnect semantics change.
-      return { tenant: await this.serveTenant(tenant, null, new Date(), observation),
-        requiresConsent: true }
+      // rather than inferring a complete one from an empty event list. No
+      // provider, verification or reconnect semantics change.
+      return { tenant: await this.captureThenServe(
+        { organizationId: organizationIds[0], customerTenantId: existing.id },
+        null, new Date()), requiresConsent: true }
     }
 
     if (input.connectionMode === 'CUSTOMER_MANAGED') {
@@ -1414,15 +1437,17 @@ export class TenantsService {
         select: this.tenantSelect(),
       })
       await this.markInitialSyncDue(tenant.id, organizationIds[0])
-      const observation = await this.captureOneObservation({
-        organizationId: organizationIds[0], customerTenantId: tenant.id })
       // RECONNECT-3 of 7 mapper calls. No audit read happens on this path, so the
       // mapper is told so explicitly: the evaluation reports an UNREAD window
-      // rather than inferring a complete one from an empty event list. Adding a
-      // second database read here is deliberately out of scope, and no provider,
-      // verification or reconnect semantics change.
-      return { tenant: await this.serveTenant(tenant, null, new Date(), observation),
-        requiresConsent: false }
+      // rather than inferring a complete one from an empty event list. No
+      // provider, verification or reconnect semantics change.
+      //
+      // Same ordering defect as RECONNECT-1: the tenant selected inside the
+      // create above predates `markInitialSyncDue`, so it is not the object
+      // served.
+      return { tenant: await this.captureThenServe(
+        { organizationId: organizationIds[0], customerTenantId: tenant.id },
+        null, new Date()), requiresConsent: false }
     }
 
     const tenant = await this.prisma.customerTenant.create({
@@ -1437,19 +1462,19 @@ export class TenantsService {
       select: this.tenantSelect(),
     })
 
-    // The tenant is CREATED by the statement above, so there was no earlier
-    // version to capture and nothing could have mutated it in between. The
-    // capture therefore goes after the create, and the insert trigger's fresh
-    // authority plus the nested connection append are what the fold consumes.
-    const observation = await this.captureOneObservation({
-      organizationId: organizationIds[0], customerTenantId: tenant.id })
     // RECONNECT-4 of 7 mapper calls. No audit read happens on this path, so the
     // mapper is told so explicitly: the evaluation reports an UNREAD window
-    // rather than inferring a complete one from an empty event list. Adding a
-    // second database read here is deliberately out of scope, and no provider,
-    // verification or reconnect semantics change.
-    return { tenant: await this.serveTenant(tenant, null, new Date(), observation),
-      requiresConsent: true }
+    // rather than inferring a complete one from an empty event list. No
+    // provider, verification or reconnect semantics change.
+    //
+    // The previous comment here claimed that because the tenant is created by
+    // the statement above, nothing could have mutated it before the capture.
+    // That was WRONG: the create and the capture are two statements, so another
+    // writer can commit in between and the selected object would then be served
+    // as current at a version that already includes their change.
+    return { tenant: await this.captureThenServe(
+      { organizationId: organizationIds[0], customerTenantId: tenant.id },
+      null, new Date()), requiresConsent: true }
   }
 
   async removeTenantForIdentity(
