@@ -690,3 +690,150 @@ test('HAW-70 repeated failed captures record untrusted evidence once, not once p
       assert.equal(rows[0].observation_sequence, null)
     }
   })
+
+test('HAW-70 the measured 1,001-tenant publication budget: plan, bytes, memory, occupancy, history and latency',
+  { skip: !RUN, timeout: 900_000 }, async context => {
+    const f = await publicationFixture(context)
+    const FLEET = 1_001
+
+    // One statement creates the fleet; the per-row authorize trigger gives each
+    // tenant its own authority in the same transaction.
+    assert.equal((await f.observer.query(`INSERT INTO customer_tenants
+        (id, organization_id, microsoft_tenant_id, updated_at)
+      SELECT gen_random_uuid(), $1, gen_random_uuid(), now()
+        FROM generate_series(1, $2::int)`, [f.organizationId, FLEET])).rowCount, FLEET)
+    const scopes = Number((await f.observer.query<{ count: string }>(
+      `SELECT count(*)::text AS count FROM tenant_health_source_authority_state
+        WHERE organization_id = $1 AND live`, [f.organizationId])).rows[0].count)
+    assert.equal(scopes, FLEET + f.tenants.length)
+
+    // A participating source write per tenant, in ONE statement, so every scope
+    // has work to fold.
+    await f.observer.query(`INSERT INTO tenant_licenses (id, organization_id, customer_tenant_id,
+        microsoft_sku_id, sku_part_number, service_plans, updated_at)
+      SELECT gen_random_uuid(), $1, tenant.id, gen_random_uuid(), 'HAW70_BUDGET',
+             '[{"witness":"budget"}]'::jsonb, now()
+        FROM customer_tenants AS tenant WHERE tenant.organization_id = $1`, [f.organizationId])
+
+    const size = async () => (await f.observer.query<{ relname: string; bytes: string }>(
+      `SELECT relname, pg_total_relation_size(c.oid)::text AS bytes
+         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public' AND relname IN
+          ('tenant_health_source_invalidations', 'tenant_health_snapshots',
+           'tenant_health_source_authorities')
+        ORDER BY relname`, [])).rows
+    const backends = async () => Number((await f.observer.query<{ n: string }>(
+      `SELECT numbackends::text AS n FROM pg_stat_database WHERE datname = current_database()`,
+      [])).rows[0].n)
+
+    // ---- QUERY PLAN and MEMORY, measured on the real capture statement -----
+    //
+    // EXPLAIN ANALYZE of the statement the module actually issues, with its
+    // real parameter. `nextval` is volatile, so this executes the capture for
+    // real; that is intended -- a plan for a statement nobody runs proves
+    // nothing.
+    const explained = await f.observer.query<{ plan: unknown[] }>(
+      `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+       SELECT state.organization_id::text, state.customer_tenant_id::text,
+              nextval('public.tenant_health_observation_sequence')::text,
+              state.incarnation::text, state.source_revision::text, state.live
+         FROM public.tenant_health_source_authority_state AS state
+        WHERE state.organization_id = ANY($1::uuid[])`, [[f.organizationId]])
+    const plan = (explained.rows[0].plan as Array<{ Plan: Record<string, unknown>;
+      'Execution Time': number }>)[0]
+    const nodes: Array<Record<string, unknown>> = []
+    const walk = (node: Record<string, unknown>) => {
+      nodes.push(node)
+      for (const child of (node.Plans as Array<Record<string, unknown>> | undefined) ?? []) walk(child)
+    }
+    walk(plan.Plan)
+    // BOUNDED ROWS: the capture returns one row per authorized scope. A plan
+    // whose top node returned more than that would mean the lateral fold had
+    // multiplied rows, which is the shape that does not scale.
+    assert.equal(Number(plan.Plan['Actual Rows']), scopes,
+      'the fleet capture returns exactly one row per scope')
+    // BOUNDED MEMORY: nothing spills to disk. A disk sort or a batched hash at
+    // this size is the signal that the statement is not bounded by the scope
+    // count, and it is what a latency budget would blame.
+    for (const node of nodes) {
+      assert.notEqual(node['Sort Space Type'], 'Disk',
+        `${String(node['Node Type'])} spilled a sort to disk`)
+      if (node['Hash Batches'] !== undefined) {
+        assert.equal(Number(node['Hash Batches']), 1,
+          `${String(node['Node Type'])} batched a hash, so it exceeded work_mem`)
+      }
+    }
+    const peakMemory = nodes
+      .map(node => Number(node['Peak Memory Usage'] ?? 0))
+      .reduce((highest, value) => Math.max(highest, value), 0)
+    // 64 MiB is far above anything this plan should need and well inside a
+    // default container. It is a CEILING, not a measurement of the expected
+    // value, which is recorded below.
+    assert.ok(peakMemory < 64 * 1024, `peak plan memory ${peakMemory} kB exceeded the ceiling`)
+
+    // ---- CONNECTION OCCUPANCY ---------------------------------------------
+    const backendsBefore = await backends()
+    const sizeBefore = size()
+
+    // ---- LATENCY and HISTORY WORK over the whole fleet --------------------
+    const captureStarted = process.hrtime.bigint()
+    const captured = await captureSourceObservations(f.rawQuery, [f.organizationId])
+    const captureMs = Number(process.hrtime.bigint() - captureStarted) / 1e6
+    assert.equal(captured.size, scopes)
+
+    const publishStarted = process.hrtime.bigint()
+    let published = 0
+    for (const [key, observation] of captured) {
+      const tenantId = key.split(':')[1]
+      const outcome = await f.publish(tenantId, observation)
+      if (outcome.action === 'published') published += 1
+    }
+    const publishMs = Number(process.hrtime.bigint() - publishStarted) / 1e6
+
+    // Every scope published: each capture read the folded view, so each fold
+    // consumed exactly the appends its own capture had already accounted for.
+    assert.equal(published, scopes, 'every scope published on its first pass')
+    // HISTORY WORK is one row per scope, not one per source row and not one per
+    // append.
+    assert.equal(Number((await f.observer.query<{ count: string }>(
+      `SELECT count(*)::text AS count FROM tenant_health_snapshots WHERE organization_id = $1`,
+      [f.organizationId])).rows[0].count), scopes)
+    // And every append was consumed, so the log is empty rather than growing.
+    assert.equal(Number((await f.observer.query<{ count: string }>(
+      `SELECT count(*)::text AS count FROM tenant_health_source_invalidations
+        WHERE organization_id = $1`, [f.organizationId])).rows[0].count), 0)
+    assert.equal(Number((await f.observer.query<{ count: string }>(
+      `SELECT count(*)::text AS count FROM tenant_health_source_authority_state
+        WHERE organization_id = $1 AND current_snapshot_id IS NOT NULL`,
+      [f.organizationId])).rows[0].count), scopes, 'and every scope is pointed')
+
+    // OCCUPANCY: the fleet publication used the connections it already had. It
+    // opens no pool of its own and does not fan out per tenant.
+    assert.ok(await backends() <= backendsBefore + 1,
+      'the fleet publication must not open additional backends')
+
+    // BYTES: growth is proportional to the scopes, and the log does not retain
+    // the fleet's appends after folding.
+    const grown = await size()
+    const before = new Map((await sizeBefore).map(row => [row.relname, BigInt(row.bytes)]))
+    const after = new Map(grown.map(row => [row.relname, BigInt(row.bytes)]))
+    const snapshotGrowth = (after.get('tenant_health_snapshots') ?? 0n)
+      - (before.get('tenant_health_snapshots') ?? 0n)
+    // A generous per-scope ceiling: the payload is a full health projection, so
+    // tens of kilobytes each is expected and 128 KiB is the ceiling.
+    assert.ok(snapshotGrowth < BigInt(scopes) * 128n * 1024n,
+      `history grew ${snapshotGrowth} bytes for ${scopes} scopes`)
+
+    // LATENCY, stated as a ceiling rather than a promise. These are hosted-CI
+    // figures on a loopback disposable database; they bound the shape of the
+    // cost -- one statement to capture, one short transaction per scope -- and
+    // are not a production service-level objective.
+    assert.ok(captureMs < 30_000, `fleet capture took ${captureMs.toFixed(0)} ms`)
+    assert.ok(publishMs < 600_000, `fleet publication took ${publishMs.toFixed(0)} ms`)
+    context.diagnostic(`HAW-70 1,001-tenant budget: scopes=${scopes}`
+      + ` capture=${captureMs.toFixed(0)}ms publish=${publishMs.toFixed(0)}ms`
+      + ` perScope=${(publishMs / scopes).toFixed(1)}ms`
+      + ` planRows=${plan.Plan['Actual Rows']} planMs=${plan['Execution Time']}`
+      + ` peakPlanMemoryKb=${peakMemory}`
+      + ` historyBytes=${snapshotGrowth} backendsBefore=${backendsBefore}`)
+  })

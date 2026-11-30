@@ -1709,3 +1709,187 @@ test(
     assert.equal(receipt.completedRevision, 0n, 'no receipt escaped the rollback')
   },
 )
+
+// ---------------------------------------------------------------------------
+// HAW-70 serving boundary, through the REAL tenant-list service
+//
+// The independent runtime review's third finding was that the authority was
+// written but never served: the list mapper stored its calculated row before
+// persistence and returned it whatever the publication decided. These cases
+// exercise `listForIdentity` itself -- not the publication helper -- so the
+// assertions are about the response a caller actually receives.
+// ---------------------------------------------------------------------------
+
+/** Effective authority state, as any reader sees it. */
+async function authorityState(prisma: PrismaService, organizationId: string, tenantId: string) {
+  const rows = await prisma.$queryRawUnsafe<Array<{
+    source_revision: string; current_snapshot_id: string | null;
+    current_observation_sequence: string; pending_invalidations: string; live: boolean;
+  }>>(`SELECT source_revision::text, current_snapshot_id::text,
+         current_observation_sequence::text, pending_invalidations::text, live
+       FROM tenant_health_source_authority_state
+      WHERE organization_id = $1::uuid AND customer_tenant_id = $2::uuid`,
+  organizationId, tenantId)
+  assert.equal(rows.length, 1)
+  return rows[0]
+}
+
+test('physical serving: the list response states its source version and points the authority at the row it wrote',
+  { skip: !databaseIntegrationEnabled }, async context => {
+    assertDisposableTestDatabase()
+    const { prisma, track } = physicalContext(context)
+    await prisma.$connect()
+    const run = randomUUID()
+    const mine = await seedExportWorkspace(prisma, `serving-${run.slice(0, 8)}`, run, track)
+    const service = tenantListReader(prisma)
+
+    const first = await service.listForIdentity(identityOf(mine), { now: readNow })
+    const row = first.tenants.find(tenant => tenant.id === mine.tenantId)!
+    assert.ok(row !== undefined)
+    // THE RESPONSE CARRIES THE VERDICT. Before the serving gate the response
+    // had no idea whether the evaluation it returned was current.
+    assert.equal(row.tenantHealth.sourceAuthority.current, true)
+    assert.ok(row.tenantHealth.sourceAuthority.current)
+    const state = await authorityState(prisma, mine.organizationId, mine.tenantId)
+    assert.equal(state.pending_invalidations, '0', 'the publication folded everything pending')
+    assert.ok(state.current_snapshot_id !== null, 'and pointed the authority')
+    assert.equal(row.tenantHealth.sourceAuthority.sourceRevision, state.source_revision)
+    assert.equal(row.tenantHealth.sourceAuthority.observationSequence,
+      state.current_observation_sequence)
+    // The pointer identifies a REAL tagged snapshot carrying the same version.
+    const pointed = await prisma.tenantHealthSnapshot.findUniqueOrThrow({
+      where: { id: state.current_snapshot_id! },
+      select: { sourceIncarnation: true, sourceRevision: true, observationSequence: true,
+        overallStatus: true },
+    })
+    assert.equal(pointed.sourceRevision?.toString(), state.source_revision)
+    assert.equal(pointed.observationSequence?.toString(), state.current_observation_sequence)
+    assert.ok(pointed.sourceIncarnation !== null)
+    // And the response's own limitation list carries no currency item.
+    assert.equal(row.tenantHealth.attention.some(item => item.key === 'evidence-source-authority'),
+      false)
+
+    // A SECOND poll with nothing moved stays current and writes nothing new.
+    const before = await prisma.tenantHealthSnapshot.count({
+      where: { organizationId: mine.organizationId, customerTenantId: mine.tenantId } })
+    const second = await service.listForIdentity(identityOf(mine), { now: readNow })
+    const polled = second.tenants.find(tenant => tenant.id === mine.tenantId)!
+    assert.equal(polled.tenantHealth.sourceAuthority.current, true,
+      'a deduplicated poll is still the current answer')
+    assert.equal(await prisma.tenantHealthSnapshot.count({
+      where: { organizationId: mine.organizationId, customerTenantId: mine.tenantId } }), before,
+    'and it wrote no history row')
+    assert.deepEqual(await authorityState(prisma, mine.organizationId, mine.tenantId), state,
+      'nor did it disturb the pointer')
+  })
+
+test('physical serving: an unconfirmed tenant fails closed in the response, per tenant',
+  { skip: !databaseIntegrationEnabled }, async context => {
+    assertDisposableTestDatabase()
+    const { prisma, track } = physicalContext(context)
+    await prisma.$connect()
+    const run = randomUUID()
+    const mine = await seedExportWorkspace(prisma, `serving-closed-${run.slice(0, 8)}`, run, track)
+    const sibling = await prisma.customerTenant.create({ data: {
+      organizationId: mine.organizationId, microsoftTenantId: randomUUID(), status: 'ACTIVE',
+      connection: { create: { connectionMode: 'HAWKVIEW_MANAGED', status: 'CONNECTED' } },
+    } })
+    const service = tenantListReader(prisma)
+
+    // Remove ONE tenant's authority. That is what an absent grant, a missing
+    // backfill or a failed capture looks like to the publisher.
+    await prisma.$executeRawUnsafe(`DELETE FROM tenant_health_source_authorities
+      WHERE organization_id = $1::uuid AND customer_tenant_id = $2::uuid`,
+    mine.organizationId, sibling.id)
+
+    const result = await service.listForIdentity(identityOf(mine), { now: readNow })
+    const authorized = result.tenants.find(tenant => tenant.id === mine.tenantId)!
+    const unconfirmed = result.tenants.find(tenant => tenant.id === sibling.id)!
+    // THE GATE IS PER TENANT. One unconfirmed scope must not gate the others,
+    // and must not be served as the tenant's health either.
+    assert.equal(authorized.tenantHealth.sourceAuthority.current, true)
+    assert.equal(unconfirmed.tenantHealth.sourceAuthority.current, false)
+    assert.ok(!unconfirmed.tenantHealth.sourceAuthority.current)
+    assert.equal(unconfirmed.tenantHealth.sourceAuthority.reason, 'SOURCE_UNAUTHORIZED')
+    assert.notEqual(unconfirmed.tenantHealth.overallStatus, 'HEALTHY')
+    assert.notEqual(unconfirmed.tenantHealth.legacyHealthStatus, 'healthy')
+    const limitation = unconfirmed.tenantHealth.attention
+      .filter(item => item.key === 'evidence-source-authority')
+    assert.equal(limitation.length, 1, 'exactly one bounded limitation')
+    assert.equal(limitation[0]!.detectedAt, null)
+    assert.equal(limitation[0]!.severity, 'low')
+    // Its history row is the untagged untrusted form and is pointed at by
+    // nothing.
+    const untagged = await prisma.tenantHealthSnapshot.findMany({
+      where: { organizationId: mine.organizationId, customerTenantId: sibling.id },
+      select: { sourceIncarnation: true, sourceRevision: true, observationSequence: true },
+    })
+    assert.equal(untagged.length, 1)
+    assert.deepEqual(untagged[0], {
+      sourceIncarnation: null, sourceRevision: null, observationSequence: null })
+
+    // REPEATED unconfirmed polls stay bounded: the untrusted evidence is
+    // recorded once per change, not once per poll.
+    for (let poll = 0; poll < 3; poll += 1) {
+      const again = await service.listForIdentity(identityOf(mine), { now: readNow })
+      assert.equal(again.tenants.find(tenant => tenant.id === sibling.id)!
+        .tenantHealth.sourceAuthority.current, false)
+    }
+    assert.equal(await prisma.tenantHealthSnapshot.count({
+      where: { organizationId: mine.organizationId, customerTenantId: sibling.id } }), 1,
+    'four polls against an absent authority wrote one untrusted row')
+  })
+
+test('physical serving: an old direct source write reaches the next response with nothing deployed to the writer',
+  { skip: !databaseIntegrationEnabled }, async context => {
+    assertDisposableTestDatabase()
+    const { prisma, track } = physicalContext(context)
+    await prisma.$connect()
+    const run = randomUUID()
+    const mine = await seedExportWorkspace(prisma, `serving-mixed-${run.slice(0, 8)}`, run, track)
+    const service = tenantListReader(prisma)
+
+    const initial = await service.listForIdentity(identityOf(mine), { now: readNow })
+    const atFirst = initial.tenants.find(tenant => tenant.id === mine.tenantId)!
+    assert.ok(atFirst.tenantHealth.sourceAuthority.current)
+    const firstRevision = BigInt(atFirst.tenantHealth.sourceAuthority.sourceRevision)
+
+    // AN OLD PROCESS. Plain DML against a participating source, with no
+    // knowledge of the protocol and nothing deployed to it. The trigger is what
+    // makes it participate, which is the mixed-version property: the database
+    // migration is the cutover, not a redeploy of every writer.
+    await prisma.$executeRawUnsafe(`INSERT INTO sync_states
+        (id, organization_id, customer_tenant_id, resource_type, status, updated_at)
+      VALUES (gen_random_uuid(), $1::uuid, $2::uuid, 'DOMAINS', 'SUCCEEDED', now())`,
+    mine.organizationId, mine.tenantId)
+    const invalidated = await authorityState(prisma, mine.organizationId, mine.tenantId)
+    assert.equal(invalidated.pending_invalidations, '1',
+      'an old writer appended through the trigger')
+    assert.equal(invalidated.current_snapshot_id, null,
+      'and current health stopped being current immediately')
+
+    // The NEXT response accounts for it: a higher revision, confirmed current,
+    // with no manual draining, recovery or restart in between.
+    const after = await service.listForIdentity(identityOf(mine), { now: readNow })
+    const atSecond = after.tenants.find(tenant => tenant.id === mine.tenantId)!
+    assert.ok(atSecond.tenantHealth.sourceAuthority.current)
+    assert.equal(BigInt(atSecond.tenantHealth.sourceAuthority.sourceRevision), firstRevision + 1n)
+    const settled = await authorityState(prisma, mine.organizationId, mine.tenantId)
+    assert.equal(settled.pending_invalidations, '0')
+    assert.ok(settled.current_snapshot_id !== null)
+
+    // AN OLD HISTORY WRITER. Released code inserts an untagged row with no
+    // authority interaction. It must neither become current nor disturb what
+    // is, and the next response must not regress.
+    await prisma.$executeRawUnsafe(`INSERT INTO tenant_health_snapshots
+        (id, organization_id, customer_tenant_id, health_model_version, overall_status,
+         payload, evaluated_at)
+      VALUES (gen_random_uuid(), $1::uuid, $2::uuid, 1, 'HEALTHY', '{}'::jsonb, now())`,
+    mine.organizationId, mine.tenantId)
+    assert.deepEqual(await authorityState(prisma, mine.organizationId, mine.tenantId), settled,
+      'an untagged legacy history row cannot move the pointer')
+    const unaffected = await service.listForIdentity(identityOf(mine), { now: readNow })
+    assert.ok(unaffected.tenants.find(tenant => tenant.id === mine.tenantId)!
+      .tenantHealth.sourceAuthority.current,
+    'and the version-aware reader ignores it')
+  })
