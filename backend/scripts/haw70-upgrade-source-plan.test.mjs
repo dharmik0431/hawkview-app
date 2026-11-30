@@ -147,7 +147,7 @@ test('production wrapper stays pinned; valid synthetic-core bytes cannot imperso
   assert.throws(() => createHaw70UpgradeSourcePlan(snapshots), /Baseline snapshot differs/);
   assert.throws(() => createHaw70UpgradeSourcePlan({ ...snapshots, expected: fixture().expected }), /unexpected shape/);
   assert.equal(pins.baselineCommit, '8acedbf42fffa9e9933d454280a7567589c33507');
-  assert.equal(pins.reviewedCandidateCommit, '4e238da30d3d3a00a0833017529809d7a9212c35');
+  assert.equal(pins.reviewedCandidateCommit, '604b594116b94f2bcea3b3566b7aa0f8dcf8d835');
   for (const stage of ['baselineFiles', 'candidateFiles']) {
     const rows = [...pins[stage]].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
     assert.equal(hash(JSON.stringify(rows.map(file => [file.path, file.mode, file.sha256]))),

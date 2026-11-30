@@ -159,8 +159,8 @@ const sha256 = (bytes: Buffer | string): string => createHash('sha256').update(b
  *
  * MEASURED, NOT ASSUMED, and re-measured after the 30 November 2026 writer and
  * history closure. `backend/prisma/migrations` hashes to
- * `cc5b8ab00a3693cc13e00ea4c3353c1d3488a521` at the reviewed candidate
- * `4e238da30d3d3a00a0833017529809d7a9212c35`, with 100 migrations: the 95 of the
+ * `d0a9ade432642d1817f09e2b1d4edc87e3ad48cb` at the reviewed candidate
+ * `604b594116b94f2bcea3b3566b7aa0f8dcf8d835`, with 100 migrations: the 95 of the
  * integrated candidate `09fad71bdb8d4bfa343ca695f21a4a31229522dc`
  * (tree `1a7f46a9fb71e95939c8d6302b91ef3671305d5d`), the three that closed the
  * writer and history gates, and the fourth that corrects the fold's pointer
