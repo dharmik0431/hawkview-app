@@ -79,18 +79,18 @@ const REVIEWED_ENVIRONMENT_KEYS = Object.freeze([
 const REVIEWED_KEYS_SORTED = Object.freeze([...REVIEWED_ENVIRONMENT_KEYS].sort())
 /** The agreed compatibility anchor, as a literal. A compatible older ancestor
  *  is not an automatically accepted repin. */
-const REVIEWED_ANCHOR = 'eaa92ebdd5f7893b50023d819a7c3ddde56a2955'
+const REVIEWED_ANCHOR = '53e2df6b7371e4479f747aaac3365c9c7bf9dc2b'
 /**
  * The historical provenance identities, also literals from the same design
  * section. Comparing these to the implementation's own manifest would repeat
  * exactly the self-derived-oracle defect this slice is correcting.
  */
 const REVIEWED_PINS = Object.freeze({
-  baselineCommit: '8928934406fdcaf5fdb911d2003ac03439b05145',
-  reviewedCandidateCommit: 'a88af992b4ee156a8abf9c1a64c3725055acc42a',
-  baselineSelectedFiles: 85,
-  candidateSelectedFiles: 99,
-  manifestDigest: 'dead85bebbe03f5f7b83843d5d24e37996488d3f77074902d6d1d9ff00d9cab4',
+  baselineCommit: '8acedbf42fffa9e9933d454280a7567589c33507',
+  reviewedCandidateCommit: '09fad71bdb8d4bfa343ca695f21a4a31229522dc',
+  baselineSelectedFiles: 86,
+  candidateSelectedFiles: 100,
+  manifestDigest: '71907bc2120bbcfb125875b0021ad6594d5a497817a271e2466bdb62a21c95d7',
 })
 
 test('the reviewed policy oracle is itself well formed', () => {
@@ -169,7 +169,7 @@ test('valid baseline and candidate proposals yield a frozen, nonexecuting plan',
     // the anchor test below, including a resolvable non-ancestor.
     assert.equal(plan.reviewedMainAnchor.rawAncestorOfCandidate, true)
     assert.equal(plan.reviewedMainAnchor.matchesHistoricalBaseline, true)
-    assert.equal(plan.reviewedMainAnchor.selectedFiles, 85)
+    assert.equal(plan.reviewedMainAnchor.selectedFiles, 86)
     assert.notEqual(plan.reviewedMainAnchor.commit, plan.candidate.commit)
 
     // Derived fixed paths, and the validated stage paths for THIS stage.
@@ -354,7 +354,7 @@ test('the anchor check requires raw ancestry and the exact historical baseline s
   assert.equal(real.executionAllowed, false)
   assert.equal(real.rawAncestorOfCandidate, true)
   assert.equal(real.matchesHistoricalBaseline, true)
-  assert.equal(real.selectedFiles, 85)
+  assert.equal(real.selectedFiles, 86)
   assert.deepEqual(real.differing, [])
   assert.equal(real.candidateTree, headTree)
 
@@ -428,7 +428,7 @@ test('the anchor check requires raw ancestry and the exact historical baseline s
     manifest: { baselineFiles: [] } } as never), /Unexpected adapter input/)
 
   // A WIDER SELECTED NAMESPACE: the reviewed historical candidate is a raw
-  // ancestor and carries all 85 baseline paths, but its selected namespace
+  // ancestor and carries all 86 baseline paths, but its selected namespace
   // holds 14 more. The namespace is enumerated, not merely read path by path,
   // so the extra files are refused instead of ignored.
   assert.throws(() => inspectSelectedNamespaceAgainstBaseline({ repositoryRoot,
@@ -488,16 +488,16 @@ test('changed selected bytes at an ancestor are reported, never silently repinne
   assert.equal(faithful.matchesHistoricalBaseline, true)
   assert.deepEqual(faithful.differing, [])
 
-  // The drifted ancestor keeps the exact 85-path namespace, so it passes
+  // The drifted ancestor keeps the exact 86-path namespace, so it passes
   // enumeration and is caught by the per-file SHA-256 comparison. Stated
   // precisely: the adapter also compares each file's mode, but that half can
   // never differ -- the manifest check and the ls-tree parser both admit only
-  // 100644, and all 85 pinned entries carry it -- so the digest is the live
+  // 100644, and all 86 pinned entries carry it -- so the digest is the live
   // detector and this fixture deliberately keeps the victim's path and mode.
   const drifted = inspectSelectedNamespaceAgainstBaseline({ repositoryRoot: root,
     expectedCandidateCommit: cloneHead, anchorCommit: driftedAnchor })
   assert.equal(drifted.rawAncestorOfCandidate, true)
-  assert.equal(drifted.selectedFiles, 85)
+  assert.equal(drifted.selectedFiles, 86)
   assert.equal(drifted.matchesHistoricalBaseline, false, 'changed bytes must be reported')
   assert.deepEqual(drifted.differing, [victim])
   assert.equal(drifted.executionAllowed, false)

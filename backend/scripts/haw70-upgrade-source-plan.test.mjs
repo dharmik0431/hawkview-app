@@ -34,8 +34,8 @@ test('exact baseline membership, not candidate sorted prefix, yields the fourtee
   const plan = verifyMigrationSourceSnapshots(expected, snapshots);
   assert.equal(plan.executionAllowed, false);
   assert.equal(plan.gitProvenanceVerified, false);
-  assert.equal(plan.baselineFiles.filter(isMigration).length, 80);
-  assert.equal(plan.candidateFiles.filter(isMigration).length, 94);
+  assert.equal(plan.baselineFiles.filter(isMigration).length, 81);
+  assert.equal(plan.candidateFiles.filter(isMigration).length, 95);
   assert.equal(plan.migrationAdditions.length, 14);
   for (const name of baselineOnlyBoundary) assert.ok(plan.baselineFiles.some(file => file.path.includes(name)));
   for (const name of newlyInterleaved) assert.ok(plan.migrationAdditions.some(file => file.path.includes(name)));
@@ -45,11 +45,11 @@ test('exact baseline membership, not candidate sorted prefix, yields the fourtee
   }), plan);
 });
 
-test('wrong first-eighty plan is refused despite the right count and unchanged individual bytes', () => {
+test('wrong first-eighty-one plan is refused despite the right count and unchanged individual bytes', () => {
   const { expected, snapshots } = fixture();
-  snapshots.baselineFiles = [...snapshots.candidateFiles.filter(isMigration).slice(0, 80),
+  snapshots.baselineFiles = [...snapshots.candidateFiles.filter(isMigration).slice(0, 81),
     ...snapshots.baselineFiles.filter(file => !isMigration(file))];
-  assert.equal(snapshots.baselineFiles.length, 85);
+  assert.equal(snapshots.baselineFiles.length, 86);
   for (const name of newlyInterleaved) assert.ok(snapshots.baselineFiles.some(file => file.path.includes(name)));
   for (const name of baselineOnlyBoundary) assert.ok(!snapshots.baselineFiles.some(file => file.path.includes(name)));
   assert.throws(() => verifyMigrationSourceSnapshots(expected, snapshots), /Baseline snapshot differs/);
@@ -146,8 +146,8 @@ test('production wrapper stays pinned; valid synthetic-core bytes cannot imperso
   const { snapshots } = fixture();
   assert.throws(() => createHaw70UpgradeSourcePlan(snapshots), /Baseline snapshot differs/);
   assert.throws(() => createHaw70UpgradeSourcePlan({ ...snapshots, expected: fixture().expected }), /unexpected shape/);
-  assert.equal(pins.baselineCommit, '8928934406fdcaf5fdb911d2003ac03439b05145');
-  assert.equal(pins.reviewedCandidateCommit, 'a88af992b4ee156a8abf9c1a64c3725055acc42a');
+  assert.equal(pins.baselineCommit, '8acedbf42fffa9e9933d454280a7567589c33507');
+  assert.equal(pins.reviewedCandidateCommit, '09fad71bdb8d4bfa343ca695f21a4a31229522dc');
   for (const stage of ['baselineFiles', 'candidateFiles']) {
     const rows = [...pins[stage]].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
     assert.equal(hash(JSON.stringify(rows.map(file => [file.path, file.mode, file.sha256]))),

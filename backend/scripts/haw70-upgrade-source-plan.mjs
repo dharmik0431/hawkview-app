@@ -104,7 +104,7 @@ export function createHaw70UpgradeSourcePlan(snapshots) {
     baselineFiles: pinned.baselineFiles,
     candidateFiles: pinned.candidateFiles,
   }, snapshots);
-  if (plan.baselineFiles.length !== 85 || plan.candidateFiles.length !== 99
+  if (plan.baselineFiles.length !== 86 || plan.candidateFiles.length !== 100
     || plan.migrationAdditions.length !== 14
     || plan.baselineDigest !== pinned.baselineDigest
     || plan.candidateDigest !== pinned.candidateDigest) {

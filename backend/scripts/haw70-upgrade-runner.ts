@@ -157,15 +157,20 @@ const sha256 = (bytes: Buffer | string): string => createHash('sha256').update(b
  * The TRUNCATE-refusal triggers the STAGED CANDIDATE SQL declares, read from
  * the staged bytes rather than hardcoded.
  *
- * MEASURED, NOT ASSUMED. `backend/prisma/migrations` hashes to
- * `e6df95ba81d71a7bc9670b283b256279ac901397` at BOTH the reviewed pin
- * `a88af992b4ee156a8abf9c1a64c3725055acc42a` and the current source, 94
- * migrations each, and a88af992 is in fact the commit that ADDS the
- * truncate-refusal migration -- it is the pinned baseline
- * `8928934406fdcaf5fdb911d2003ac03439b05145` and the main anchor
- * `eaa92ebdd5f7893b50023d819a7c3ddde56a2955` that lack it, at tree
- * `fb1451eb09db43004f7e31f205e9e8a9f4b1385d` with 80 migrations. An earlier
- * version of this comment claimed the opposite and was simply wrong.
+ * MEASURED, NOT ASSUMED, and re-measured after the 30 November 2026
+ * integration onto released main. `backend/prisma/migrations` hashes to
+ * `1a7f46a9fb71e95939c8d6302b91ef3671305d5d` at BOTH the integrated candidate
+ * `09fad71bdb8d4bfa343ca695f21a4a31229522dc` and the current source, 95
+ * migrations each, and that tree CONTAINS the truncate-refusal migration
+ * `20261115003500_tenant_health_truncate_refusal`. The pinned baseline
+ * `8acedbf42fffa9e9933d454280a7567589c33507` and the main anchor
+ * `53e2df6b7371e4479f747aaac3365c9c7bf9dc2b` both LACK it and share the
+ * identical migrations tree `e498d8e179bb8ebc219d1ad9c914951ca26084b7` with 81
+ * migrations -- which is precisely why the anchor can witness the baseline
+ * namespace byte for byte while staying a distinct commit. Two earlier versions
+ * of this comment were wrong: one inverted the presence, and one named
+ * `a88af992` as the commit that ADDS the migration when it merely contains it;
+ * `git log --diff-filter=A` names `e6e0ed9` as the adding commit.
  *
  * So a hardcoded set would be correct TODAY. It is still derived, because the
  * candidate this driver stages comes from the `GITHUB_SHA` claim rather than
@@ -399,8 +404,8 @@ export async function executeHaw70UpgradeStages(
     const candidateExpected = expectedMigrations(stageRoot, 'candidate')
     counts.baselineMigrations = baselineExpected.length
     counts.candidateMigrations = candidateExpected.length
-    if (baselineExpected.length !== 80) throw new Haw70WitnessMismatch('baseline migration inventory')
-    if (candidateExpected.length !== 94) throw new Haw70WitnessMismatch('candidate migration inventory')
+    if (baselineExpected.length !== 81) throw new Haw70WitnessMismatch('baseline migration inventory')
+    if (candidateExpected.length !== 95) throw new Haw70WitnessMismatch('candidate migration inventory')
     const additions = candidateExpected.map(entry => entry.name)
       .filter(name => !baselineExpected.some(base => base.name === name))
     counts.additions = additions.length
@@ -736,7 +741,7 @@ export const HAW70_WRITER_TRIGGER_RELATIONS: readonly string[] = Object.freeze([
   'tenant_health_snapshots', 'tenant_health_source_authorities',
 ])
 
-export const HAW70_REVIEWED_MAIN_ANCHOR = 'eaa92ebdd5f7893b50023d819a7c3ddde56a2955'
+export const HAW70_REVIEWED_MAIN_ANCHOR = '53e2df6b7371e4479f747aaac3365c9c7bf9dc2b'
 const DEPLOY_OUTPUT_CAP = 1 << 20
 const DEPLOY_TIMEOUT_MS = 300_000
 const PRISMA_CLI_ENTRY = 'node_modules/prisma/build/index.js'

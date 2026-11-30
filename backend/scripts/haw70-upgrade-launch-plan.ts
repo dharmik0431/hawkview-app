@@ -49,7 +49,7 @@ export type Haw70LaunchStage = 'baseline' | 'candidate'
  * protected-main commit this design was reviewed against. A later main needs a
  * fresh review of this policy, not a silent repin.
  */
-export const HAW70_REVIEWED_MAIN_ANCHOR = 'eaa92ebdd5f7893b50023d819a7c3ddde56a2955'
+export const HAW70_REVIEWED_MAIN_ANCHOR = '53e2df6b7371e4479f747aaac3365c9c7bf9dc2b'
 
 /** Fixed, derived, never supplied. */
 const PRISMA_CLI_ENTRY = 'node_modules/prisma/build/index.js'
