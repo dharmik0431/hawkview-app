@@ -13,13 +13,22 @@
 --    revision R left the row referencing an R snapshot at revision R+1 and the
 --    whole transaction -- fold AND history row -- rolled back at COMMIT.
 --
---    This was not an edge case. It is the normal second publication: publish at
---    R, let any health input append, publish again. Every subsequent
---    publication for that tenant failed, and `persistTenantHealthSnapshot`
---    catches the error, so the only symptom was a warning line. The existing
---    cases missed it because their fixtures start unpointed, their old-writer
---    case repoints immediately, and the fixture helper clears pending rows by
---    hand before pointing.
+--    WHICH PUBLICATIONS ACTUALLY FAILED, stated precisely. An earlier version of
+--    this comment claimed every later publication failed. That was too broad: a
+--    publication that REPLACES the pointer writes a new snapshot and a matching
+--    `current_observation_sequence`, so its tuple is consistent again by COMMIT
+--    and the deferred constraint is satisfied. The failing shape is a consuming
+--    fold followed by an exit that does NOT repoint -- a recorded refusal, or a
+--    deduplicated non-current evaluation -- after a prior pointer existed. That
+--    needs a capture which has gone stale, from concurrency or from a capture
+--    taken after the inputs were read, so it is a racy path rather than the
+--    ordinary one. It still rolls back the fold AND the history row, and
+--    `persistTenantHealthSnapshot` catches the error, so the only symptom was a
+--    warning line.
+--
+--    The existing cases missed it because their fixtures start unpointed, their
+--    old-writer case repoints immediately, and the fixture helper clears pending
+--    rows by hand before pointing.
 --
 --    The fold now clears the pointer exactly when it consumes at least one
 --    append, and preserves a valid pointer when it consumes none. That makes
