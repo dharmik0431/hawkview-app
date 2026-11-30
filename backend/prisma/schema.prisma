@@ -618,6 +618,7 @@ model Organization {
   identityRiskOperationalControls IdentityRiskOperationalControl[]
   healthSnapshots      TenantHealthSnapshot[]
   healthSourceAuthorities TenantHealthSourceAuthority[]
+  healthSourceInvalidations TenantHealthSourceInvalidation[]
   notifications      Notification[]
   microsoftConsentAttempts MicrosoftConsentAttempt[]
   notificationPreferences NotificationPreference[]
@@ -949,6 +950,36 @@ model TenantHealthSourceAuthority {
   @@id([organizationId, customerTenantId])
   @@unique([currentSnapshotId, organizationId, customerTenantId, incarnation, sourceRevision, currentObservationSequence], map: "tenant_health_source_authorities_exact_pointer_key")
   @@map("tenant_health_source_authorities")
+}
+
+// Append-only pending-invalidation log for the five saved-health input sources
+// added by 20261130190200 (tenant row, connection, licenses, collection field
+// states, activity subscriptions). An appending source takes NO authority row
+// lock, which is what keeps those five out of the multi-row direct-writer lock
+// cycle the modeled license placement demonstrates.
+//
+// There is deliberately no customerTenant relation, for the same reason the
+// authority has none: a deleted tenant must not drag its scope out of the
+// record before the tombstone is read. The tombstone and the tenant-insert
+// re-incarnation each discard the scope's pending rows in their own statement.
+//
+// Effective authority state is the SQL view `tenant_health_source_authority_state`,
+// which folds these rows into the authority row. It is read through raw SQL
+// rather than modelled here, because a Prisma view would make an inactive
+// protocol look like part of the generated read surface.
+model TenantHealthSourceInvalidation {
+  id               BigInt   @id @default(autoincrement())
+  organizationId   String   @map("organization_id") @db.Uuid
+  customerTenantId String   @map("customer_tenant_id") @db.Uuid
+  // Diagnosis only. The fold never reads it.
+  sourceTable      String   @map("source_table") @db.Text
+  // Deliberately clock_timestamp(): an append records that a source statement
+  // ran, not a transaction boundary, and nothing orders on it.
+  recordedAt       DateTime @default(dbgenerated("clock_timestamp()")) @map("recorded_at") @db.Timestamptz(6)
+  organization     Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+
+  @@index([organizationId, customerTenantId, id], map: "tenant_health_source_invalidations_scope_idx")
+  @@map("tenant_health_source_invalidations")
 }
 
 // Inactive completion-only receipts. The future reconciliation transaction must

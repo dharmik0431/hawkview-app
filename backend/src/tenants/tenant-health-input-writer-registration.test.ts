@@ -1,0 +1,162 @@
+import assert from 'node:assert/strict'
+import { readFileSync, readdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import test from 'node:test'
+import { TenantsService } from './tenants.service.js'
+
+/**
+ * The registered saved-health input columns in
+ * `20261130190200_tenant_health_remaining_input_writers` must be exactly the
+ * columns the tenant read selects, plus the scope key.
+ *
+ * This is the control that makes the migration's INCLUDE list safe to be an
+ * include list. A column added to `tenantSelect()` can reach the saved
+ * projection; if it is not also registered, its writes stop invalidating and
+ * nothing else in the system notices. An exclude list would have failed the
+ * other way, silently invalidating on every poll of a high-churn column.
+ *
+ * It reads the migration TEXT on purpose. The installed function is only
+ * observable against real PostgreSQL, so the registered CI physical witness
+ * checks the installed definition; this checks that the committed source says
+ * the same thing, which is what fails fast in the ordinary suite.
+ */
+
+const migrationsRoot = fileURLToPath(new URL('../../prisma/migrations/', import.meta.url))
+
+const migration = readFileSync(join(migrationsRoot,
+  '20261130190200_tenant_health_remaining_input_writers', 'migration.sql'), 'utf8')
+
+/**
+ * Every committed migration, concatenated. The truncate refusal is cumulative:
+ * `customer_tenants` was guarded by 20261115003500 and must NOT be guarded
+ * twice, so the guard is asserted over the whole history rather than over the
+ * one migration that happens to add four of the five.
+ */
+const allMigrations = readdirSync(migrationsRoot, { withFileTypes: true })
+  .filter(entry => entry.isDirectory())
+  .map(entry => readFileSync(join(migrationsRoot, entry.name, 'migration.sql'), 'utf8'))
+  .join('\n')
+
+function registeredColumns(): Map<string, string[]> {
+  const body = migration.slice(
+    migration.indexOf('CREATE FUNCTION public.tenant_health_input_columns'),
+    migration.indexOf('CREATE FUNCTION public.tenant_health_input_projection'))
+  assert.ok(body.length > 0, 'the registered-column function must be present')
+  const registered = new Map<string, string[]>()
+  const pattern = /WHEN 'public\.([a-z0-9_]+)'::regclass THEN\s*\n\s*ARRAY\[([^\]]*)\]/g
+  for (const match of body.matchAll(pattern)) {
+    const columns = [...match[2].matchAll(/'([a-z0-9_]+)'/g)].map(entry => entry[1])
+    assert.equal(new Set(columns).size, columns.length, `${match[1]} registers a column twice`)
+    registered.set(match[1], columns)
+  }
+  return registered
+}
+
+/** The actual selector, called rather than parsed. */
+function tenantSelect(): Record<string, unknown> {
+  const service = new TenantsService({} as never, {} as never, {} as never)
+  return (service as unknown as { tenantSelect(): Record<string, unknown> }).tenantSelect()
+}
+
+const snake = (name: string) => name.replace(/[A-Z]/g, letter => `_${letter.toLowerCase()}`)
+
+function selectedColumns(select: unknown): string[] {
+  const entries = (select as { select: Record<string, true> }).select
+  return Object.keys(entries).map(snake).sort()
+}
+
+/**
+ * The five sources this migration adds, each with the relation that supplies it
+ * and the scope key its rows carry. `customer_tenants` is the tenant row
+ * itself, so its scope key is `id`, not `customer_tenant_id`.
+ */
+const SOURCES = [
+  { table: 'customer_tenants', relation: null, key: ['organization_id', 'id'] },
+  { table: 'tenant_connections', relation: 'connection', key: ['organization_id', 'customer_tenant_id'] },
+  { table: 'tenant_licenses', relation: 'tenantLicenses', key: ['organization_id', 'customer_tenant_id'] },
+  { table: 'tenant_collection_field_states', relation: 'collectionFieldStates', key: ['organization_id', 'customer_tenant_id'] },
+  { table: 'm365_activity_subscriptions', relation: 'm365ActivitySubscriptions', key: ['organization_id', 'customer_tenant_id'] },
+] as const
+
+test('HAW-70 every registered input source registers exactly its selected columns', () => {
+  const registered = registeredColumns()
+  const select = tenantSelect()
+  assert.deepEqual([...registered.keys()].sort(), SOURCES.map(source => source.table).sort(),
+    'the registered sources and the five added sources must be the same set')
+  for (const source of SOURCES) {
+    const selected = source.relation === null
+      // The tenant row's own scalar selections. `organization` is a relation
+      // that resolves to the organizations table, not a tenant column.
+      ? Object.entries(select)
+        .filter(([name, value]) => value === true && name !== 'organization')
+        .map(([name]) => snake(name)).sort()
+      : selectedColumns(select[source.relation])
+    assert.ok(selected.length > 0, `${source.table}: the selector must select something`)
+    const expected = [...new Set([...source.key, ...selected])].sort()
+    assert.deepEqual(registered.get(source.table)!.slice().sort(), expected,
+      `${source.table}: registered columns must equal the selected columns plus the scope key`)
+  }
+})
+
+test('HAW-70 the earlier sources keep their own invalidators and are not re-registered', () => {
+  const registered = registeredColumns()
+  for (const table of ['sync_states', 'tenant_entra_snapshots', 'directory_audit_logs']) {
+    assert.equal(registered.has(table), false,
+      `${table} has its own integrated invalidator; registering it here would install a second one`)
+  }
+})
+
+test('HAW-70 each added source invalidates on insert, update and delete, and refuses truncate', () => {
+  for (const source of SOURCES) {
+    const operations = source.table === 'customer_tenants'
+      // INSERT and DELETE already have dedicated lifecycle functions; only the
+      // missing UPDATE is added here.
+      ? ['UPDATE']
+      : ['INSERT', 'UPDATE', 'DELETE']
+    for (const operation of operations) {
+      const trigger = new RegExp(
+        `AFTER ${operation} ON public\\.${source.table}\\n` +
+        `REFERENCING [^\\n]*\\n` +
+        `FOR EACH STATEMENT`)
+      assert.match(migration, trigger, `${source.table}: missing AFTER ${operation} statement invalidator`)
+    }
+    const guard = new RegExp(`BEFORE TRUNCATE ON public\\.${source.table}\\n?\\s*FOR EACH STATEMENT`, 'g')
+    assert.equal([...allMigrations.matchAll(guard)].length, 1,
+      `${source.table}: exactly one TRUNCATE refusal, because TRUNCATE runs no DELETE invalidator`)
+    assert.match(allMigrations,
+      new RegExp(`ALTER TABLE public\\.${source.table}\\s*\\n?\\s*ENABLE ALWAYS TRIGGER tenant_health_refuse_truncate`),
+      `${source.table}: the truncate refusal must survive replica mode`)
+  }
+})
+
+test('HAW-70 appending sources take no authority row lock', () => {
+  const body = migration.slice(migration.indexOf('CREATE FUNCTION public.tenant_health_input_columns'))
+  // The whole reason these five can exist is that they never acquire
+  // authority(organization, tenant) inside a source statement. An UPDATE or a
+  // FOR UPDATE against the authority table here would reintroduce the
+  // multi-row direct-writer lock cycle the modeled license case demonstrates.
+  assert.doesNotMatch(body, /UPDATE public\.tenant_health_source_authorities/,
+    'an appending source must not update the authority row')
+  assert.doesNotMatch(body, /tenant_health_source_authorities[\s\S]{0,200}?FOR (NO KEY )?UPDATE/,
+    'an appending source must not lock the authority row')
+  assert.match(body, /INSERT INTO public\.tenant_health_source_invalidations/,
+    'an appending source must append')
+})
+
+test('HAW-70 the tenant scope key cannot be changed under an authority', () => {
+  // The authority is keyed on the scope and deliberately has no tenant foreign
+  // key, so a move would leave its incarnation and pointer behind under the old
+  // scope. The snapshot foreign keys already refuse the move once history
+  // exists; this refusal covers a tenant that has no history row yet.
+  assert.match(migration, /TENANT_HEALTH_TENANT_SCOPE_MOVE_REFUSED/)
+  assert.match(migration, /FULL JOIN tenant_updated_new_rows/)
+})
+
+test('HAW-70 an unregistered source or a vanished column fails the source transaction', () => {
+  // Fail closed in both directions: a trigger installed on a table nobody
+  // registered, and a registered column the row does not have.
+  assert.match(migration, /TENANT_HEALTH_UNREGISTERED_INPUT_SOURCE/)
+  assert.match(migration, /TENANT_HEALTH_INPUT_COLUMN_ABSENT/)
+  assert.match(migration, /WHERE NOT row_data \? name/)
+})

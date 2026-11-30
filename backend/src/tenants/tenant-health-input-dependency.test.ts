@@ -9,6 +9,10 @@ import { deriveTenantHealth, TENANT_HEALTH_RESOURCE_REGISTRY } from './tenant-he
 import type { AuditEvidenceForTenant } from './tenant-health-audit-evidence.js'
 import type { TenantSyncFreshness } from './service-sync-freshness.js'
 import { TenantsService } from './tenants.service.js'
+import {
+  createHealthPublicationDouble,
+  syntheticObservation,
+} from './tenant-health-publication-test-double.js'
 
 // Pin the current persisted projection, not the entire neighboring tenant API
 // response. These synthetic mapper/writer witnesses do not prove DB coherence.
@@ -63,25 +67,59 @@ function harness(t: TestContext) {
   t.mock.timers.enable({ apis: ['Date'], now })
   t.mock.method(Logger.prototype, 'debug', () => {})
   const writes: HistoryWrite[] = []
-  const service = new TenantsService({ tenantHealthSnapshot: {
-    findFirst: async () => null,
-    create: async ({ data }: { data: HistoryWrite }) => { writes.push(structuredClone(data)); return data },
-  } } as never, {
+  // The authority protocol is answered synthetically. These cases are about
+  // which inputs reach the saved projection, not about locking or folding, so
+  // the authority stays live, unmoved and unpointed throughout and every
+  // evaluation publishes. That is what keeps one write per recorded evaluation,
+  // which is the assertion below.
+  const publication = createHealthPublicationDouble()
+  let allocated = 0n
+  const prisma: Record<string, unknown> = {
+    tenantHealthSnapshot: {
+      findFirst: async () => null,
+      create: async ({ data }: { data: HistoryWrite }) => {
+        writes.push(structuredClone(data))
+        return { id: `synthetic-snapshot-${writes.length}` }
+      },
+    },
+    $queryRawUnsafe: async (sql: string, ...params: unknown[]) => {
+      const answered = await publication.answer(sql, params)
+      assert.ok(answered !== undefined, `Unexpected statement reached the double: ${sql}`)
+      return answered
+    },
+  }
+  prisma.$transaction = async (run: (tx: unknown) => Promise<unknown>) => run(prisma)
+  const service = new TenantsService(prisma as never, {
     getRequiredPermissions: () => CONNECTION_REQUIRED_PERMISSIONS.map(name => ({ name })),
     getAccessContract: () => ({ connectionRequiredPermissions: CONNECTION_REQUIRED_PERMISSIONS }),
   } as never, {} as never) as unknown as {
     mapTenant(tenant: ReturnType<typeof fixture>, audit: AuditEvidenceForTenant | null, now: Date): Mapped;
-    persistTenantHealthSnapshot(tenant: ReturnType<typeof fixture>, health: Mapped['tenantHealth'], freshness: TenantSyncFreshness): Promise<void>;
+    persistTenantHealthSnapshot(tenant: ReturnType<typeof fixture>, health: Mapped['tenantHealth'], freshness: TenantSyncFreshness, observation: ReturnType<typeof syntheticObservation>): Promise<void>;
   }
   return async (tenant: ReturnType<typeof fixture>, audit: AuditEvidenceForTenant | null = completeAudit()) => {
     const mapped = service.mapTenant(tenant, audit, now)
     const before = writes.length
-    await service.persistTenantHealthSnapshot(tenant, mapped.tenantHealth, mapped.syncFreshness)
+    const scope = { organizationId: tenant.organization.id, customerTenantId: tenant.id }
+    allocated += 1n
+    await service.persistTenantHealthSnapshot(tenant, mapped.tenantHealth, mapped.syncFreshness,
+      syntheticObservation(publication.authorityFor(scope), allocated))
     assert.equal(writes.length, before + 1, 'The actual history writer must reach its synthetic sink')
     const saved = writes.at(-1)!
     assert.equal(saved.organizationId, tenant.organization.id)
     assert.equal(saved.customerTenantId, tenant.id)
     assert.deepEqual(saved.payload, { ...mapped.tenantHealth, syncFreshness: mapped.syncFreshness })
+    // Every saved evaluation carries the exact source version it was computed
+    // from and becomes the current pointer. An untagged row here would mean the
+    // writer reverted to the untrusted form these cases are meant to exclude.
+    const tagged = saved as HistoryWrite & {
+      sourceIncarnation: string | null; sourceRevision: bigint | null; observationSequence: bigint | null
+    }
+    assert.equal(tagged.sourceIncarnation, publication.authorityFor(scope)!.incarnation)
+    assert.equal(tagged.sourceRevision, publication.authorityFor(scope)!.sourceRevision)
+    assert.equal(tagged.observationSequence, allocated)
+    assert.deepEqual(publication.pointed.at(-1), {
+      ...scope, snapshotId: `synthetic-snapshot-${writes.length}`, observationSequence: allocated,
+    })
     return { mapped, payload: saved.payload }
   }
 }

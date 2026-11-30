@@ -9,6 +9,7 @@ import {
 } from './tenant-health-audit-evidence.js'
 import { TENANT_HEALTH_MODEL_VERSION, TENANT_HEALTH_RESOURCE_REGISTRY } from './tenant-health.js'
 import { TenantsService } from './tenants.service.js'
+import { createHealthPublicationDouble } from './tenant-health-publication-test-double.js'
 
 /**
  * Consumer integration for the tenant-scoped audit-evidence reader.
@@ -182,6 +183,13 @@ function harness(options: Options = {}) {
   const writes: any[] = []
   const events: string[] = []
   const concurrency = { activeReads: 0, peakReads: 0, activeHistory: 0, peakHistory: 0 }
+  // One live, unmoved authority per fixture tenant, so every evaluation this
+  // harness produces publishes and the history write/read counts these cases
+  // measure are unchanged by the protocol.
+  const publication = createHealthPublicationDouble({
+    scopesFor: (organizationId) =>
+      tenants.filter(t => t.organization.id === organizationId).map(t => t.id),
+  })
   const prisma: any = {
     user: { findUnique: async () => ({ disabledAt: null,
       memberships: (options.organizations ?? [ORG]).map(organizationId => ({
@@ -199,6 +207,11 @@ function harness(options: Options = {}) {
       findUniqueOrThrow: async () => tenants[0],
     },
     $queryRawUnsafe: async (sql: string, ...params: unknown[]) => {
+      // Answered before the audit projection and deliberately outside `reads`,
+      // `events` and the read-concurrency counters: those measure the audit
+      // evidence traversal, and publication statements are not part of it.
+      const answered = await publication.answer(sql, params)
+      if (answered !== undefined) return answered
       if (!sql.includes('directory_audit_logs')) return []
       const read = { sql, params, pairs: pairsOf(params) }
       const index = reads.length
@@ -230,15 +243,16 @@ function harness(options: Options = {}) {
         options.onCreate?.(data)
         events.push(`write:${data.customerTenantId}`)
         writes.push(data)
-        return data
+        return { id: `synthetic-snapshot-${writes.length}` }
       },
     },
     markInitialSyncDue: undefined,
   }
+  prisma.$transaction = async (run: (tx: unknown) => Promise<unknown>) => run(prisma)
   const service = new TenantsService(prisma, consent as never, {} as never)
   const warnings: string[] = []
   ;(service as any).logger = { debug() {}, warn(message: string) { warnings.push(message) } }
-  return { service, prisma, reads, writes, events, concurrency, warnings, tenants }
+  return { service, prisma, reads, writes, events, concurrency, warnings, tenants, publication }
 }
 
 const list = (h: ReturnType<typeof harness>) =>

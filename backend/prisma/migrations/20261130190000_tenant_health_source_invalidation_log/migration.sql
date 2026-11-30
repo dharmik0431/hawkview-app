@@ -1,0 +1,121 @@
+-- HAW-70 source-invalidation log: the recording mechanism for the five
+-- remaining saved-health input writers, added by 20261130190200.
+--
+-- WHY A LOG AND NOT FIVE MORE ROW-UPDATING INVALIDATORS. The three integrated
+-- invalidators update the authority ROW inside the source statement, so a
+-- source transaction holds authority(organization, tenant) from its first
+-- participating statement until commit.
+-- `tenant-health-source-authority.database-integration.test.ts` ("modeled
+-- license invalidation placement exposes the multi-row direct-writer lock
+-- cycle") demonstrates the resulting cycle with REAL locks: A holds source row
+-- 0 and the authority and wants row 1; B holds row 1 and wants the authority.
+-- Exactly one participant is a 40P01 victim. No trigger ordering fixes it,
+-- because the initiating row lock is taken BEFORE any AFTER trigger can run,
+-- so no trigger can establish a total order that begins at the authority. A
+-- cooperating advisory lock does not fix it either: direct DML and old
+-- application processes take none, which is precisely what the delivery plan
+-- means by "merely reusing a lock string is insufficient if an old writer
+-- bypasses the new authority". Adding five more row-updating invalidators would
+-- multiply that class across five more tables and every cross-table pair.
+--
+-- WHAT APPENDING SOURCES DO INSTEAD. They take NO authority lock. They append
+-- one row per affected scope per statement. Appends never conflict with each
+-- other, with the publisher, or with tenant lifecycle, so for these five the
+-- cycle class does not exist rather than being narrowed.
+--
+-- WHAT IS NOT CHANGED. The three integrated invalidators keep their reviewed
+-- row-updating placement, their exact revision deltas and their documented
+-- residual limitation. This log does not retrofit them. The effective state
+-- below therefore folds BOTH mechanisms: the row's own revision, which those
+-- three advance, plus pending appends from the five.
+--
+-- OBSERVABLE CONTRACT. `tenant_health_source_authority_state` reports exactly
+-- what a row-updating invalidator would have committed for the same statements:
+-- source_revision advances by one per invalidating statement, and a single
+-- pending append clears the current pointer and observation sequence.
+-- Incarnation and liveness stay on the row, because tenant insert and deletion
+-- legitimately own them and are never folded.
+--
+-- STILL INACTIVE. Nothing reads or writes current health through this. No
+-- reader is activated and no reconciliation receipt is extended.
+BEGIN;
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '15s';
+
+CREATE TABLE "tenant_health_source_invalidations" (
+  "id" bigserial NOT NULL,
+  "organization_id" uuid NOT NULL,
+  "customer_tenant_id" uuid NOT NULL,
+  -- Diagnosis only. The fold never reads it, so a new participating source
+  -- cannot change an existing scope's effective revision by its name.
+  "source_table" text NOT NULL,
+  -- Diagnosis only, and deliberately clock_timestamp(): an append is evidence
+  -- that a source statement ran, not evidence of a transaction boundary.
+  "recorded_at" timestamptz(6) NOT NULL DEFAULT clock_timestamp(),
+  CONSTRAINT "tenant_health_source_invalidations_pkey" PRIMARY KEY ("id"),
+  CONSTRAINT "tenant_health_source_invalidations_source_table_nonempty"
+    CHECK (length("source_table") > 0),
+  -- No tenant FK, for the same reason the authority has none: a deleted tenant
+  -- must not drag its scope out of the record before the tombstone is read.
+  -- Organization deletion removes the private scope.
+  CONSTRAINT "tenant_health_source_invalidations_organization_id_fkey"
+    FOREIGN KEY ("organization_id") REFERENCES "organizations"("id")
+    ON DELETE CASCADE ON UPDATE RESTRICT
+);
+
+-- The fold and the publisher's exact-id drain are the only two access paths.
+CREATE INDEX "tenant_health_source_invalidations_scope_idx"
+  ON "tenant_health_source_invalidations" ("organization_id", "customer_tenant_id", "id");
+
+-- Effective authority state. `source_revision` and the pointer are exactly what
+-- a row-updating invalidator would have committed for the same statements.
+-- Fail-closed by construction: a pending append can only clear a pointer, never
+-- produce one, and an unknown scope yields no row at all.
+CREATE VIEW "tenant_health_source_authority_state" AS
+SELECT authority.organization_id,
+       authority.customer_tenant_id,
+       authority.incarnation,
+       authority.live,
+       authority.source_revision + pending.appended AS source_revision,
+       CASE WHEN pending.appended = 0 THEN authority.current_snapshot_id ELSE NULL END
+         AS current_snapshot_id,
+       CASE WHEN pending.appended = 0 THEN authority.current_observation_sequence ELSE 0 END
+         AS current_observation_sequence,
+       authority.source_revision AS committed_source_revision,
+       pending.appended AS pending_invalidations,
+       pending.highest_pending_id
+  FROM public.tenant_health_source_authorities AS authority
+  CROSS JOIN LATERAL (
+    SELECT count(*)::bigint AS appended, max(invalidation.id) AS highest_pending_id
+      FROM public.tenant_health_source_invalidations AS invalidation
+     WHERE invalidation.organization_id = authority.organization_id
+       AND invalidation.customer_tenant_id = authority.customer_tenant_id
+  ) AS pending;
+
+ALTER TABLE "tenant_health_source_invalidations" ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON "tenant_health_source_invalidations" FROM PUBLIC;
+REVOKE ALL ON SEQUENCE "tenant_health_source_invalidations_id_seq" FROM PUBLIC;
+REVOKE ALL ON "tenant_health_source_authority_state" FROM PUBLIC;
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+    REVOKE ALL ON "tenant_health_source_invalidations" FROM anon;
+    REVOKE ALL ON SEQUENCE "tenant_health_source_invalidations_id_seq" FROM anon;
+    REVOKE ALL ON "tenant_health_source_authority_state" FROM anon;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+    REVOKE ALL ON "tenant_health_source_invalidations" FROM authenticated;
+    REVOKE ALL ON SEQUENCE "tenant_health_source_invalidations_id_seq" FROM authenticated;
+    REVOKE ALL ON "tenant_health_source_authority_state" FROM authenticated;
+  END IF;
+END $$;
+
+-- TRUNCATE on the log would silently restore a stale pointer for every pending
+-- scope at once. Refuse it exactly as the other protocol tables do.
+CREATE TRIGGER tenant_health_refuse_truncate
+BEFORE TRUNCATE ON public.tenant_health_source_invalidations
+FOR EACH STATEMENT EXECUTE FUNCTION public.tenant_health_refuse_truncate();
+ALTER TABLE public.tenant_health_source_invalidations
+  ENABLE ALWAYS TRIGGER tenant_health_refuse_truncate;
+
+COMMIT;

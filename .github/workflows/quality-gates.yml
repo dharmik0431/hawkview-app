@@ -61,6 +61,90 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run build
+
+  # ---------------------------------------------------------------------------
+  # HAW-70 source suites. Separated from `backend-quality` on measured grounds,
+  # not for tidiness: see the pointer comment in that job. The work MOVES, it
+  # is not duplicated, so the total hosted minutes are unchanged and no
+  # capacity is added -- this is the same standard hosted runner class, running
+  # concurrently with the other two jobs.
+  #
+  # There is deliberately no `services:` block and no DATABASE_URL. These
+  # suites verify Git objects, materialize staged trees and check a launch
+  # plan; "nonconnecting" is now a property of the runner they execute on
+  # rather than a claim about where the step sits in a longer job.
+  # ---------------------------------------------------------------------------
+  haw70-source-suites:
+    name: HAW-70 source suites
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      TZ: UTC
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The HAW-70 suites verify genuine Git objects: they walk raw ancestry
+          # to pinned commits, read the selected tree at those commits and hash
+          # the blobs. A shallow clone cannot satisfy any of that.
+          fetch-depth: 0
+          # Later steps run test code that spawns Git. It must not inherit the
+          # checkout credential.
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            backend/package-lock.json
+      - name: Install root dependencies for cross-layer tests
+        working-directory: .
+        run: npm ci
+      - run: npm ci
+      - name: Refuse real dotenv inputs before the HAW-70 TypeScript suites
+        working-directory: .
+        shell: bash
+        run: |
+          set -uo pipefail
+          status=0
+          # The dedicated config control observes a loader route under a
+          # synthetic child environment. A real dotenv file or an ambient
+          # DOTENV_CONFIG_* override would make that observation depend on
+          # inputs this job does not control, so the job REFUSES rather than
+          # deleting or ignoring them. Names only are reported; no value is
+          # ever read or printed.
+          for candidate in .env .env.local backend/.env backend/.env.local; do
+            if [ -e "$candidate" ]; then
+              echo "refusing: $candidate is present and must not be supplied to this job"
+              status=1
+            fi
+          done
+          for name in $(compgen -v | grep '^DOTENV_CONFIG_' || true); do
+            echo "refusing: ambient $name is set"
+            status=1
+          done
+          if [ "$status" -ne 0 ]; then
+            echo 'The HAW-70 configuration control requires no real dotenv input.'
+          fi
+          exit "$status"
+      - name: HAW-70 narrow consumer typecheck
+        run: ./node_modules/.bin/tsc --noEmit -p tsconfig.haw70-scripts.json
+      - name: HAW-70 TypeScript suites, serial and nonconnecting
+        env:
+          # Set at the step, so both are in place before Node starts and before
+          # any loader initialises.
+          JITI_FS_CACHE: 'false'
+          TSX_DISABLE_CACHE: '1'
+        run: >-
+          node --import tsx --test --test-concurrency=1
+          scripts/haw70-upgrade-target.test.ts
+          scripts/haw70-upgrade-config.test.ts
+          scripts/haw70-upgrade-launch-plan.test.ts
+          scripts/haw70-upgrade-runner.test.ts
+
   backend-quality:
     name: Backend quality and database integration
     runs-on: ubuntu-latest
@@ -116,52 +200,22 @@ jobs:
         run: npm ci
       - run: npm ci
       # ---------------------------------------------------------------------
-      # HAW-70 registration. These run after BOTH dependency installs and
-      # BEFORE db:generate, db:validate, the migration deploy, the broad
-      # application tests and the build, so a failure here is attributable to
-      # the HAW-70 closure rather than to database or application state. They
-      # add no database, migration CLI, provider or application execution.
+      # HAW-70 TypeScript suites are NOT here. They run in the
+      # `haw70-source-suites` job, which has no database service at all.
+      #
+      # They were registered in this job, immediately before db:generate, so a
+      # failure was attributable to the HAW-70 closure rather than to database
+      # or application state. A separate job gives that attribution more
+      # strongly AND fixes a measured feasibility defect: the runner suite
+      # alone measured 1,605,733 ms (26m46s) running its 96 staged
+      # materialization cases serially, inside a 25-minute deadline that also
+      # has to cover the migration deploy, the physical database phase, the
+      # build, the image build and the cron smoke. The deadline below is
+      # PRESERVED at 25 minutes rather than extended, and no case is dropped.
+      #
+      # The staged baseline-to-candidate upgrade driver below stays here: it is
+      # the only HAW-70 step that needs the disposable database service.
       # ---------------------------------------------------------------------
-      - name: Refuse real dotenv inputs before the HAW-70 TypeScript suites
-        working-directory: .
-        shell: bash
-        run: |
-          set -uo pipefail
-          status=0
-          # The dedicated config control observes a loader route under a
-          # synthetic child environment. A real dotenv file or an ambient
-          # DOTENV_CONFIG_* override would make that observation depend on
-          # inputs this job does not control, so the job REFUSES rather than
-          # deleting or ignoring them. Names only are reported; no value is
-          # ever read or printed.
-          for candidate in .env .env.local backend/.env backend/.env.local; do
-            if [ -e "$candidate" ]; then
-              echo "refusing: $candidate is present and must not be supplied to this job"
-              status=1
-            fi
-          done
-          for name in $(compgen -v | grep '^DOTENV_CONFIG_' || true); do
-            echo "refusing: ambient $name is set"
-            status=1
-          done
-          if [ "$status" -ne 0 ]; then
-            echo 'The HAW-70 configuration control requires no real dotenv input.'
-          fi
-          exit "$status"
-      - name: HAW-70 narrow consumer typecheck
-        run: ./node_modules/.bin/tsc --noEmit -p tsconfig.haw70-scripts.json
-      - name: HAW-70 TypeScript suites, serial and nonconnecting
-        env:
-          # Set at the step, so both are in place before Node starts and before
-          # any loader initialises.
-          JITI_FS_CACHE: 'false'
-          TSX_DISABLE_CACHE: '1'
-        run: >-
-          node --import tsx --test --test-concurrency=1
-          scripts/haw70-upgrade-target.test.ts
-          scripts/haw70-upgrade-config.test.ts
-          scripts/haw70-upgrade-launch-plan.test.ts
-          scripts/haw70-upgrade-runner.test.ts
       - run: npm run db:generate
       - run: npm run db:validate
       # -------------------------------------------------------------------

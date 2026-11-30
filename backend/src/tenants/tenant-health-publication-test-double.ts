@@ -1,0 +1,179 @@
+/**
+ * A synthetic answer for the HAW-70 saved-health authority protocol, shared by
+ * every existing synthetic witness of the history writer.
+ *
+ * It exists so those witnesses keep measuring what they were written to
+ * measure. They instrument the history read and write -- including how many are
+ * in flight at once -- and the publication protocol added three authority
+ * statements and a transaction around them. Teaching each double its own
+ * version of those statements would have produced four slightly different
+ * answers, and a difference between them would read as a behaviour difference.
+ *
+ * This is a FAKE. It proves wiring, argument shape and outcome selection. It
+ * proves nothing about locking, folding, concurrency or the exact-pointer
+ * foreign key, all of which are only observable against real PostgreSQL in the
+ * registered disposable job.
+ */
+
+export type SyntheticAuthority = {
+  incarnation: string
+  sourceRevision: bigint
+  live: boolean
+  currentObservationSequence: bigint
+  /** Appends waiting to be folded; the fold adds these to `sourceRevision`. */
+  pending: bigint
+}
+
+export type SyntheticScope = { organizationId: string; customerTenantId: string }
+
+export type PointedSnapshot = {
+  organizationId: string
+  customerTenantId: string
+  snapshotId: string
+  observationSequence: bigint
+}
+
+export const SYNTHETIC_INCARNATION = '2f1a7c64-0d3b-4e55-9a21-7c0e5b84d6f3'
+
+export function syntheticAuthority(overrides: Partial<SyntheticAuthority> = {}): SyntheticAuthority {
+  return {
+    incarnation: SYNTHETIC_INCARNATION,
+    sourceRevision: 1n,
+    live: true,
+    currentObservationSequence: 0n,
+    pending: 0n,
+    ...overrides,
+  }
+}
+
+export type HealthPublicationDouble = {
+  /**
+   * The answer for one authority statement, or undefined when the statement is
+   * not part of the publication protocol, so a host double can fall through to
+   * its own behaviour instead of swallowing an unrelated query.
+   */
+  answer(sql: string, params: readonly unknown[]): Promise<unknown[] | undefined>
+  /** Every pointer write, in order. */
+  readonly pointed: PointedSnapshot[]
+  /** Every scope whose pending appends were folded, in order. */
+  readonly folded: SyntheticScope[]
+  /** Observation sequences handed out by the capture statement, in order. */
+  readonly allocated: bigint[]
+  authorityFor(scope: SyntheticScope): SyntheticAuthority | null
+}
+
+export function createHealthPublicationDouble(options: {
+  /** Null means the scope has no authority row: the untrusted, untagged form. */
+  authority?: (scope: SyntheticScope) => SyntheticAuthority | null
+  /** Scopes the capture statement reports, per organization. */
+  scopesFor?: (organizationId: string) => readonly string[]
+} = {}): HealthPublicationDouble {
+  const authority = options.authority ?? (() => syntheticAuthority())
+  const overrides = new Map<string, SyntheticAuthority | null>()
+  const pointed: PointedSnapshot[] = []
+  const folded: SyntheticScope[] = []
+  const allocated: bigint[] = []
+  let nextObservation = 1n
+
+  const key = (scope: SyntheticScope) => `${scope.organizationId}:${scope.customerTenantId}`
+  const read = (scope: SyntheticScope): SyntheticAuthority | null =>
+    overrides.has(key(scope)) ? overrides.get(key(scope))! : authority(scope)
+
+  const authorityRow = (state: SyntheticAuthority) => ({
+    incarnation: state.incarnation,
+    source_revision: state.sourceRevision.toString(),
+    live: state.live,
+    current_observation_sequence: state.currentObservationSequence.toString(),
+  })
+
+  return {
+    pointed,
+    folded,
+    allocated,
+    authorityFor: read,
+    answer: async (sql, params) => {
+      if (sql.includes('tenant_health_source_authority_state')) {
+        const organizationIds = (params[0] as readonly string[]) ?? []
+        const rows: unknown[] = []
+        for (const organizationId of organizationIds) {
+          for (const customerTenantId of options.scopesFor?.(organizationId) ?? []) {
+            const state = read({ organizationId, customerTenantId })
+            if (state === null) continue
+            const observation = nextObservation
+            nextObservation += 1n
+            allocated.push(observation)
+            rows.push({
+              organization_id: organizationId,
+              customer_tenant_id: customerTenantId,
+              observation_sequence: observation.toString(),
+              incarnation: state.incarnation,
+              // The capture statement reads the FOLDED view, so pending
+              // appends are already included here. The fold at write time
+              // produces the same value unless a source moved in between,
+              // which is exactly the comparison the writer makes.
+              source_revision: (state.sourceRevision + state.pending).toString(),
+              live: state.live,
+            })
+          }
+        }
+        return rows
+      }
+      const scope = { organizationId: String(params[0]), customerTenantId: String(params[1]) }
+      if (sql.includes('FOR UPDATE') && sql.includes('tenant_health_source_authorities')) {
+        const state = read(scope)
+        return state === null ? [] : [authorityRow(state)]
+      }
+      if (sql.includes('DELETE FROM public.tenant_health_source_invalidations')) {
+        const state = read(scope)
+        if (state === null) return []
+        const next: SyntheticAuthority = {
+          ...state,
+          sourceRevision: state.sourceRevision + state.pending,
+          pending: 0n,
+        }
+        overrides.set(key(scope), next)
+        folded.push(scope)
+        return [authorityRow(next)]
+      }
+      if (sql.includes('SET current_snapshot_id')) {
+        pointed.push({
+          ...scope,
+          snapshotId: String(params[2]),
+          observationSequence: BigInt(String(params[3])),
+        })
+        const state = read(scope)
+        if (state !== null) {
+          overrides.set(key(scope), {
+            ...state,
+            currentObservationSequence: BigInt(String(params[3])),
+          })
+        }
+        return []
+      }
+      return undefined
+    },
+  }
+}
+
+/**
+ * The observation a single-tenant caller would have captured for this scope,
+ * without going through the capture statement. Mirrors the capture exactly:
+ * a null authority yields null, which the writer treats as untrusted.
+ */
+export function syntheticObservation(
+  state: SyntheticAuthority | null,
+  observationSequence: bigint,
+): {
+  observationSequence: bigint
+  incarnation: string | null
+  sourceRevision: bigint | null
+  live: boolean
+} | null {
+  if (state === null) return null
+  return {
+    observationSequence,
+    incarnation: state.incarnation,
+    sourceRevision: state.sourceRevision + state.pending,
+    live: state.live,
+  }
+}

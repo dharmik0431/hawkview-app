@@ -1931,35 +1931,73 @@ const workflowDocument = (): Record<string, never> => {
 const UPGRADE_GATE = "github.event_name == 'workflow_dispatch'"
   + " && inputs.migration_profile == 'haw70-upgrade'"
 
-test('the workflow registers the runner suite without weakening that step', () => {
-  const document = workflowDocument() as unknown as {
-    name: string; permissions: Record<string, string>
-    jobs: Record<string, { name: string; 'timeout-minutes': number
-      services?: Record<string, { image: string }>
-      steps: { name?: string; uses?: string; run?: string; if?: string
-        env?: Record<string, string>; with?: Record<string, unknown> }[] }>
-  }
-  // Identity the target guard depends on, unchanged.
-  assert.equal(document.name, 'Required quality gates')
-  assert.deepEqual(Object.keys(document.jobs).sort(), ['backend-quality', 'frontend-quality'])
-  assert.deepEqual(document.permissions, { contents: 'read' })
-  const backend = document.jobs['backend-quality']
-  assert.equal(backend.name, 'Backend quality and database integration')
-  // The existing deadline is PRESERVED, not extended to accommodate a new step.
-  assert.equal(backend['timeout-minutes'], 25)
-  assert.equal(backend.services?.postgres.image, 'postgres:16-alpine')
+type WorkflowJob = {
+  name: string
+  'timeout-minutes': number
+  env?: Record<string, string>
+  services?: Record<string, { image: string }>
+  steps: { name?: string; uses?: string; run?: string; if?: string
+    env?: Record<string, string>; with?: Record<string, unknown> }[]
+}
 
-  // EXACT names. Matching a fragment picked the wrong step: the dotenv
-  // refusal is itself called "...before the HAW-70 TypeScript suites", so a
-  // substring search for "TypeScript suites" found it first and read its
-  // shell body as the suite command.
-  const names = backend.steps.map(step => step.name ?? step.uses ?? '')
-  const indexOf = (exact: string) => {
+/** Exact step names. Matching a fragment picked the wrong step: the dotenv
+ * refusal is itself called "...before the HAW-70 TypeScript suites", so a
+ * substring search for "TypeScript suites" found it first and read its shell
+ * body as the suite command. */
+const stepIndex = (job: WorkflowJob) => {
+  const names = job.steps.map(step => step.name ?? step.uses ?? '')
+  return (exact: string) => {
     const found = names.indexOf(exact)
     assert.ok(found >= 0, `step not found: ${exact}`)
     return found
   }
-  const suite = backend.steps[indexOf('HAW-70 TypeScript suites, serial and nonconnecting')]
+}
+
+test('the workflow registers the runner suite without weakening that step', () => {
+  const document = workflowDocument() as unknown as {
+    name: string; permissions: Record<string, string>
+    jobs: Record<string, WorkflowJob>
+  }
+  // Identity the target guard depends on, unchanged.
+  assert.equal(document.name, 'Required quality gates')
+  assert.deepEqual(Object.keys(document.jobs).sort(),
+    ['backend-quality', 'frontend-quality', 'haw70-source-suites'])
+  assert.deepEqual(document.permissions, { contents: 'read' })
+
+  const backend = document.jobs['backend-quality']
+  assert.equal(backend.name, 'Backend quality and database integration')
+  // The existing deadline is PRESERVED, not extended. The four suites are no
+  // longer inside it, because the runner suite alone measured 1,605,733 ms
+  // running its 96 staged materialization cases serially and this job also has
+  // to apply every migration and run the physical database phase.
+  assert.equal(backend['timeout-minutes'], 25)
+  assert.equal(backend.services?.postgres.image, 'postgres:16-alpine')
+
+  const suites = document.jobs['haw70-source-suites']
+  assert.equal(suites.name, 'HAW-70 source suites')
+  assert.equal(suites['timeout-minutes'], 60)
+  // NONCONNECTING IS NOW STRUCTURAL. There is no database service on this
+  // runner and no connection string in its environment, so the claim no longer
+  // depends on where the step sits inside a longer job.
+  assert.equal(suites.services, undefined, 'the source suites job provisions no database')
+  assert.equal(suites.env?.DATABASE_URL, undefined, 'the source suites job carries no connection string')
+  assert.equal(suites.env?.TZ, 'UTC')
+  for (const step of suites.steps) {
+    assert.equal(step.env?.DATABASE_URL, undefined, `${step.name ?? step.uses}: no connection string`)
+  }
+  // The four suites moved as a unit and nothing was left behind in a job that
+  // can reach a database.
+  const backendNames = backend.steps.map(step => step.name ?? step.uses ?? '')
+  for (const absent of [
+    'Refuse real dotenv inputs before the HAW-70 TypeScript suites',
+    'HAW-70 narrow consumer typecheck',
+    'HAW-70 TypeScript suites, serial and nonconnecting',
+  ]) {
+    assert.equal(backendNames.includes(absent), false, `${absent} must not run beside a database`)
+  }
+
+  const indexOf = stepIndex(suites)
+  const suite = suites.steps[indexOf('HAW-70 TypeScript suites, serial and nonconnecting')]
   // THE FOURTH FILE, in order, with the serial and cache settings intact.
   const invoked = String(suite.run).split(/\s+/).filter(token => token.endsWith('.test.ts'))
   assert.deepEqual(invoked, [
@@ -1974,22 +2012,28 @@ test('the workflow registers the runner suite without weakening that step', () =
   assert.equal(suite.env?.TSX_DISABLE_CACHE, '1')
   // The dotenv refusal still precedes it, and is not weakened to a warning.
   const dotenvStep = 'Refuse real dotenv inputs before the HAW-70 TypeScript suites'
-  const refusal = backend.steps[indexOf(dotenvStep)]
+  const refusal = suites.steps[indexOf(dotenvStep)]
   assert.ok(indexOf(dotenvStep)
     < indexOf('HAW-70 TypeScript suites, serial and nonconnecting'))
   assert.match(String(refusal.run), /exit "\$status"/)
   assert.match(String(refusal.run), /DOTENV_CONFIG_/)
   // Narrow compiler command unchanged, and both installs still present.
-  assert.equal(String(backend.steps[indexOf('HAW-70 narrow consumer typecheck')].run).trim(),
+  assert.equal(String(suites.steps[indexOf('HAW-70 narrow consumer typecheck')].run).trim(),
     './node_modules/.bin/tsc --noEmit -p tsconfig.haw70-scripts.json')
-  // BOTH installs are preserved: the root one for the cross-layer tests and
-  // the backend one. There are therefore two `npm ci` steps, not one.
+  // BOTH installs are preserved in EACH job that needs them: the root one for
+  // the cross-layer tests and the backend one. Two `npm ci` steps, not one.
   assert.ok(indexOf('Install root dependencies for cross-layer tests') >= 0)
-  assert.equal(backend.steps.filter(step => String(step.run).trim() === 'npm ci').length, 2)
-  // Full history and no persisted checkout credential.
-  const checkout = backend.steps.find(step => String(step.uses).startsWith('actions/checkout'))
-  assert.equal(checkout?.with?.['fetch-depth'], 0)
-  assert.equal(checkout?.with?.['persist-credentials'], false)
+  for (const job of [suites, backend]) {
+    assert.equal(job.steps.filter(step => String(step.run).trim() === 'npm ci').length, 2,
+      `${job.name}: both installs`)
+  }
+  // Full history and no persisted checkout credential, in BOTH jobs. The
+  // suites walk raw Git ancestry, so a shallow clone cannot satisfy them.
+  for (const job of [suites, backend]) {
+    const checkout = job.steps.find(step => String(step.uses).startsWith('actions/checkout'))
+    assert.equal(checkout?.with?.['fetch-depth'], 0, `${job.name}: full history`)
+    assert.equal(checkout?.with?.['persist-credentials'], false, `${job.name}: no credential`)
+  }
 })
 
 test('the staged upgrade branch is default-off and mutually exclusive', () => {
