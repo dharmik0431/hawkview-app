@@ -180,7 +180,7 @@ test('actual committed source stages exactly the pinned 83 and 100 file sets and
   assert.equal(result.receipt.stages.baseline.fileCount, 83);
   assert.equal(result.receipt.stages.candidate.fileCount, 100);
   assert.equal(result.receipt.stages.baseline.bytes, 302_112);
-  assert.equal(result.receipt.stages.candidate.bytes, 364_630);
+  assert.equal(result.receipt.stages.candidate.bytes, 369_515);
   assert.equal(candidateSource.sql.filter(path => !baselineSource.sql.includes(path)).length, 17);
 
   // ACTUAL copied bytes: every staged file equals the raw Git blob it came from.

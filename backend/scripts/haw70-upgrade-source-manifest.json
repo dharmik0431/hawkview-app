@@ -1,8 +1,8 @@
 {
   "baselineCommit": "8acedbf42fffa9e9933d454280a7567589c33507",
-  "reviewedCandidateCommit": "567a8d5fa0bbc75511c7b81e463ec27809e972a8",
+  "reviewedCandidateCommit": "ed9ea2a49b7316639b2cc4cc497c5a11a7a6c96f",
   "baselineDigest": "8b78626ed93ca6e10c6f3a636603541b7eec77357b6207bad3bfddace6582fa0",
-  "candidateDigest": "226f73bd510ef09550b651ab79eb9dd5668c01a966ac9bd37838975a7a508765",
+  "candidateDigest": "29862f2a45eb3d2fc719b9e9d4971bb0367fb9781ec763148219b003d4101c14",
   "baselineFiles": [
     {
       "path": "backend/package-lock.json",
@@ -929,7 +929,7 @@
     {
       "path": "backend/prisma/migrations/20261130190000_tenant_health_source_invalidation_log/migration.sql",
       "mode": "100644",
-      "sha256": "3228522e4ea34d7d0bc4be9e39f2eb574085d9d71abd2836d1683e15efebdbec"
+      "sha256": "9798a059e55b76e1b24b3d6554469404b89331339286c8e26003426e73af9dbe"
     },
     {
       "path": "backend/prisma/migrations/20261130190100_tenant_health_lifecycle_discards_pending/migration.sql",
