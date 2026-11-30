@@ -151,7 +151,7 @@ const snapshotRoot = root => {
 const repositoryRoot = realpathSync(join(import.meta.dirname, '..', '..'));
 const actualHead = git(repositoryRoot, 'rev-parse', 'HEAD');
 
-test('actual committed source stages exactly the pinned 83 and 97 file sets and their real bytes', () => {
+test('actual committed source stages exactly the pinned 83 and 100 file sets and their real bytes', () => {
   const parent = parentFor('actual');
   const result = materializeHaw70UpgradeSource(
     { repositoryRoot, expectedCandidateCommit: actualHead, scratchParent: parent });
@@ -174,14 +174,14 @@ test('actual committed source stages exactly the pinned 83 and 97 file sets and 
     return { sql, all: [...sql, 'backend/prisma/schema.prisma', 'backend/prisma/migrations/migration_lock.toml'] };
   };
   const baselineSource = staged(pins.baselineCommit, 81);
-  const candidateSource = staged(actualHead, 95);
+  const candidateSource = staged(actualHead, 98);
   assert.equal(result.receipt.stages.baseline.migrationCount, 81);
-  assert.equal(result.receipt.stages.candidate.migrationCount, 95);
+  assert.equal(result.receipt.stages.candidate.migrationCount, 98);
   assert.equal(result.receipt.stages.baseline.fileCount, 83);
-  assert.equal(result.receipt.stages.candidate.fileCount, 97);
+  assert.equal(result.receipt.stages.candidate.fileCount, 100);
   assert.equal(result.receipt.stages.baseline.bytes, 302_112);
-  assert.equal(result.receipt.stages.candidate.bytes, 334_847);
-  assert.equal(candidateSource.sql.filter(path => !baselineSource.sql.includes(path)).length, 14);
+  assert.equal(result.receipt.stages.candidate.bytes, 364_630);
+  assert.equal(candidateSource.sql.filter(path => !baselineSource.sql.includes(path)).length, 17);
 
   // ACTUAL copied bytes: every staged file equals the raw Git blob it came from.
   for (const [stage, commitish, source] of [['baseline', pins.baselineCommit, baselineSource],
@@ -210,8 +210,8 @@ test('actual committed source stages exactly the pinned 83 and 97 file sets and 
   for (const path of [...COMPATIBILITY, 'backend/prisma.config.ts']) {
     assert.equal(files.some(entry => entry.endsWith(path.split('/').pop())), false, path);
   }
-  assert.equal(files.length, 83 + 97 + 1);
-  assert.equal(directories.length, 2 + 2 + 81 + 95);
+  assert.equal(files.length, 83 + 100 + 1);
+  assert.equal(directories.length, 2 + 2 + 81 + 98);
   assert.deepEqual(files.filter(path => !path.includes('/')), ['receipt.json']);
   assert.equal(files.some(path => /\.(ts|json)$/.test(path) && path !== 'receipt.json'), false);
 
@@ -300,7 +300,7 @@ test('a prefix-of-candidate baseline selection is refused even with correct coun
   const okParent = parentFor('prefix-control');
   const result = materializeMigrationSource({ ...ok.source, scratchParent: okParent });
   assert.equal(result.receipt.stages.baseline.migrationCount, 81);
-  assert.equal(result.receipt.stages.candidate.migrationCount, 95);
+  assert.equal(result.receipt.stages.candidate.migrationCount, 98);
 });
 
 test('a traversal or alias path in a supplied manifest never reaches the filesystem', () => {
@@ -946,7 +946,7 @@ for (const [label, caps] of [['materializer', HAW70_STAGE_CAPS], ['legacy inspec
     const { source } = pinned.fixture();
     const report = observeCheckoutAcquisition(source, caps);
     const files = report.files;
-    assert.equal(files.length, 100, 'the actual pinned selected count');
+    assert.equal(files.length, 103, 'the actual pinned selected count');
 
     // THE PROPERTY: no returned buffer retains more backing capacity than its
     // own content, and none is a view at a nonzero offset into something larger.

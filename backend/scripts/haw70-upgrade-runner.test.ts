@@ -717,7 +717,7 @@ test('a correct fake progression crosses every stage in order with three deploym
   assert.equal(outcome.completed, true)
   assert.equal(outcome.phase, 'completed')
   assert.equal(outcome.counts.baselineMigrations, 81)
-  assert.equal(outcome.counts.candidateMigrations, 95)
+  assert.equal(outcome.counts.candidateMigrations, 98)
   assert.equal(outcome.counts.additions, 14)
   assert.equal(outcome.counts.fixtureTenants, 3)
   assert.equal(outcome.counts.fixtureSnapshots, 3)

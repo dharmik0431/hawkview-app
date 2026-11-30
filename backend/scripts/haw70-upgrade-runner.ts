@@ -157,20 +157,25 @@ const sha256 = (bytes: Buffer | string): string => createHash('sha256').update(b
  * The TRUNCATE-refusal triggers the STAGED CANDIDATE SQL declares, read from
  * the staged bytes rather than hardcoded.
  *
- * MEASURED, NOT ASSUMED, and re-measured after the 30 November 2026
- * integration onto released main. `backend/prisma/migrations` hashes to
- * `1a7f46a9fb71e95939c8d6302b91ef3671305d5d` at BOTH the integrated candidate
- * `09fad71bdb8d4bfa343ca695f21a4a31229522dc` and the current source, 95
- * migrations each, and that tree CONTAINS the truncate-refusal migration
- * `20261115003500_tenant_health_truncate_refusal`. The pinned baseline
+ * MEASURED, NOT ASSUMED, and re-measured after the 30 November 2026 writer and
+ * history closure. `backend/prisma/migrations` hashes to
+ * `2065c0dd3123a9805b70e3be953ab294ff25f576` at the reviewed candidate
+ * `567a8d5fa0bbc75511c7b81e463ec27809e972a8`, with 98 migrations: the 95 of the
+ * integrated candidate `09fad71bdb8d4bfa343ca695f21a4a31229522dc`
+ * (tree `1a7f46a9fb71e95939c8d6302b91ef3671305d5d`) plus the three that close
+ * the writer and history gates. Both trees CONTAIN the truncate-refusal
+ * migration `20261115003500_tenant_health_truncate_refusal`, and the newest
+ * three extend its guard to the four added child sources and to the
+ * invalidation log. The pinned baseline
  * `8acedbf42fffa9e9933d454280a7567589c33507` and the main anchor
  * `53e2df6b7371e4479f747aaac3365c9c7bf9dc2b` both LACK it and share the
  * identical migrations tree `e498d8e179bb8ebc219d1ad9c914951ca26084b7` with 81
  * migrations -- which is precisely why the anchor can witness the baseline
- * namespace byte for byte while staying a distinct commit. Two earlier versions
- * of this comment were wrong: one inverted the presence, and one named
- * `a88af992` as the commit that ADDS the migration when it merely contains it;
- * `git log --diff-filter=A` names `e6e0ed9` as the adding commit.
+ * namespace byte for byte while staying a distinct commit. Three earlier
+ * versions of this comment were wrong: one inverted the presence, one named
+ * `a88af992` as the commit that ADDS the migration when it merely contains it
+ * (`git log --diff-filter=A` names `e6e0ed9`), and one still reported 95
+ * migrations after three more were committed.
  *
  * So a hardcoded set would be correct TODAY. It is still derived, because the
  * candidate this driver stages comes from the `GITHUB_SHA` claim rather than
@@ -405,11 +410,11 @@ export async function executeHaw70UpgradeStages(
     counts.baselineMigrations = baselineExpected.length
     counts.candidateMigrations = candidateExpected.length
     if (baselineExpected.length !== 81) throw new Haw70WitnessMismatch('baseline migration inventory')
-    if (candidateExpected.length !== 95) throw new Haw70WitnessMismatch('candidate migration inventory')
+    if (candidateExpected.length !== 98) throw new Haw70WitnessMismatch('candidate migration inventory')
     const additions = candidateExpected.map(entry => entry.name)
       .filter(name => !baselineExpected.some(base => base.name === name))
     counts.additions = additions.length
-    if (additions.length !== 14) throw new Haw70WitnessMismatch('pending migration inventory')
+    if (additions.length !== 17) throw new Haw70WitnessMismatch('pending migration inventory')
 
     // ---- 3. connect, and refuse a target that is not empty ---------------
     // Installed tooling, BEFORE the first connection. The stage is owned and
