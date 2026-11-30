@@ -181,6 +181,29 @@ test('HAW-70 the publisher cannot be silently filtered by row-level security', (
   assert.match(log, /TENANT_HEALTH_AUTHORITY_FOLD_FAILED/)
   assert.match(log, /TENANT_HEALTH_POINTER_WRITE_REFUSED/)
 
+  // `RETURNS TABLE` declares every output as a plpgsql variable, so an output
+  // named `found` SHADOWS the status variable: `IF NOT FOUND` would then test an
+  // uninitialised NULL, yield NULL, take neither branch, and let a missing
+  // authority fall straight through to the fold. That was a real defect in the
+  // first version of this function. Two conditions keep it out: no output may be
+  // named after a plpgsql status variable, and these functions take their row
+  // counts from GET DIAGNOSTICS, which cannot be shadowed.
+  const shadowable = ['found', 'row_count', 'sqlstate', 'sqlerrm']
+  for (const match of log.matchAll(/RETURNS TABLE \(([\s\S]*?)\)\n/g)) {
+    for (const column of match[1].split(',')) {
+      const name = column.trim().split(/\s+/)[0].toLowerCase()
+      assert.equal(shadowable.includes(name), false,
+        `RETURNS TABLE output "${name}" shadows a plpgsql status variable`)
+    }
+  }
+  // Four: the authority lookup, the fold's delete, the fold's update and the
+  // pointer write. The count is of the STATEMENT form, not of the phrase, so
+  // the explanatory comment above it in the SQL does not inflate it.
+  assert.equal([...log.matchAll(/GET DIAGNOSTICS [a-z_]+ = ROW_COUNT;/g)].length, 4,
+    'every row-count decision in the publication path is taken from ROW_COUNT')
+  assert.doesNotMatch(log, /IF NOT FOUND THEN/,
+    'the publication path must not depend on a variable an output can shadow')
+
   // And the publisher actually goes through them: no bare fold, no bare pointer
   // write. This is the check that would have caught the original defect.
   const publisher = readFileSync(fileURLToPath(new URL(

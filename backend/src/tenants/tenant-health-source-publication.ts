@@ -148,12 +148,12 @@ const CAPTURE_SCOPE_OBSERVATIONS = `
  * and `found = false` can only mean the scope genuinely has no authority row.
  */
 const BEGIN_PUBLICATION = `
-  SELECT found,
-         incarnation::text AS incarnation,
-         source_revision::text AS source_revision,
-         live,
-         current_observation_sequence::text AS current_observation_sequence,
-         folded::text AS folded
+  SELECT authority_found,
+         authority_incarnation::text AS authority_incarnation,
+         authority_source_revision::text AS authority_source_revision,
+         authority_live,
+         authority_observation_sequence::text AS authority_observation_sequence,
+         folded_appends::text AS folded_appends
     FROM public.tenant_health_begin_publication($1::uuid, $2::uuid)
 `
 
@@ -214,37 +214,40 @@ export async function publishTenantHealthObservation(
   supersedes: (previous: PreviousHealthEvaluation) => boolean,
 ): Promise<PublicationOutcome> {
   const keys = [scope.organizationId, scope.customerTenantId] as const
+  // Every column is prefixed because `RETURNS TABLE` declares each output as a
+  // plpgsql variable: an output named `found` would shadow the status variable
+  // the function used to depend on.
   type BegunRow = {
-    found: boolean
-    incarnation: string | null
-    source_revision: string | null
-    live: boolean
-    current_observation_sequence: string
-    folded: string
+    authority_found: boolean
+    authority_incarnation: string | null
+    authority_source_revision: string | null
+    authority_live: boolean
+    authority_observation_sequence: string
+    folded_appends: string
   }
   return store.transaction(async tx => {
     const begun = await tx.query<BegunRow>(BEGIN_PUBLICATION, keys)
     if (begun.length !== 1) throw new Error('TENANT_HEALTH_PUBLICATION_BEGIN_FAILED')
     const state = begun[0]
 
-    if (state.found !== true) {
+    if (state.authority_found !== true) {
       // No authority for this scope. Untagged is the form the foundation check
       // reserves for exactly this case, and it can never be pointed at.
       if (!supersedes(null)) return { status: 'deduplicated', reason: 'UNCHANGED_EVALUATION' }
       return { status: 'recorded', snapshotId: await tx.record(null), reason: 'SOURCE_UNAUTHORIZED' }
     }
-    if (state.live !== true) {
+    if (state.authority_live !== true) {
       // A tombstoned scope acquires no new evidence. The tenant row is gone or
       // going, so the history foreign key would refuse this anyway. Its pending
       // appends were discarded by the tombstone and are deliberately not folded.
       return { status: 'refused', reason: 'SOURCE_NOT_LIVE' }
     }
-    if (state.incarnation === null || state.source_revision === null) {
+    if (state.authority_incarnation === null || state.authority_source_revision === null) {
       throw new Error('TENANT_HEALTH_AUTHORITY_FOLD_FAILED')
     }
-    const incarnation = state.incarnation
-    const foldedRevision = BigInt(state.source_revision)
-    const currentObservation = BigInt(state.current_observation_sequence)
+    const incarnation = state.authority_incarnation
+    const foldedRevision = BigInt(state.authority_source_revision)
+    const currentObservation = BigInt(state.authority_observation_sequence)
 
     const previous = await tx.latestTagged(incarnation)
     if (!supersedes(previous)) return { status: 'deduplicated', reason: 'UNCHANGED_EVALUATION' }

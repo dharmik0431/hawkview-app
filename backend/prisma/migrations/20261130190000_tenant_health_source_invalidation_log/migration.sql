@@ -138,25 +138,38 @@ ALTER TABLE public.tenant_health_source_invalidations
 -- tombstone, and folding a late one would advance a revision no reader can use.
 CREATE FUNCTION public.tenant_health_begin_publication(
   p_organization_id uuid, p_customer_tenant_id uuid)
-RETURNS TABLE (found boolean, incarnation uuid, source_revision bigint, live boolean,
-               current_observation_sequence bigint, folded bigint)
+RETURNS TABLE (authority_found boolean, authority_incarnation uuid,
+               authority_source_revision bigint, authority_live boolean,
+               authority_observation_sequence bigint, folded_appends bigint)
 LANGUAGE plpgsql
 SET search_path = pg_catalog
 SET row_security = off
 AS $$
 DECLARE
   locked public.tenant_health_source_authorities;
+  selected bigint := 0;
+  updated bigint := 0;
   discarded bigint := 0;
 BEGIN
+  -- EVERY output name is prefixed, and every row count comes from
+  -- GET DIAGNOSTICS rather than from the special FOUND variable. `RETURNS
+  -- TABLE` declares each output as a plpgsql variable, so an output named
+  -- `found` would SHADOW the status variable: `IF NOT FOUND` would then test an
+  -- uninitialised NULL, yield NULL, take neither branch, and let a missing
+  -- authority fall through to the fold. ROW_COUNT cannot be shadowed.
   SELECT * INTO locked FROM public.tenant_health_source_authorities AS authority
    WHERE authority.organization_id = p_organization_id
      AND authority.customer_tenant_id = p_customer_tenant_id
    FOR UPDATE;
-  IF NOT FOUND THEN
+  GET DIAGNOSTICS selected = ROW_COUNT;
+  IF selected = 0 THEN
     RETURN QUERY SELECT false, NULL::uuid, NULL::bigint, false, 0::bigint, 0::bigint;
     RETURN;
   END IF;
   IF NOT locked.live THEN
+    -- Reported, never folded. A tombstone already discarded this scope's
+    -- appends, and folding a late one would advance a revision no reader can
+    -- use.
     RETURN QUERY SELECT true, locked.incarnation, locked.source_revision, false,
       locked.current_observation_sequence, 0::bigint;
     RETURN;
@@ -165,13 +178,10 @@ BEGIN
   -- pending, which is exactly right: it invalidates the pointer the publisher
   -- is about to set. An append from a transaction that has not committed is
   -- invisible and therefore also survives. Overflow fails the transaction.
-  WITH removed AS (
-    DELETE FROM public.tenant_health_source_invalidations
-     WHERE organization_id = p_organization_id
-       AND customer_tenant_id = p_customer_tenant_id
-    RETURNING 1
-  )
-  SELECT count(*) INTO discarded FROM removed;
+  DELETE FROM public.tenant_health_source_invalidations
+   WHERE organization_id = p_organization_id
+     AND customer_tenant_id = p_customer_tenant_id;
+  GET DIAGNOSTICS discarded = ROW_COUNT;
   UPDATE public.tenant_health_source_authorities AS authority
      SET source_revision = authority.source_revision + discarded
    WHERE authority.organization_id = p_organization_id
@@ -180,7 +190,8 @@ BEGIN
             authority.current_observation_sequence
     INTO locked.incarnation, locked.source_revision, locked.live,
          locked.current_observation_sequence;
-  IF NOT FOUND THEN
+  GET DIAGNOSTICS updated = ROW_COUNT;
+  IF updated <> 1 THEN
     RAISE EXCEPTION 'TENANT_HEALTH_AUTHORITY_FOLD_FAILED' USING ERRCODE = '55000';
   END IF;
   RETURN QUERY SELECT true, locked.incarnation, locked.source_revision, locked.live,
@@ -198,6 +209,8 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog
 SET row_security = off
 AS $$
+DECLARE
+  updated bigint := 0;
 BEGIN
   UPDATE public.tenant_health_source_authorities AS authority
      SET current_snapshot_id = p_snapshot_id,
@@ -205,7 +218,8 @@ BEGIN
    WHERE authority.organization_id = p_organization_id
      AND authority.customer_tenant_id = p_customer_tenant_id
      AND authority.live;
-  IF NOT FOUND THEN
+  GET DIAGNOSTICS updated = ROW_COUNT;
+  IF updated <> 1 THEN
     RAISE EXCEPTION 'TENANT_HEALTH_POINTER_WRITE_REFUSED' USING ERRCODE = '55000';
   END IF;
   RETURN true;

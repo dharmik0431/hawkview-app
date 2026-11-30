@@ -80,12 +80,13 @@ export function createHealthPublicationDouble(options: {
     overrides.has(key(scope)) ? overrides.get(key(scope))! : authority(scope)
 
   const begunRow = (state: SyntheticAuthority | null, folded: bigint) => ({
-    found: state !== null,
-    incarnation: state?.incarnation ?? null,
-    source_revision: state === null ? null : state.sourceRevision.toString(),
-    live: state?.live ?? false,
-    current_observation_sequence: state === null ? '0' : state.currentObservationSequence.toString(),
-    folded: folded.toString(),
+    authority_found: state !== null,
+    authority_incarnation: state?.incarnation ?? null,
+    authority_source_revision: state === null ? null : state.sourceRevision.toString(),
+    authority_live: state?.live ?? false,
+    authority_observation_sequence:
+      state === null ? '0' : state.currentObservationSequence.toString(),
+    folded_appends: folded.toString(),
   })
 
   return {

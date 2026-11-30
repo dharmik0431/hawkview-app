@@ -468,17 +468,19 @@ test('HAW-70 publication cost is bounded by statements and by per-scope rows at 
              '[{"witness":"fleet"}]'::jsonb, now()
         FROM customer_tenants AS tenant
        WHERE tenant.organization_id = $1`, [f.organizationId])
-    const appended = await f.observer.query<{ scopes: string; rows: string; max_per_scope: string }>(
-      `SELECT count(DISTINCT customer_tenant_id)::text AS scopes, count(*)::text AS rows,
-              max(per_scope)::text AS max_per_scope
-         FROM (SELECT customer_tenant_id, count(*) AS per_scope
-                 FROM tenant_health_source_invalidations WHERE organization_id = $1
-                GROUP BY customer_tenant_id) AS grouped
-         JOIN tenant_health_source_invalidations USING (customer_tenant_id)
-        WHERE tenant_health_source_invalidations.organization_id = $1`, [f.organizationId])
-    assert.equal(appended.rows[0].max_per_scope, '1',
-      'a fleet-wide statement coalesces to one append per scope')
-    assert.equal(appended.rows[0].scopes, String(scoped))
+    const appended = (await f.observer.query<{
+      scopes: string; max_per_scope: string; min_per_scope: string;
+    }>(`SELECT count(*)::text AS scopes, max(per_scope)::text AS max_per_scope,
+               min(per_scope)::text AS min_per_scope
+          FROM (SELECT customer_tenant_id, count(*) AS per_scope
+                  FROM tenant_health_source_invalidations WHERE organization_id = $1
+                 GROUP BY customer_tenant_id) AS grouped`, [f.organizationId])).rows[0]
+    // Exactly one per scope, for every scope: not one per row, and not one for
+    // the statement. Both bounds matter -- a maximum of 1 with a minimum of 0
+    // would mean some scope was missed entirely.
+    assert.equal(appended.max_per_scope, '1')
+    assert.equal(appended.min_per_scope, '1')
+    assert.equal(appended.scopes, String(scoped))
 
     // The per-scope access path exists, so folding one tenant does not read the
     // fleet's appends. This asserts the index, not a planner choice: at this
