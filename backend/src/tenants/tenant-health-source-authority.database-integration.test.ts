@@ -920,13 +920,21 @@ test('HAW-70 tenant insert creates authority atomically and reused ID gets a new
     const observer = new pg.Client({ connectionString: URL! })
     const [org, tenant, firstMicrosoftTenant, secondMicrosoftTenant] =
       Array.from({ length: 4 }, () => randomUUID())
+    // EFFECTIVE authority state, read from the folding view rather than the
+    // row. 20261130190300 retrofitted the audit, sync-state and input-snapshot
+    // invalidators onto the append log so that NO source takes the authority
+    // row lock, which is what closes their multi-statement direct-DML cycle.
+    // The view reports `source_revision + pending` and clears the pointer while
+    // anything is pending, so every assertion below still observes exactly what
+    // the row-updating bodies committed: one revision per invalidating
+    // statement, current health cleared, in the source's own transaction.
     const authority = async (client: pg.Client) => {
       const result = await client.query<{
         incarnation: string; source_revision: string; live: boolean;
         current_snapshot_id: string | null; current_observation_sequence: string
       }>(`SELECT incarnation::text, source_revision::text, live,
                  current_snapshot_id::text, current_observation_sequence::text
-            FROM tenant_health_source_authorities
+            FROM tenant_health_source_authority_state
            WHERE organization_id = $1 AND customer_tenant_id = $2`, [org, tenant])
       return result.rows
     }
@@ -1593,6 +1601,10 @@ async function syncStateAuthorityFixture(context: import('node:test').TestContex
   await Promise.all([writer.connect(), observer.connect()])
   assert.notEqual((await writer.query('SELECT pg_backend_pid() AS pid')).rows[0].pid,
     (await observer.query('SELECT pg_backend_pid() AS pid')).rows[0].pid)
+  // EFFECTIVE authority state, read from the folding view rather than the row,
+  // for the reason given on the other fixture's helper: after 20261130190300 no
+  // source takes the authority row lock, and the view reports exactly what the
+  // row-updating bodies used to commit.
   const authority = async (client: pg.Client, index: number) => {
     const scope = scopes[index]
     const result = await client.query<{
@@ -1600,7 +1612,7 @@ async function syncStateAuthorityFixture(context: import('node:test').TestContex
       current_snapshot_id: string | null; current_observation_sequence: string;
     }>(`SELECT incarnation::text, source_revision::text, live,
         current_snapshot_id::text, current_observation_sequence::text
-        FROM tenant_health_source_authorities
+        FROM tenant_health_source_authority_state
         WHERE organization_id = $1 AND customer_tenant_id = $2`, [scope.organizationId, scope.tenantId])
     return result.rows[0]
   }
@@ -3153,7 +3165,30 @@ test('HAW-70 modeled license invalidation placement exposes the multi-row direct
     let pendingCollector: ReturnType<typeof captureSnapshotRaceQuery> | undefined
     await direct.connect()
     try {
-      assert.deepEqual(await licenseTriggers(), [], 'This model assumes no installed license invalidator')
+      // The premise is no longer "no license invalidator exists": 20261130190200
+      // installed one. It is that the INSTALLED invalidator does not take the
+      // authority row lock, so the cycle below is produced entirely by this
+      // model's own client-side authority UPDATE and not by a trigger. If an
+      // installed trigger ever updated the authority again, this assertion
+      // fails and the model stops being a model.
+      const installedLicenseTriggers = await licenseTriggers()
+      assert.deepEqual(installedLicenseTriggers.map(row => row.tgname).sort(), [
+        'tenant_health_license_delete_invalidate',
+        'tenant_health_license_insert_invalidate',
+        'tenant_health_license_update_invalidate',
+        'tenant_health_refuse_truncate',
+      ])
+      for (const row of installedLicenseTriggers) {
+        assert.doesNotMatch(String(row.definition),
+          /tenant_health_invalidate_on_(audit|sync_state|input_snapshot)_change/)
+      }
+      const appendOnly = (await f.observer.query<{ body: string }>(
+        `SELECT prosrc AS body FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+          WHERE n.nspname = 'public'
+            AND p.proname = 'tenant_health_invalidate_on_tenant_input_change'`)).rows
+      assert.equal(appendOnly.length, 1)
+      assert.doesNotMatch(appendOnly[0].body, /UPDATE public\.tenant_health_source_authorities/,
+        'the installed license invalidator must append, never lock the authority row')
       for (let i = 0; i < rowIds.length; i++) {
         const rowScope = f.scopes[i < 2 ? 0 : i - 1]
         await f.writer.query(`INSERT INTO tenant_licenses
@@ -3226,7 +3261,9 @@ test('HAW-70 modeled license invalidation placement exposes the multi-row direct
       assert.deepEqual(await read(), before)
       await f.writer.query('ROLLBACK')
       assert.deepEqual(await read(), before)
-      assert.deepEqual(await licenseTriggers(), [])
+      assert.deepEqual((await licenseTriggers()).map(row => row.tgname).sort(),
+        installedLicenseTriggers.map(row => row.tgname).sort(),
+        'the model installs and drops nothing')
     } finally {
       // Before A's second statement exists, A is the known blocker: release it
       // first. Once both are queued, server timeouts bound failure cleanup;

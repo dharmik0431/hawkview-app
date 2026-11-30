@@ -97,14 +97,26 @@ async function publicationFixture(context: import('node:test').TestContext) {
       transaction: (work) => prisma.$transaction((transaction) => {
         const tx: HealthPublicationTx = {
           query: query(transaction as unknown as RawClient),
-          latestTagged: (incarnation) => transaction.tenantHealthSnapshot.findFirst({
+          pointed: (pointer) => transaction.tenantHealthSnapshot.findFirst({
+            where: {
+              id: pointer.snapshotId,
+              organizationId: scope.organizationId,
+              customerTenantId: scope.customerTenantId,
+              sourceIncarnation: pointer.incarnation,
+              sourceRevision: pointer.sourceRevision,
+              observationSequence: pointer.observationSequence,
+            },
+            select: { overallStatus: true, evaluatedAt: true, payload: true, healthModelVersion: true },
+          }) as Promise<PreviousHealthEvaluation>,
+          latestOfClass: (tag) => transaction.tenantHealthSnapshot.findFirst({
             where: {
               organizationId: scope.organizationId,
               customerTenantId: scope.customerTenantId,
-              sourceIncarnation: incarnation,
-              observationSequence: { not: null },
+              ...(tag === null
+                ? { sourceIncarnation: null }
+                : { sourceIncarnation: tag.incarnation, sourceRevision: tag.sourceRevision }),
             },
-            orderBy: { observationSequence: 'desc' },
+            orderBy: tag === null ? { createdAt: 'desc' } : { observationSequence: 'desc' },
             select: { overallStatus: true, evaluatedAt: true, payload: true, healthModelVersion: true },
           }) as Promise<PreviousHealthEvaluation>,
           record: async (tag: SnapshotSourceTag | null) => (await transaction.tenantHealthSnapshot.create({
@@ -186,10 +198,12 @@ test('HAW-70 an unmoved source version publishes and becomes the exact current p
     assert.equal(observation.sourceRevision, BigInt(before.source_revision))
 
     const outcome = await f.publish(tenantId, observation)
-    assert.equal(outcome.status, 'published')
-    assert.ok(outcome.status === 'published')
-    assert.equal(outcome.sourceRevision, BigInt(before.source_revision))
-    assert.equal(outcome.observationSequence, observation.observationSequence)
+    assert.equal(outcome.action, 'published')
+    assert.ok(outcome.action === 'published')
+    assert.ok(outcome.currency.current)
+    assert.equal(outcome.currency.sourceRevision, BigInt(before.source_revision))
+    assert.equal(outcome.currency.observationSequence, observation.observationSequence)
+    assert.equal(outcome.foldedAppends, 0n, 'a fresh authority had nothing to fold')
 
     const after = await f.state(tenantId)
     assert.equal(after.current_snapshot_id, outcome.snapshotId)
@@ -215,9 +229,12 @@ test('HAW-70 a source change between the capture and the write is recorded, neve
     assert.equal(moved.pending_invalidations, '1')
 
     const outcome = await f.publish(tenantId, observation)
-    assert.equal(outcome.status, 'recorded')
-    assert.ok(outcome.status === 'recorded')
-    assert.equal(outcome.reason, 'SOURCE_SUPERSEDED')
+    assert.equal(outcome.action, 'recorded')
+    assert.ok(outcome.action === 'recorded')
+    assert.equal(outcome.currency.current, false)
+    assert.ok(!outcome.currency.current)
+    assert.equal(outcome.currency.reason, 'SOURCE_SUPERSEDED')
+    assert.equal(outcome.foldedAppends, 1n, 'the pending append really was consumed')
 
     const after = await f.state(tenantId)
     assert.equal(after.current_snapshot_id, null, 'a superseded evaluation never becomes current')
@@ -247,13 +264,14 @@ test('HAW-70 a slower evaluation cannot overwrite a newer published pointer',
       'the sequence orders evaluations independently of any clock')
 
     const published = await f.publish(tenantId, fast)
-    assert.equal(published.status, 'published')
+    assert.equal(published.action, 'published')
     const pointed = await f.state(tenantId)
 
     const late = await f.publish(tenantId, slow)
-    assert.equal(late.status, 'recorded')
-    assert.ok(late.status === 'recorded')
-    assert.equal(late.reason, 'OBSERVATION_NOT_NEWEST')
+    assert.equal(late.action, 'recorded')
+    assert.ok(late.action === 'recorded')
+    assert.ok(!late.currency.current)
+    assert.equal(late.currency.reason, 'OBSERVATION_NOT_NEWEST')
     assert.deepEqual(await f.state(tenantId), pointed, 'the newer pointer is untouched')
   })
 
@@ -269,14 +287,14 @@ test('HAW-70 latest is the newest observation, not the newest evaluation time',
     assert.ok(first !== null)
     const lateClock = await f.publish(tenantId, first,
       candidate({ evaluatedAt: new Date('2026-12-31T23:59:59.000Z'), overallStatus: 'LATE_CLOCK' }))
-    assert.equal(lateClock.status, 'published')
+    assert.equal(lateClock.action, 'published')
 
     const second = await f.observe(tenantId)
     assert.ok(second !== null)
     assert.ok(second.observationSequence > first.observationSequence)
     const earlyClock = await f.publish(tenantId, second,
       candidate({ evaluatedAt: new Date('2026-01-01T00:00:00.000Z'), overallStatus: 'EARLY_CLOCK' }))
-    assert.equal(earlyClock.status, 'published')
+    assert.equal(earlyClock.action, 'published')
 
     // The dedupe comparison is handed the row with the HIGHEST observation
     // sequence, which is the early-clock row.
@@ -286,7 +304,7 @@ test('HAW-70 latest is the newest observation, not the newest evaluation time',
       seen.push(previous)
       return true
     })
-    assert.equal(outcome.status, 'published')
+    assert.equal(outcome.action, 'published')
     assert.equal(seen.length, 1)
     assert.equal(seen[0]?.overallStatus, 'EARLY_CLOCK',
       'ordering by evaluated_at would have returned LATE_CLOCK')
@@ -308,9 +326,10 @@ test('HAW-70 a replaced incarnation and a dead or absent authority never publish
     const reborn = await f.state(tenantId)
     assert.notEqual(reborn.incarnation, stale.incarnation)
     const replaced = await f.publish(tenantId, stale)
-    assert.equal(replaced.status, 'recorded')
-    assert.ok(replaced.status === 'recorded')
-    assert.equal(replaced.reason, 'INCARNATION_REPLACED')
+    assert.equal(replaced.action, 'recorded')
+    assert.ok(replaced.action === 'recorded')
+    assert.ok(!replaced.currency.current)
+    assert.equal(replaced.currency.reason, 'INCARNATION_REPLACED')
     assert.equal((await f.state(tenantId)).current_snapshot_id, null)
 
     // NO AUTHORITY ROW. The untagged form is permitted by
@@ -319,9 +338,10 @@ test('HAW-70 a replaced incarnation and a dead or absent authority never publish
     await f.observer.query(`DELETE FROM tenant_health_source_authorities
       WHERE organization_id = $1 AND customer_tenant_id = $2`, [f.organizationId, otherTenantId])
     const unauthorized = await f.publish(otherTenantId, await f.observe(otherTenantId))
-    assert.equal(unauthorized.status, 'recorded')
-    assert.ok(unauthorized.status === 'recorded')
-    assert.equal(unauthorized.reason, 'SOURCE_UNAUTHORIZED')
+    assert.equal(unauthorized.action, 'recorded')
+    assert.ok(unauthorized.action === 'recorded')
+    assert.ok(!unauthorized.currency.current)
+    assert.equal(unauthorized.currency.reason, 'SOURCE_UNAUTHORIZED')
     const [untagged] = await f.snapshots(otherTenantId)
     assert.equal(untagged.source_incarnation, null)
     assert.equal(untagged.source_revision, null)
@@ -337,9 +357,10 @@ test('HAW-70 a replaced incarnation and a dead or absent authority never publish
     await f.observer.query(`UPDATE tenant_health_source_authorities SET live = false
       WHERE organization_id = $1 AND customer_tenant_id = $2`, [f.organizationId, deadTenantId])
     const refused = await f.publish(deadTenantId, liveObservation)
-    assert.equal(refused.status, 'refused')
-    assert.ok(refused.status === 'refused')
-    assert.equal(refused.reason, 'SOURCE_NOT_LIVE')
+    assert.equal(refused.action, 'refused')
+    assert.ok(refused.action === 'refused')
+    assert.ok(!refused.currency.current)
+    assert.equal(refused.currency.reason, 'SOURCE_NOT_LIVE')
     assert.equal((await f.snapshots(deadTenantId)).length, 0)
   })
 
@@ -354,7 +375,7 @@ test('HAW-70 an old process keeps participating without redeploy, in both rollou
       // source with no knowledge of the protocol and still invalidates, because
       // the trigger does it. Nothing was deployed to the old side.
       const observation = await f.observe(tenantId)
-      assert.equal((await f.publish(tenantId, observation)).status, 'published')
+      assert.equal((await f.publish(tenantId, observation)).action, 'published')
       const pointed = await f.state(tenantId)
       assert.ok(pointed.current_snapshot_id !== null)
 
@@ -369,7 +390,7 @@ test('HAW-70 an old process keeps participating without redeploy, in both rollou
       // does: untagged, no authority interaction. It must neither become
       // current nor disturb what is.
       const fresh = await f.observe(tenantId)
-      assert.equal((await f.publish(tenantId, fresh)).status, 'published')
+      assert.equal((await f.publish(tenantId, fresh)).action, 'published')
       const republished = await f.state(tenantId)
       await legacy.query(`INSERT INTO tenant_health_snapshots
         (id, organization_id, customer_tenant_id, health_model_version, overall_status,
@@ -399,7 +420,7 @@ test('HAW-70 an old process keeps participating without redeploy, in both rollou
       await f.oldSourceWrite(tenantId, legacy)
       const concurrent = await f.observe(tenantId)
       const published = await f.publish(tenantId, concurrent)
-      assert.equal(published.status, 'published',
+      assert.equal(published.action, 'published',
         'the publisher cannot see the uncommitted append and proceeds')
       assert.ok((await f.state(tenantId)).current_snapshot_id !== null)
       await legacy.query('COMMIT')
@@ -501,7 +522,7 @@ test('HAW-70 publication cost is bounded by statements and by per-scope rows at 
       captured.get(sourceObservationKey({ organizationId: f.organizationId, customerTenantId: tenantId })) ?? null)
     // That scope's single append is folded, so its captured version is stale by
     // exactly one and the evaluation is recorded rather than published.
-    assert.equal(outcome.status, 'recorded')
+    assert.equal(outcome.action, 'recorded')
     const after = Number((await f.observer.query<{ count: string }>(
       `SELECT count(*)::text AS count FROM tenant_health_source_invalidations
         WHERE organization_id = $1`, [f.organizationId])).rows[0].count)
@@ -510,4 +531,162 @@ test('HAW-70 publication cost is bounded by statements and by per-scope rows at 
       `SELECT count(*)::text AS count FROM tenant_health_source_invalidations
         WHERE organization_id = $1 AND customer_tenant_id = $2`,
       [f.organizationId, tenantId])).rows[0].count), 0)
+  })
+
+test('HAW-70 folding against an existing pointer commits instead of violating the deferred key',
+  { skip: !RUN, timeout: 120_000 }, async context => {
+    const f = await publicationFixture(context)
+    const tenantId = f.tenants[0]
+
+    // Establish a REAL pointer through the real path. Every earlier case in
+    // this file starts unpointed, which is exactly why none of them reached
+    // this branch.
+    const first = await f.publish(tenantId, await f.observe(tenantId))
+    assert.equal(first.action, 'published')
+    const pointed = await f.state(tenantId)
+    assert.ok(pointed.current_snapshot_id !== null, 'the fixture must start POINTED')
+    const pointedRevision = BigInt(pointed.source_revision)
+
+    // Capture, then let a health input append. The capture is now stale by one.
+    const stale = await f.observe(tenantId)
+    assert.ok(stale !== null)
+    await f.oldSourceWrite(tenantId)
+    assert.equal((await f.state(tenantId)).pending_invalidations, '1')
+
+    // THE REPRODUCER. The fold advances the revision past the revision the
+    // pointer's snapshot carries. The exact-pointer foreign key includes the
+    // revision and is DEFERRABLE INITIALLY DEFERRED, so before 20261130190300
+    // this COMMIT violated it and rolled back the fold AND the history row --
+    // and `persistTenantHealthSnapshot` catches the error, so the only symptom
+    // was a warning line while publication silently stopped working for this
+    // tenant forever.
+    const outcome = await f.publish(tenantId, stale)
+    assert.equal(outcome.action, 'recorded', 'it commits; it does not throw')
+    assert.ok(!outcome.currency.current)
+    assert.equal(outcome.currency.reason, 'SOURCE_SUPERSEDED')
+    assert.equal(outcome.foldedAppends, 1n)
+
+    const after = await f.state(tenantId)
+    assert.equal(after.current_snapshot_id, null, 'a consuming fold clears the pointer')
+    assert.equal(after.current_observation_sequence, '0')
+    assert.equal(after.pending_invalidations, '0')
+    assert.equal(after.source_revision, String(pointedRevision + 1n))
+    // The committed state is coherent: the history row is tagged with the
+    // version it was computed from, and the earlier pointer's row survives.
+    const rows = await f.snapshots(tenantId)
+    assert.equal(rows.length, 2)
+    assert.equal(rows[0].observation_sequence !== null, true)
+    assert.equal(rows[1].source_revision, stale.sourceRevision!.toString())
+
+    // A publication that consumes NOTHING must leave a valid pointer standing:
+    // an unchanged revision is still current, and clearing it unconditionally
+    // would make every poll drop current health.
+    const republished = await f.publish(tenantId, await f.observe(tenantId))
+    assert.equal(republished.action, 'published')
+    const repointed = await f.state(tenantId)
+    assert.ok(repointed.current_snapshot_id !== null)
+    const unchanged = await f.publish(tenantId, await f.observe(tenantId), candidate(), () => false)
+    assert.equal(unchanged.action, 'deduplicated')
+    assert.ok(unchanged.currency.current, 'the pointer already carries an equivalent evaluation')
+    assert.equal(unchanged.foldedAppends, 0n)
+    assert.deepEqual(await f.state(tenantId), repointed,
+      'a zero-consumption dedupe exit leaves the pointer exactly as it was')
+
+    // And the dedupe exit AFTER a consuming fold also commits. The review named
+    // this as the second non-repointing exit with the same consequence.
+    await f.oldSourceWrite(tenantId)
+    const afterAppend = await f.observe(tenantId)
+    const deduped = await f.publish(tenantId, afterAppend, candidate(), () => false)
+    assert.equal(deduped.foldedAppends, 1n, 'this exit folded')
+    assert.equal((await f.state(tenantId)).current_snapshot_id, null)
+    assert.equal((await f.state(tenantId)).pending_invalidations, '0')
+    void deduped
+  })
+
+test('HAW-70 dedupe cannot suppress the first valid observation of a new source revision',
+  { skip: !RUN, timeout: 120_000 }, async context => {
+    const f = await publicationFixture(context)
+    const tenantId = f.tenants[0]
+
+    // Publish, so a tagged row and a pointer exist at revision R.
+    const healthy = candidate({ overallStatus: 'HEALTHY' })
+    assert.equal((await f.publish(tenantId, await f.observe(tenantId), healthy)).action, 'published')
+    const atR = await f.state(tenantId)
+    assert.ok(atR.current_snapshot_id !== null)
+
+    // An EXISTING participating source moves. A no-op `sync_states` update is
+    // the right reproducer: it invalidates conservatively, and after
+    // 20261130190300 it appends like every other source. A licence
+    // `last_seen_at` update would NOT work here -- the registered include list
+    // deliberately excludes that column.
+    const syncState = randomUUID()
+    await f.observer.query(`INSERT INTO sync_states
+        (id, organization_id, customer_tenant_id, resource_type, status, updated_at)
+      VALUES ($1, $2, $3, 'USERS', 'SUCCEEDED', now())`,
+    [syncState, f.organizationId, tenantId])
+    await f.observer.query('UPDATE sync_states SET status = status WHERE id = $1', [syncState])
+    const moved = await f.state(tenantId)
+    assert.ok(BigInt(moved.source_revision) > BigInt(atR.source_revision),
+      'the source really moved')
+    assert.equal(moved.current_snapshot_id, null, 'and current health was cleared')
+
+    // Now evaluate UNCHANGED health inside the dedupe window. The predecessor
+    // must not be "any tagged row of this incarnation": the R row would suppress
+    // this evaluation and leave the scope permanently unpointed. The predecessor
+    // is the CURRENT pointer, and there is none, so this publishes.
+    const suppressing = () => false
+    const outcome = await f.publish(tenantId, await f.observe(tenantId), healthy, suppressing)
+    assert.equal(outcome.action, 'published',
+      'a newer source revision must not be suppressed by an older tagged row')
+    assert.ok(outcome.currency.current)
+    const republished = await f.state(tenantId)
+    assert.ok(republished.current_snapshot_id !== null, 'the scope is pointed again')
+    assert.equal(republished.source_revision, moved.source_revision)
+
+    // And the same unchanged evaluation at the SAME revision now dedupes,
+    // because the pointer carries it. Bounded polling is preserved; only the
+    // unsafe suppression is gone.
+    const polled = await f.publish(tenantId, await f.observe(tenantId), healthy, suppressing)
+    assert.equal(polled.action, 'deduplicated')
+    assert.ok(polled.currency.current)
+    assert.deepEqual(await f.state(tenantId), republished)
+  })
+
+test('HAW-70 repeated failed captures record untrusted evidence once, not once per poll',
+  { skip: !RUN, timeout: 120_000 }, async context => {
+    const f = await publicationFixture(context)
+    // A representative cohort, because the amplification the review names is
+    // per tenant per poll.
+    const cohort = await f.observer.query<{ id: string }>(`INSERT INTO customer_tenants
+        (id, organization_id, microsoft_tenant_id, updated_at)
+      SELECT gen_random_uuid(), $1, gen_random_uuid(), now() FROM generate_series(1, 5)
+      RETURNING id::text AS id`, [f.organizationId])
+    const scopes = cohort.rows.map(row => row.id)
+    // Remove their authorities, which is what an absent grant, a missing
+    // migration or a failed capture looks like to the publisher.
+    await f.observer.query(`DELETE FROM tenant_health_source_authorities
+      WHERE organization_id = $1 AND customer_tenant_id = ANY($2::uuid[])`,
+    [f.organizationId, scopes])
+
+    // The service's real policy: an unchanged signature inside the window does
+    // not write. Applied to the untagged class, that bounds the failure history
+    // without borrowing a source version or authorizing anything.
+    const unchangedWithinWindow = (previous: PreviousHealthEvaluation) =>
+      previous === null || previous.overallStatus !== 'UNKNOWN'
+    const written = candidate({ overallStatus: 'UNKNOWN' })
+    for (let poll = 0; poll < 4; poll += 1) {
+      for (const tenantId of scopes) {
+        const outcome = await f.publish(tenantId, null, written, unchangedWithinWindow)
+        assert.ok(!outcome.currency.current)
+        assert.equal(outcome.currency.reason, 'SOURCE_UNAUTHORIZED')
+        assert.equal(outcome.action, poll === 0 ? 'recorded' : 'deduplicated')
+      }
+    }
+    for (const tenantId of scopes) {
+      const rows = await f.snapshots(tenantId)
+      assert.equal(rows.length, 1, 'four polls, one untrusted row')
+      assert.equal(rows[0].source_incarnation, null, 'and it is still untagged')
+      assert.equal(rows[0].source_revision, null)
+      assert.equal(rows[0].observation_sequence, null)
+    }
   })

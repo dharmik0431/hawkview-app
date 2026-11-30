@@ -9,7 +9,7 @@ import {
 } from './tenant-health-audit-evidence.js'
 import { TENANT_HEALTH_MODEL_VERSION, TENANT_HEALTH_RESOURCE_REGISTRY } from './tenant-health.js'
 import { TenantsService } from './tenants.service.js'
-import { createHealthPublicationDouble } from './tenant-health-publication-test-double.js'
+import { createHealthPublicationDouble, syntheticAuthority } from './tenant-health-publication-test-double.js'
 
 /**
  * Consumer integration for the tenant-scoped audit-evidence reader.
@@ -186,9 +186,23 @@ function harness(options: Options = {}) {
   // One live, unmoved authority per fixture tenant, so every evaluation this
   // harness produces publishes and the history write/read counts these cases
   // measure are unchanged by the protocol.
+  // A SEEDED PREDECESSOR NOW IMPLIES A POINTER. Dedupe is bound to the snapshot
+  // the authority CURRENTLY points at, because selecting any tagged row let an
+  // older evaluation suppress the first valid observation of a NEWER revision
+  // and leave a scope permanently unpointed. These fixtures seeded "there is a
+  // previous row" without the pointer that makes it the current answer, which
+  // was the latent assumption; pointing the synthetic authority at it states
+  // the precondition instead of relying on it.
   const publication = createHealthPublicationDouble({
     scopesFor: (organizationId) =>
       tenants.filter(t => t.organization.id === organizationId).map(t => t.id),
+    authority: (scope) => syntheticAuthority(previous.has(scope.customerTenantId)
+      ? { currentSnapshotId: `synthetic-previous-${scope.customerTenantId}`,
+        currentObservationSequence: 1n }
+      : {}),
+    // Above the seeded pointer's sequence, so a capture is NEWER than the
+    // predecessor it is compared against rather than being refused as stale.
+    firstObservation: 2n,
   })
   const prisma: any = {
     user: { findUnique: async () => ({ disabledAt: null,
@@ -528,11 +542,23 @@ test('a verification return maps an unread window without reclassifying the publ
   assert.equal(h.reads.length, 0, 'no audit read is issued on the verification path')
 })
 
-test('every mapper call outside the tenant-list path passes no audit evidence', () => {
-  // A structural control over the seven mapping calls: the compiler already
+test('every served call outside the tenant-list path passes no audit evidence', () => {
+  // A structural control over the eight serving calls: the compiler already
   // requires the argument, and this pins that only the list path supplies one.
   const source = readFileSync(new URL('./tenants.service.ts', import.meta.url), 'utf8')
-  const calls = source.match(/this\.mapTenant\([^\n]*/g) ?? []
+  // THE MAPPER IS NOW REACHED THROUGH EXACTLY ONE CALL SITE. Every response
+  // path goes through `serveTenant`, which maps, publishes and applies the
+  // source-authority currency verdict. That is what makes the gate structural
+  // rather than something each path has to remember: an ungated projection
+  // cannot reach a caller, because there is nowhere else to obtain one.
+  const mapperCalls = source.match(/this\.mapTenant\([^\n]*/g) ?? []
+  assert.equal(mapperCalls.length, 1, 'the mapper is called from serveTenant and nowhere else')
+  const serveIndex = source.indexOf('private async serveTenant(')
+  assert.ok(serveIndex >= 0)
+  assert.ok(source.indexOf(mapperCalls[0]!) > serveIndex,
+    'the one mapper call must be inside serveTenant')
+  // The whole line, so the `await` that precedes the call is inside the match.
+  const calls = source.match(/[^\n]*this\.serveTenant\([^\n]*/g) ?? []
   assert.equal(calls.length, 8, 'six non-list calls, plus the list page and its uncovered-tenant tail')
   const unread = calls.filter(call => call.includes(', null, '))
   assert.equal(unread.length, 7, 'two verification, four reconnect, and the list tail map an unread window')
@@ -541,6 +567,11 @@ test('every mapper call outside the tenant-list path passes no audit evidence', 
   assert.match(withEvidence[0]!, /matched \? evidence :/)
   // The audit store is constructed in exactly one place.
   assert.equal((source.match(/this\.auditEvidenceStore\(\)/g) ?? []).length, 1)
+  // And every serving call is awaited: a forgotten await would return a promise
+  // as the tenant payload and silently drop the gate.
+  for (const call of calls) {
+    assert.match(call, /await this\.serveTenant\(/, `not awaited: ${call}`)
+  }
 })
 
 // ---------------------------------------------------------------------------
@@ -859,15 +890,37 @@ for (const fixture of CLOCK_FIXTURES) {
   assert.deepEqual(polled.syncFreshness, initial.syncFreshness)
   assert.deepEqual(polled.tenantHealth.data, initial.tenantHealth.data)
   assert.deepEqual(polled.tenantHealth.security, initial.tenantHealth.security)
-  // The ONLY difference between the two evaluations is the clock.
+  // Both evaluations are CONFIRMED CURRENT at the same source revision. That is
+  // the serving verdict, and it must not be weakened by a poll that writes no
+  // history row: a deduplicated evaluation whose predecessor IS the current
+  // pointer is still the current answer.
+  assert.equal(initial.tenantHealth.sourceAuthority.current, true)
+  assert.equal(polled.tenantHealth.sourceAuthority.current, true)
+  assert.ok(initial.tenantHealth.sourceAuthority.current
+    && polled.tenantHealth.sourceAuthority.current)
+  assert.equal(polled.tenantHealth.sourceAuthority.sourceRevision,
+    initial.tenantHealth.sourceAuthority.sourceRevision,
+    'no source moved between the two evaluations')
+  // The deduplicated poll reports the POINTER's observation -- the one that is
+  // actually current -- not the suppressed evaluation's own. Reporting the
+  // suppressed observation would claim currency for a row that was never
+  // written. The two harnesses are independent fixtures, so their sequence
+  // numbers are not comparable with each other; what matters is which row the
+  // served verdict identifies.
+  assert.equal(polled.tenantHealth.sourceAuthority.observationSequence, '1',
+    'a deduplicated poll identifies the current pointer, not the row it suppressed')
+  assert.equal(unchanged.writes.length, 0, 'and it wrote nothing')
+
+  // The ONLY other difference between the two evaluations is the clock.
   const withoutClock = (value: any) => {
     const copy = JSON.parse(JSON.stringify(value))
     delete copy.evaluatedAt
     delete copy.auditEvidence.assessedAt
+    delete copy.sourceAuthority.observationSequence
     return copy
   }
   assert.deepEqual(withoutClock(polled.tenantHealth), withoutClock(initial.tenantHealth),
-    'nothing but the assessment clock differs')
+    'nothing but the assessment clock and the observation differs')
   // The terms the deduplication signature ACTUALLY consumes, compared directly.
   // `tenantHealth.data.freshnessStatus` is a DIFFERENT derivation — tenant-health
   // computes it over the health resource registry, while the signature reads

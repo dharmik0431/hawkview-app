@@ -148,6 +148,30 @@ jobs:
   backend-quality:
     name: Backend quality and database integration
     runs-on: ubuntu-latest
+    # ---------------------------------------------------------------------
+    # THIS JOB IS THE REQUIRED GATE FOR THE SOURCE SUITES.
+    #
+    # Repository evidence at the time of writing: the only required status
+    # checks on `main` are "Frontend quality" and this job's name, and there
+    # are no repository rulesets. Moving the HAW-70 source suites into their
+    # own job therefore took them OUT of every gate -- that job could fail or
+    # time out while both required checks went green and the pull request
+    # stayed mergeable. Splitting the job for feasibility was right; leaving
+    # the result ungated was not.
+    #
+    # `needs` ALONE IS NOT ENOUGH. GitHub skips a dependent job when its
+    # prerequisite fails, and a skipped required check can satisfy branch
+    # protection. So this job depends on the source suites AND runs
+    # unconditionally, and its first step refuses anything other than an
+    # explicit success -- failure, cancellation and skipping included.
+    #
+    # Nothing about branch protection changes, no admin bypass is used, and no
+    # runner class changes. The cost is real and is stated rather than denied:
+    # this job now starts only after the source suites finish, so the wall
+    # clock is their duration plus this job's instead of the larger of the two.
+    # ---------------------------------------------------------------------
+    needs: [haw70-source-suites]
+    if: always()
     timeout-minutes: 25
     env:
       DATABASE_URL: postgresql://hawkview_ci:hawkview_ci@127.0.0.1:5432/hawkview_ci
@@ -176,6 +200,23 @@ jobs:
       run:
         working-directory: backend
     steps:
+      - name: Require the HAW-70 source suites to have succeeded
+        working-directory: .
+        shell: bash
+        env:
+          SOURCE_SUITES_RESULT: ${{ needs.haw70-source-suites.result }}
+        run: |
+          set -uo pipefail
+          # EXACT equality, not "is it failure". `success` is the only
+          # acceptable value: `failure`, `cancelled` and `skipped` all mean the
+          # source suites did not pass, and an unset value means the dependency
+          # was removed from this job, which must also refuse.
+          echo "haw70-source-suites result: ${SOURCE_SUITES_RESULT:-<unset>}"
+          if [ "${SOURCE_SUITES_RESULT:-}" != "success" ]; then
+            echo 'The HAW-70 source suites did not succeed, so this required check fails.'
+            echo 'This is the gate that keeps the split job inside branch protection.'
+            exit 1
+          fi
       - uses: actions/checkout@v4
         with:
           # The HAW-70 suites verify genuine Git objects: they walk raw ancestry

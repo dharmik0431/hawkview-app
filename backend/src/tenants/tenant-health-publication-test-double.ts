@@ -20,6 +20,8 @@ export type SyntheticAuthority = {
   sourceRevision: bigint
   live: boolean
   currentObservationSequence: bigint
+  /** The snapshot the authority currently points at, or null when unpointed. */
+  currentSnapshotId: string | null
   /** Appends waiting to be folded; the fold adds these to `sourceRevision`. */
   pending: bigint
 }
@@ -41,6 +43,7 @@ export function syntheticAuthority(overrides: Partial<SyntheticAuthority> = {}):
     sourceRevision: 1n,
     live: true,
     currentObservationSequence: 0n,
+    currentSnapshotId: null,
     pending: 0n,
     ...overrides,
   }
@@ -67,13 +70,20 @@ export function createHealthPublicationDouble(options: {
   authority?: (scope: SyntheticScope) => SyntheticAuthority | null
   /** Scopes the capture statement reports, per organization. */
   scopesFor?: (organizationId: string) => readonly string[]
+  /**
+   * The first observation the capture statement hands out. A fixture that seeds
+   * an already-pointed authority must start ABOVE that pointer's sequence, or
+   * its own capture looks older than the pointer and the evaluation is refused
+   * as not-newest rather than exercising the dedupe path under test.
+   */
+  firstObservation?: bigint
 } = {}): HealthPublicationDouble {
   const authority = options.authority ?? (() => syntheticAuthority())
   const overrides = new Map<string, SyntheticAuthority | null>()
   const pointed: PointedSnapshot[] = []
   const folded: SyntheticScope[] = []
   const allocated: bigint[] = []
-  let nextObservation = 1n
+  let nextObservation = options.firstObservation ?? 1n
 
   const key = (scope: SyntheticScope) => `${scope.organizationId}:${scope.customerTenantId}`
   const read = (scope: SyntheticScope): SyntheticAuthority | null =>
@@ -86,6 +96,7 @@ export function createHealthPublicationDouble(options: {
     authority_live: state?.live ?? false,
     authority_observation_sequence:
       state === null ? '0' : state.currentObservationSequence.toString(),
+    authority_snapshot_id: state?.currentSnapshotId ?? null,
     folded_appends: folded.toString(),
   })
 
@@ -129,14 +140,22 @@ export function createHealthPublicationDouble(options: {
         const state = read(scope)
         if (state === null) return [begunRow(null, 0n)]
         if (!state.live) return [begunRow(state, 0n)]
+        // Consuming at least one append CLEARS the pointer. Advancing the
+        // revision while keeping a pointer that references the previous
+        // revision is what violated the deferred exact-pointer foreign key and
+        // rolled the whole publication back, so the double models the
+        // correction rather than the defect.
+        const consumed = state.pending
         const next: SyntheticAuthority = {
           ...state,
-          sourceRevision: state.sourceRevision + state.pending,
+          sourceRevision: state.sourceRevision + consumed,
           pending: 0n,
+          currentSnapshotId: consumed > 0n ? null : state.currentSnapshotId,
+          currentObservationSequence: consumed > 0n ? 0n : state.currentObservationSequence,
         }
         overrides.set(key(scope), next)
         folded.push(scope)
-        return [begunRow(next, state.pending)]
+        return [begunRow(next, consumed)]
       }
       if (sql.includes('tenant_health_publish_pointer')) {
         const state = read(scope)
@@ -152,6 +171,7 @@ export function createHealthPublicationDouble(options: {
         })
         overrides.set(key(scope), {
           ...state,
+          currentSnapshotId: String(params[2]),
           currentObservationSequence: BigInt(String(params[3])),
         })
         return [{ published: true }]

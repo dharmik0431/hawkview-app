@@ -161,6 +161,28 @@ test('HAW-70 an unregistered source or a vanished column fails the source transa
   assert.match(migration, /WHERE NOT row_data \? name/)
 })
 
+/**
+ * The EFFECTIVE definition of a function: the last one the migration sequence
+ * installs. Reading the first would check a body that a later migration has
+ * already replaced, which is exactly wrong for a correction migration.
+ */
+function effectiveFunction(name: string): string {
+  const ordered = readdirSync(migrationsRoot, { withFileTypes: true })
+    .filter(entry => entry.isDirectory()).map(entry => entry.name).sort()
+  let found: string | null = null
+  for (const directory of ordered) {
+    const sql = readFileSync(join(migrationsRoot, directory, 'migration.sql'), 'utf8')
+    for (const match of sql.matchAll(
+      new RegExp(`CREATE (?:OR REPLACE )?FUNCTION public\\.${name}\\(`, 'g'))) {
+      const body = sql.slice(match.index ?? 0)
+      const end = body.indexOf('\n$$;')
+      found = end >= 0 ? body.slice(0, end) : body
+    }
+  }
+  assert.ok(found !== null, `${name} must be installed by some migration`)
+  return found
+}
+
 test('HAW-70 the publisher cannot be silently filtered by row-level security', () => {
   // Both the authority table and the append log have RLS enabled with no
   // policies. A publisher that issued the fold as plain statements would, under
@@ -168,18 +190,15 @@ test('HAW-70 the publisher cannot be silently filtered by row-level security', (
   // its captured revision unchanged and publish a pointer over sources it never
   // accounted for. `row_security = off` REJECTS such access rather than
   // bypassing it, which is the same choice 20261114233000 made for the writers.
-  const log = readFileSync(join(migrationsRoot,
-    '20261130190000_tenant_health_source_invalidation_log', 'migration.sql'), 'utf8')
   for (const name of ['tenant_health_begin_publication', 'tenant_health_publish_pointer']) {
-    const body = log.slice(log.indexOf(`CREATE FUNCTION public.${name}(`))
-    assert.ok(body.length > 0, `${name} must be installed`)
+    const body = effectiveFunction(name)
     const header = body.slice(0, body.indexOf('AS $$'))
     assert.match(header, /SET row_security = off/, `${name}: RLS must fail closed, not filter`)
     assert.match(header, /SET search_path = pg_catalog/, name)
   }
   // Writing no row is an exception, never a success.
-  assert.match(log, /TENANT_HEALTH_AUTHORITY_FOLD_FAILED/)
-  assert.match(log, /TENANT_HEALTH_POINTER_WRITE_REFUSED/)
+  assert.match(allMigrations, /TENANT_HEALTH_AUTHORITY_FOLD_FAILED/)
+  assert.match(allMigrations, /TENANT_HEALTH_POINTER_WRITE_REFUSED/)
 
   // `RETURNS TABLE` declares every output as a plpgsql variable, so an output
   // named `found` SHADOWS the status variable: `IF NOT FOUND` would then test an
@@ -189,19 +208,20 @@ test('HAW-70 the publisher cannot be silently filtered by row-level security', (
   // named after a plpgsql status variable, and these functions take their row
   // counts from GET DIAGNOSTICS, which cannot be shadowed.
   const shadowable = ['found', 'row_count', 'sqlstate', 'sqlerrm']
-  for (const match of log.matchAll(/RETURNS TABLE \(([\s\S]*?)\)\n/g)) {
+  for (const match of allMigrations.matchAll(/RETURNS TABLE \(([\s\S]*?)\)\n/g)) {
     for (const column of match[1].split(',')) {
       const name = column.trim().split(/\s+/)[0].toLowerCase()
       assert.equal(shadowable.includes(name), false,
         `RETURNS TABLE output "${name}" shadows a plpgsql status variable`)
     }
   }
-  // Four: the authority lookup, the fold's delete, the fold's update and the
-  // pointer write. The count is of the STATEMENT form, not of the phrase, so
-  // the explanatory comment above it in the SQL does not inflate it.
-  assert.equal([...log.matchAll(/GET DIAGNOSTICS [a-z_]+ = ROW_COUNT;/g)].length, 4,
-    'every row-count decision in the publication path is taken from ROW_COUNT')
-  assert.doesNotMatch(log, /IF NOT FOUND THEN/,
+  const fold = effectiveFunction('tenant_health_begin_publication')
+  assert.equal([...fold.matchAll(/GET DIAGNOSTICS [a-z_]+ = ROW_COUNT;/g)].length, 3,
+    'the authority lookup, the fold delete and the fold update each take their count from ROW_COUNT')
+  assert.equal(
+    [...effectiveFunction('tenant_health_publish_pointer')
+      .matchAll(/GET DIAGNOSTICS [a-z_]+ = ROW_COUNT;/g)].length, 1)
+  assert.doesNotMatch(fold, /IF NOT FOUND THEN/,
     'the publication path must not depend on a variable an output can shadow')
 
   // And the publisher actually goes through them: no bare fold, no bare pointer
@@ -214,4 +234,69 @@ test('HAW-70 the publisher cannot be silently filtered by row-level security', (
     'the fold must not be a bare statement issued by the caller')
   assert.doesNotMatch(publisher, /UPDATE public\.tenant_health_source_authorities/,
     'the pointer write must not be a bare statement issued by the caller')
+})
+
+test('HAW-70 a consuming fold clears the pointer and a non-consuming fold preserves it', () => {
+  // The exact-pointer foreign key INCLUDES source_revision and is DEFERRABLE
+  // INITIALLY DEFERRED. Advancing the revision while keeping a pointer that
+  // references the previous revision violated it at COMMIT and rolled back both
+  // the fold and the history row -- on the NORMAL second publication, not an
+  // edge case. The physical witness proves the committed state; this proves the
+  // committed SQL says so, in the ordinary suite where it fails fast.
+  const fold = effectiveFunction('tenant_health_begin_publication')
+  assert.match(fold, /current_snapshot_id = CASE WHEN discarded > 0 THEN NULL/)
+  assert.match(fold, /ELSE authority\.current_snapshot_id END/,
+    'consuming nothing must leave a valid pointer standing')
+  assert.match(fold, /current_observation_sequence = CASE WHEN discarded > 0 THEN 0/)
+  // The publisher needs the pointer to bind its dedupe predecessor to it.
+  assert.match(fold, /authority_snapshot_id/)
+})
+
+test('HAW-70 no participating source takes the authority row lock', () => {
+  // This is the owner-approved whole-writer requirement, and the closure of the
+  // multi-statement direct-DML cycle the modeled license case demonstrates. It
+  // is a property of ALL EIGHT sources, not only the five added later: the three
+  // integrated invalidators were retrofitted onto the append log by
+  // 20261130190300 precisely so that no source statement can hold
+  // authority(organization, tenant) while acquiring another source row.
+  const invalidators = [
+    'tenant_health_invalidate_on_audit_change',
+    'tenant_health_invalidate_on_sync_state_change',
+    'tenant_health_invalidate_on_input_snapshot_change',
+    'tenant_health_invalidate_on_tenant_input_change',
+    'tenant_health_invalidate_on_tenant_update',
+  ]
+  for (const name of invalidators) {
+    const body = effectiveFunction(name)
+    assert.doesNotMatch(body, /UPDATE public\.tenant_health_source_authorities/,
+      `${name}: a source statement must not update the authority row`)
+    assert.doesNotMatch(body, /FOR (NO KEY )?UPDATE/,
+      `${name}: a source statement must not lock the authority row`)
+    assert.match(body, /INSERT INTO public\.tenant_health_source_invalidations/,
+      `${name}: every participating source appends`)
+    assert.match(body, /SET row_security = off/, `${name}: RLS must fail closed`)
+  }
+  // Only tenant lifecycle keeps the row lock, and legitimately: both paths
+  // already hold the parent tenant row exclusively before they reach it.
+  for (const name of ['tenant_health_authorize_on_tenant_insert',
+    'tenant_health_tombstone_on_tenant_delete']) {
+    const body = effectiveFunction(name)
+    assert.match(body, /tenant_health_source_authorities/, name)
+  }
+})
+
+test('HAW-70 overflow still fails the source transaction rather than moving to the reader', () => {
+  // The row-updating bodies raised 22003 at the source when source_revision sat
+  // at bigint maximum. An append cannot discover that by overflowing, which
+  // would have moved overflow to the fold and to every read of the folding
+  // view. One statement-level guard on the log keeps the detection point where
+  // the existing overflow controls expect it.
+  const guard = effectiveFunction('tenant_health_assert_fold_headroom')
+  assert.match(guard, /9223372036854775807::bigint/)
+  assert.match(guard, /TENANT_HEALTH_SOURCE_REVISION_OVERFLOW/)
+  assert.match(guard, /USING ERRCODE = '22003'/)
+  assert.match(guard, /SET row_security = off/)
+  assert.match(allMigrations,
+    /AFTER INSERT ON public\.tenant_health_source_invalidations\nREFERENCING NEW TABLE AS appended_rows\nFOR EACH STATEMENT/,
+    'the guard covers every append, whichever invalidator produced it')
 })

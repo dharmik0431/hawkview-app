@@ -1976,6 +1976,8 @@ const UPGRADE_GATE = "github.event_name == 'workflow_dispatch'"
 type WorkflowJob = {
   name: string
   'timeout-minutes': number
+  needs?: string[]
+  if?: string
   env?: Record<string, string>
   services?: Record<string, { image: string }>
   steps: { name?: string; uses?: string; run?: string; if?: string
@@ -2018,6 +2020,21 @@ test('the workflow registers the runner suite without weakening that step', () =
   const suites = document.jobs['haw70-source-suites']
   assert.equal(suites.name, 'HAW-70 source suites')
   assert.equal(suites['timeout-minutes'], 60)
+  // THE SPLIT MUST STAY INSIDE THE GATE. Only "Frontend quality" and this
+  // backend job are required status checks on `main`, and there are no
+  // rulesets, so a job of its own is outside branch protection: it could fail
+  // or time out while both required checks went green. The required job
+  // therefore depends on it AND runs unconditionally, because GitHub skips a
+  // dependent job when its prerequisite fails and a skipped required check can
+  // satisfy protection.
+  assert.deepEqual(backend.needs, ['haw70-source-suites'],
+    'the required job must depend on the source suites')
+  assert.equal(backend.if, 'always()',
+    'the required job must run even when the source suites fail, or it is skipped and satisfies protection')
+  const gate = backend.steps[0]
+  assert.equal(gate.name, 'Require the HAW-70 source suites to have succeeded',
+    'the gate must be the FIRST step, before checkout, so nothing runs on an unproven prerequisite')
+  assert.equal(gate.env?.SOURCE_SUITES_RESULT, '${{ needs.haw70-source-suites.result }}')
   // NONCONNECTING IS NOW STRUCTURAL. There is no database service on this
   // runner and no connection string in its environment, so the claim no longer
   // depends on where the step sits inside a longer job.
@@ -2354,4 +2371,39 @@ test('the writer inventory observes exactly the relations its expectation filter
   // TRUNCATE triggers are excluded from this query, so the writer inventory
   // cannot be satisfied by a refusal guard standing in for an invalidator.
   assert.match(scoped, /\(t\."tgtype" & 32\) = 0/)
+})
+
+test('the required gate refuses every prerequisite outcome except success', () => {
+  // The gate's own shell, executed. Asserting that the YAML contains a string
+  // would pass for a condition that is inverted, or that tests "is it failure"
+  // and therefore accepts `cancelled` and `skipped`.
+  const document = workflowDocument() as unknown as {
+    jobs: Record<string, { steps: { name?: string; run?: string }[] }> }
+  const gate = document.jobs['backend-quality'].steps
+    .find(step => step.name === 'Require the HAW-70 source suites to have succeeded')
+  assert.ok(gate !== undefined, 'the gate step must exist')
+  const script = String(gate.run)
+  const run = (value: string | undefined) => spawnSync('bash', ['-c', script], {
+    encoding: 'utf8',
+    timeout: 20_000,
+    env: value === undefined
+      ? { PATH: process.env.PATH ?? '/usr/bin:/bin' }
+      : { PATH: process.env.PATH ?? '/usr/bin:/bin', SOURCE_SUITES_RESULT: value },
+  })
+  const success = run('success')
+  assert.equal(success.status, 0, success.stderr)
+  assert.match(success.stdout, /haw70-source-suites result: success/)
+  // Every other outcome fails the REQUIRED check. `skipped` is the one that
+  // matters most: it is what GitHub produces when the prerequisite failed, and
+  // a skipped required check can otherwise permit merging.
+  for (const refused of ['failure', 'cancelled', 'skipped', 'neutral', '', 'Success', 'success ']) {
+    const result = run(refused)
+    assert.equal(result.status, 1, `"${refused}" must fail the required check`)
+    assert.match(result.stdout, /did not succeed/)
+  }
+  // An unset value means the dependency was removed from the job. That must
+  // refuse too, rather than reading as "nothing to check".
+  const unset = run(undefined)
+  assert.equal(unset.status, 1, 'an unset result must refuse')
+  assert.match(unset.stdout, /<unset>/)
 })

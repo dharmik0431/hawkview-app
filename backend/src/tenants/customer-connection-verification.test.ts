@@ -169,7 +169,12 @@ function fixture(options: {
   service.mapTenant = (tenant: { displayName: string }) => {
     assert.equal(db.active, false)
     if (db.failAt === 'mapper') db.fail('injected-mapper')
-    return { name: tenant.displayName }
+    // See the note in connection-verification.test.ts: the serving boundary
+    // gates `tenantHealth` on every path, so the stub must supply one.
+    return {
+      name: tenant.displayName,
+      tenantHealth: { overallStatus: 'UNKNOWN', legacyHealthStatus: 'attention', attention: [] },
+    }
   }
   return { db, dispatch, providerArgs, accessed, verifierInputs, service,
     run: (id = TEN) => service.verifyConnectionForIdentity(identity, id) }
@@ -184,7 +189,23 @@ async function superseded(run: () => Promise<unknown>) {
 
 test('A1 clean customer success publishes with captured dispatch, grants and unchanged incarnation', async () => {
   const f = fixture(), response = await f.run()
-  assert.deepEqual(response, { connected: true, tenant: { name: 'Verified tenant' } })
+  assert.equal(response.connected, true)
+  assert.equal(response.tenant.name, 'Verified tenant')
+  // THE SERVING BOUNDARY FAILS CLOSED, and this fixture proves it without
+  // being written for it: its database double has no publication surface, so
+  // the publication cannot be performed, and the response therefore reports the
+  // evaluation as NOT confirmed current rather than returning calculated health
+  // as the tenant's health. Before the serving gate this path returned the
+  // calculated projection regardless of the publication outcome.
+  assert.deepEqual(response.tenant.tenantHealth.sourceAuthority,
+    { current: false, reason: 'PUBLICATION_UNAVAILABLE' })
+  assert.equal(response.tenant.tenantHealth.overallStatus, 'UNKNOWN')
+  assert.equal(response.tenant.tenantHealth.legacyHealthStatus, 'attention')
+  assert.equal(response.tenant.tenantHealth.attention.length, 1)
+  assert.equal(response.tenant.tenantHealth.attention[0].key, 'evidence-source-authority')
+  // And nothing else is added to the response.
+  assert.deepEqual(Object.keys(response).sort(), ['connected', 'tenant'])
+  assert.deepEqual(Object.keys(response.tenant).sort(), ['name', 'tenantHealth'])
   assert.deepEqual(f.dispatch, ['legacy'])
   assert.deepEqual(f.verifierInputs, [{ microsoftTenantId: MSFT, connectionMode: 'CUSTOMER_MANAGED', clientId: CLIENT_OLD, credentialReference: REF_OLD }])
   assert.deepEqual(f.providerArgs, [[MSFT, { clientId: CLIENT_OLD, clientSecret: 'resolved-secret' }]])

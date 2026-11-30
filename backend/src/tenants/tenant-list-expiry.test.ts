@@ -7,7 +7,7 @@ import {
   AUDIT_EVIDENCE_TENANT_CAP,
 } from './tenant-health-audit-evidence.js'
 import { TenantsService } from './tenants.service.js'
-import { createHealthPublicationDouble } from './tenant-health-publication-test-double.js'
+import { createHealthPublicationDouble, syntheticAuthority } from './tenant-health-publication-test-double.js'
 
 /**
  * Tenant-list audit evidence: saved-expiry boundary, event window, exact
@@ -106,9 +106,23 @@ function fixture(
   // One live, unmoved authority per fixture tenant, so every evaluation this
   // factory produces publishes. Cases that need a moved or absent source pass
   // their own `authority`.
+  // A SEEDED PREDECESSOR NOW IMPLIES A POINTER. Dedupe is bound to the snapshot
+  // the authority CURRENTLY points at, because selecting any tagged row let an
+  // older evaluation suppress the first valid observation of a NEWER revision
+  // and leave a scope permanently unpointed. These fixtures seeded "there is a
+  // previous row" without the pointer that makes it the current answer, which
+  // was the latent assumption; pointing the synthetic authority at it states
+  // the precondition instead of relying on it.
   const publication = createHealthPublicationDouble({
     scopesFor: (organizationId) =>
       tenants.filter(t => t.organization.id === organizationId).map(t => t.id),
+    authority: (scope) => syntheticAuthority(previous.has(scope.customerTenantId)
+      ? { currentSnapshotId: `synthetic-previous-${scope.customerTenantId}`,
+        currentObservationSequence: 1n }
+      : {}),
+    // Above the seeded pointer's sequence, so a capture is NEWER than the
+    // predecessor it is compared against rather than being refused as stale.
+    firstObservation: 2n,
   })
   const prisma: any = {
     user: { findUnique: async ({ where, select }: any) => {
