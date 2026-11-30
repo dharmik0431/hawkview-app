@@ -160,3 +160,35 @@ test('HAW-70 an unregistered source or a vanished column fails the source transa
   assert.match(migration, /TENANT_HEALTH_INPUT_COLUMN_ABSENT/)
   assert.match(migration, /WHERE NOT row_data \? name/)
 })
+
+test('HAW-70 the publisher cannot be silently filtered by row-level security', () => {
+  // Both the authority table and the append log have RLS enabled with no
+  // policies. A publisher that issued the fold as plain statements would, under
+  // an RLS-subject role, delete zero rows and report success -- and then find
+  // its captured revision unchanged and publish a pointer over sources it never
+  // accounted for. `row_security = off` REJECTS such access rather than
+  // bypassing it, which is the same choice 20261114233000 made for the writers.
+  const log = readFileSync(join(migrationsRoot,
+    '20261130190000_tenant_health_source_invalidation_log', 'migration.sql'), 'utf8')
+  for (const name of ['tenant_health_begin_publication', 'tenant_health_publish_pointer']) {
+    const body = log.slice(log.indexOf(`CREATE FUNCTION public.${name}(`))
+    assert.ok(body.length > 0, `${name} must be installed`)
+    const header = body.slice(0, body.indexOf('AS $$'))
+    assert.match(header, /SET row_security = off/, `${name}: RLS must fail closed, not filter`)
+    assert.match(header, /SET search_path = pg_catalog/, name)
+  }
+  // Writing no row is an exception, never a success.
+  assert.match(log, /TENANT_HEALTH_AUTHORITY_FOLD_FAILED/)
+  assert.match(log, /TENANT_HEALTH_POINTER_WRITE_REFUSED/)
+
+  // And the publisher actually goes through them: no bare fold, no bare pointer
+  // write. This is the check that would have caught the original defect.
+  const publisher = readFileSync(fileURLToPath(new URL(
+    './tenant-health-source-publication.ts', import.meta.url)), 'utf8')
+  assert.match(publisher, /public\.tenant_health_begin_publication\(/)
+  assert.match(publisher, /public\.tenant_health_publish_pointer\(/)
+  assert.doesNotMatch(publisher, /DELETE FROM public\.tenant_health_source_invalidations/,
+    'the fold must not be a bare statement issued by the caller')
+  assert.doesNotMatch(publisher, /UPDATE public\.tenant_health_source_authorities/,
+    'the pointer write must not be a bare statement issued by the caller')
+})

@@ -97,28 +97,43 @@ const PINNED_SNAPSHOTS = [
 /**
  * The eight TRUNCATE-firing triggers, transcribed from the migration SQL
  * rather than produced by the driver's parser, which is the other side of this
- * comparison. Seven are ENABLE ALWAYS ('A'); the reconciliation guard is the
+ * comparison. Twelve are ENABLE ALWAYS ('A'); the reconciliation guard is the
  * one legitimate origin-only ('O') row, and it is also the multi-event
  * `BEFORE UPDATE OR DELETE OR TRUNCATE` form a TRUNCATE-only pattern misses.
+ *
+ * Five were added by 20261130190000 and 20261130190200: the four child sources
+ * that became saved-health inputs, and the append log, whose truncation would
+ * silently restore a stale pointer for every pending scope at once.
  */
 const TRUNCATE_GUARDS = [
   { relname: 'customer_tenants', tgname: 'tenant_health_refuse_truncate', tgenabled: 'A' },
   { relname: 'directory_audit_logs', tgname: 'tenant_health_refuse_truncate', tgenabled: 'A' },
+  { relname: 'm365_activity_subscriptions', tgname: 'tenant_health_refuse_truncate', tgenabled: 'A' },
   { relname: 'organizations', tgname: 'tenant_health_refuse_truncate', tgenabled: 'A' },
   { relname: 'sync_states', tgname: 'tenant_health_refuse_truncate', tgenabled: 'A' },
+  { relname: 'tenant_collection_field_states', tgname: 'tenant_health_refuse_truncate', tgenabled: 'A' },
+  { relname: 'tenant_connections', tgname: 'tenant_health_refuse_truncate', tgenabled: 'A' },
   { relname: 'tenant_entra_snapshots', tgname: 'tenant_health_refuse_truncate', tgenabled: 'A' },
   { relname: 'tenant_health_reconciliation_generations',
     tgname: 'tenant_health_preserve_reconciliation_generation', tgenabled: 'O' },
   { relname: 'tenant_health_snapshots', tgname: 'tenant_health_refuse_truncate', tgenabled: 'A' },
   { relname: 'tenant_health_source_authorities', tgname: 'tenant_health_refuse_truncate', tgenabled: 'A' },
+  { relname: 'tenant_health_source_invalidations', tgname: 'tenant_health_refuse_truncate', tgenabled: 'A' },
+  { relname: 'tenant_licenses', tgname: 'tenant_health_refuse_truncate', tgenabled: 'A' },
 ]
 
 /**
- * ALL ELEVEN source-writer triggers on the six scoped relations, transcribed
- * from the migration SQL. The earlier list held two, because the scope held
- * three relations and omitted exactly the ones the HAW-70 invalidators live
- * on -- `sync_states` above all, whose delete invalidator is what advances the
- * sibling authority during cleanup.
+ * ALL TWENTY-FOUR source-writer triggers on the eight scoped relations,
+ * transcribed from the migration SQL. The earlier list held two, because the
+ * scope held three relations and omitted exactly the ones the HAW-70
+ * invalidators live on -- `sync_states` above all, whose delete invalidator is
+ * what advances the sibling authority during cleanup. It then held eleven on
+ * six relations; 20261130190200 added the tenant row's missing UPDATE and the
+ * four child sources, each with all three operations.
+ *
+ * The driver derives this set from the STAGED SQL and sorts it by
+ * `relation:trigger`, so this transcription is ordered the same way and a
+ * missing or extra declaration is a failure rather than a reordering.
  */
 const writer = (relname: string, tgname: string, function_name: string, timing: string,
   mode: string, events: { on_insert?: boolean; on_update?: boolean; on_delete?: boolean }) =>
@@ -129,6 +144,8 @@ const writer = (relname: string, tgname: string, function_name: string, timing: 
 const WRITER_TRIGGERS = [
   writer('customer_tenants', 'tenant_health_authorize_on_tenant_insert',
     'tenant_health_authorize_on_tenant_insert', 'AFTER', 'ROW', { on_insert: true }),
+  writer('customer_tenants', 'tenant_health_tenant_update_invalidate',
+    'tenant_health_invalidate_on_tenant_update', 'AFTER', 'STATEMENT', { on_update: true }),
   writer('customer_tenants', 'tenant_health_tombstone_on_tenant_delete',
     'tenant_health_tombstone_on_tenant_delete', 'AFTER', 'STATEMENT', { on_delete: true }),
   writer('directory_audit_logs', 'tenant_health_audit_delete_invalidate',
@@ -137,6 +154,12 @@ const WRITER_TRIGGERS = [
     'tenant_health_invalidate_on_audit_change', 'AFTER', 'STATEMENT', { on_insert: true }),
   writer('directory_audit_logs', 'tenant_health_audit_update_invalidate',
     'tenant_health_invalidate_on_audit_change', 'AFTER', 'STATEMENT', { on_update: true }),
+  writer('m365_activity_subscriptions', 'tenant_health_subscription_delete_invalidate',
+    'tenant_health_invalidate_on_tenant_input_change', 'AFTER', 'STATEMENT', { on_delete: true }),
+  writer('m365_activity_subscriptions', 'tenant_health_subscription_insert_invalidate',
+    'tenant_health_invalidate_on_tenant_input_change', 'AFTER', 'STATEMENT', { on_insert: true }),
+  writer('m365_activity_subscriptions', 'tenant_health_subscription_update_invalidate',
+    'tenant_health_invalidate_on_tenant_input_change', 'AFTER', 'STATEMENT', { on_update: true }),
   // THE TRIGGER THAT DETERMINES CLEANUP: deleting the sibling's sync-state
   // row advances that live authority 1 -> 2 before the tenant delete.
   writer('sync_states', 'tenant_health_sync_state_delete_invalidate',
@@ -145,12 +168,30 @@ const WRITER_TRIGGERS = [
     'tenant_health_invalidate_on_sync_state_change', 'AFTER', 'STATEMENT', { on_insert: true }),
   writer('sync_states', 'tenant_health_sync_state_update_invalidate',
     'tenant_health_invalidate_on_sync_state_change', 'AFTER', 'STATEMENT', { on_update: true }),
+  writer('tenant_collection_field_states', 'tenant_health_field_state_delete_invalidate',
+    'tenant_health_invalidate_on_tenant_input_change', 'AFTER', 'STATEMENT', { on_delete: true }),
+  writer('tenant_collection_field_states', 'tenant_health_field_state_insert_invalidate',
+    'tenant_health_invalidate_on_tenant_input_change', 'AFTER', 'STATEMENT', { on_insert: true }),
+  writer('tenant_collection_field_states', 'tenant_health_field_state_update_invalidate',
+    'tenant_health_invalidate_on_tenant_input_change', 'AFTER', 'STATEMENT', { on_update: true }),
+  writer('tenant_connections', 'tenant_health_connection_delete_invalidate',
+    'tenant_health_invalidate_on_tenant_input_change', 'AFTER', 'STATEMENT', { on_delete: true }),
+  writer('tenant_connections', 'tenant_health_connection_insert_invalidate',
+    'tenant_health_invalidate_on_tenant_input_change', 'AFTER', 'STATEMENT', { on_insert: true }),
+  writer('tenant_connections', 'tenant_health_connection_update_invalidate',
+    'tenant_health_invalidate_on_tenant_input_change', 'AFTER', 'STATEMENT', { on_update: true }),
   writer('tenant_entra_snapshots', 'tenant_health_input_snapshot_delete_invalidate',
     'tenant_health_invalidate_on_input_snapshot_change', 'AFTER', 'STATEMENT', { on_delete: true }),
   writer('tenant_entra_snapshots', 'tenant_health_input_snapshot_insert_invalidate',
     'tenant_health_invalidate_on_input_snapshot_change', 'AFTER', 'STATEMENT', { on_insert: true }),
   writer('tenant_entra_snapshots', 'tenant_health_input_snapshot_update_invalidate',
     'tenant_health_invalidate_on_input_snapshot_change', 'AFTER', 'STATEMENT', { on_update: true }),
+  writer('tenant_licenses', 'tenant_health_license_delete_invalidate',
+    'tenant_health_invalidate_on_tenant_input_change', 'AFTER', 'STATEMENT', { on_delete: true }),
+  writer('tenant_licenses', 'tenant_health_license_insert_invalidate',
+    'tenant_health_invalidate_on_tenant_input_change', 'AFTER', 'STATEMENT', { on_insert: true }),
+  writer('tenant_licenses', 'tenant_health_license_update_invalidate',
+    'tenant_health_invalidate_on_tenant_input_change', 'AFTER', 'STATEMENT', { on_update: true }),
 ]
 
 /**

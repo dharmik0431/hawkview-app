@@ -135,47 +135,32 @@ const CAPTURE_SCOPE_OBSERVATIONS = `
    WHERE state.organization_id = ANY($1::uuid[])
 `
 
-const LOCK_AUTHORITY = `
-  SELECT incarnation::text AS incarnation,
-         source_revision::text AS source_revision,
-         live AS live,
-         current_observation_sequence::text AS current_observation_sequence
-    FROM public.tenant_health_source_authorities
-   WHERE organization_id = $1::uuid
-     AND customer_tenant_id = $2::uuid
-   FOR UPDATE
-`
-
 /**
- * Fold every pending append for the scope into the row, in one statement, while
- * the row is already locked. An append committed by a source transaction after
- * this statement stays pending, which is exactly right: it invalidates the
- * pointer this transaction is about to set. An append from a transaction that
- * has not committed is invisible and therefore also survives.
+ * Lock the scope's authority and fold its pending appends, in ONE call.
+ *
+ * Both the authority table and the append log have ROW LEVEL SECURITY enabled
+ * with no policies, so a caller subject to RLS sees neither. Issued as plain
+ * statements by such a caller, the fold's DELETE would remove zero rows and
+ * report success, and this function would then find its captured revision
+ * unchanged and publish a pointer over sources it never accounted for. The
+ * installed function carries `row_security = off`, which REJECTS RLS-dependent
+ * access rather than bypassing it, so an RLS-subject publisher gets an error
+ * and `found = false` can only mean the scope genuinely has no authority row.
  */
-const FOLD_PENDING = `
-  WITH folded AS (
-    DELETE FROM public.tenant_health_source_invalidations
-     WHERE organization_id = $1::uuid
-       AND customer_tenant_id = $2::uuid
-    RETURNING 1
-  )
-  UPDATE public.tenant_health_source_authorities AS authority
-     SET source_revision = authority.source_revision + (SELECT count(*) FROM folded)
-   WHERE authority.organization_id = $1::uuid
-     AND authority.customer_tenant_id = $2::uuid
-  RETURNING authority.incarnation::text AS incarnation,
-            authority.source_revision::text AS source_revision,
-            authority.live AS live,
-            authority.current_observation_sequence::text AS current_observation_sequence
+const BEGIN_PUBLICATION = `
+  SELECT found,
+         incarnation::text AS incarnation,
+         source_revision::text AS source_revision,
+         live,
+         current_observation_sequence::text AS current_observation_sequence,
+         folded::text AS folded
+    FROM public.tenant_health_begin_publication($1::uuid, $2::uuid)
 `
 
-const POINT_AUTHORITY = `
-  UPDATE public.tenant_health_source_authorities
-     SET current_snapshot_id = $3::uuid,
-         current_observation_sequence = $4::bigint
-   WHERE organization_id = $1::uuid
-     AND customer_tenant_id = $2::uuid
+/** The pointer write, through the same guard and for the same reason. */
+const PUBLISH_POINTER = `
+  SELECT public.tenant_health_publish_pointer($1::uuid, $2::uuid, $3::uuid, $4::bigint)
+    AS published
 `
 
 export function sourceObservationKey(scope: HealthSourceScope): string {
@@ -229,34 +214,39 @@ export async function publishTenantHealthObservation(
   supersedes: (previous: PreviousHealthEvaluation) => boolean,
 ): Promise<PublicationOutcome> {
   const keys = [scope.organizationId, scope.customerTenantId] as const
-  type AuthorityRow = {
-    incarnation: string
-    source_revision: string
+  type BegunRow = {
+    found: boolean
+    incarnation: string | null
+    source_revision: string | null
     live: boolean
     current_observation_sequence: string
+    folded: string
   }
   return store.transaction(async tx => {
-    const locked = await tx.query<AuthorityRow>(LOCK_AUTHORITY, keys)
+    const begun = await tx.query<BegunRow>(BEGIN_PUBLICATION, keys)
+    if (begun.length !== 1) throw new Error('TENANT_HEALTH_PUBLICATION_BEGIN_FAILED')
+    const state = begun[0]
 
-    if (locked.length === 0) {
+    if (state.found !== true) {
       // No authority for this scope. Untagged is the form the foundation check
       // reserves for exactly this case, and it can never be pointed at.
       if (!supersedes(null)) return { status: 'deduplicated', reason: 'UNCHANGED_EVALUATION' }
       return { status: 'recorded', snapshotId: await tx.record(null), reason: 'SOURCE_UNAUTHORIZED' }
     }
-    if (locked[0].live !== true) {
+    if (state.live !== true) {
       // A tombstoned scope acquires no new evidence. The tenant row is gone or
-      // going, so the history foreign key would refuse this anyway.
+      // going, so the history foreign key would refuse this anyway. Its pending
+      // appends were discarded by the tombstone and are deliberately not folded.
       return { status: 'refused', reason: 'SOURCE_NOT_LIVE' }
     }
-
-    const folded = await tx.query<AuthorityRow>(FOLD_PENDING, keys)
-    if (folded.length !== 1) throw new Error('TENANT_HEALTH_AUTHORITY_FOLD_FAILED')
-    const state = folded[0]
+    if (state.incarnation === null || state.source_revision === null) {
+      throw new Error('TENANT_HEALTH_AUTHORITY_FOLD_FAILED')
+    }
+    const incarnation = state.incarnation
     const foldedRevision = BigInt(state.source_revision)
     const currentObservation = BigInt(state.current_observation_sequence)
 
-    const previous = await tx.latestTagged(state.incarnation)
+    const previous = await tx.latestTagged(incarnation)
     if (!supersedes(previous)) return { status: 'deduplicated', reason: 'UNCHANGED_EVALUATION' }
 
     // The snapshot is ALWAYS tagged with the version it was actually computed
@@ -273,12 +263,16 @@ export async function publishTenantHealthObservation(
         : null
     const snapshotId = await tx.record(tag)
 
-    const reason = publicationRefusal(observation, state.incarnation, foldedRevision, currentObservation)
+    const reason = publicationRefusal(observation, incarnation, foldedRevision, currentObservation)
     if (reason !== null || tag === null) {
       return { status: 'recorded', snapshotId, reason: reason ?? 'SOURCE_UNAUTHORIZED' }
     }
 
-    await tx.query(POINT_AUTHORITY, [...keys, snapshotId, tag.observationSequence.toString()])
+    const published = await tx.query<{ published: boolean }>(
+      PUBLISH_POINTER, [...keys, snapshotId, tag.observationSequence.toString()])
+    if (published.length !== 1 || published[0].published !== true) {
+      throw new Error('TENANT_HEALTH_POINTER_WRITE_REFUSED')
+    }
     return {
       status: 'published',
       snapshotId,

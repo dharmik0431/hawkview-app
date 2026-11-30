@@ -79,11 +79,13 @@ export function createHealthPublicationDouble(options: {
   const read = (scope: SyntheticScope): SyntheticAuthority | null =>
     overrides.has(key(scope)) ? overrides.get(key(scope))! : authority(scope)
 
-  const authorityRow = (state: SyntheticAuthority) => ({
-    incarnation: state.incarnation,
-    source_revision: state.sourceRevision.toString(),
-    live: state.live,
-    current_observation_sequence: state.currentObservationSequence.toString(),
+  const begunRow = (state: SyntheticAuthority | null, folded: bigint) => ({
+    found: state !== null,
+    incarnation: state?.incarnation ?? null,
+    source_revision: state === null ? null : state.sourceRevision.toString(),
+    live: state?.live ?? false,
+    current_observation_sequence: state === null ? '0' : state.currentObservationSequence.toString(),
+    folded: folded.toString(),
   })
 
   return {
@@ -119,13 +121,13 @@ export function createHealthPublicationDouble(options: {
         return rows
       }
       const scope = { organizationId: String(params[0]), customerTenantId: String(params[1]) }
-      if (sql.includes('FOR UPDATE') && sql.includes('tenant_health_source_authorities')) {
+      // Lock and fold, in one call, exactly as the installed function does. A
+      // dead scope is reported and NOT folded, which is what keeps a tombstoned
+      // authority's revision from advancing.
+      if (sql.includes('tenant_health_begin_publication')) {
         const state = read(scope)
-        return state === null ? [] : [authorityRow(state)]
-      }
-      if (sql.includes('DELETE FROM public.tenant_health_source_invalidations')) {
-        const state = read(scope)
-        if (state === null) return []
+        if (state === null) return [begunRow(null, 0n)]
+        if (!state.live) return [begunRow(state, 0n)]
         const next: SyntheticAuthority = {
           ...state,
           sourceRevision: state.sourceRevision + state.pending,
@@ -133,22 +135,25 @@ export function createHealthPublicationDouble(options: {
         }
         overrides.set(key(scope), next)
         folded.push(scope)
-        return [authorityRow(next)]
+        return [begunRow(next, state.pending)]
       }
-      if (sql.includes('SET current_snapshot_id')) {
+      if (sql.includes('tenant_health_publish_pointer')) {
+        const state = read(scope)
+        // The installed function RAISES when it writes no row, so the double
+        // must not answer `true` for a scope it could not have written.
+        if (state === null || !state.live) {
+          throw new Error('TENANT_HEALTH_POINTER_WRITE_REFUSED')
+        }
         pointed.push({
           ...scope,
           snapshotId: String(params[2]),
           observationSequence: BigInt(String(params[3])),
         })
-        const state = read(scope)
-        if (state !== null) {
-          overrides.set(key(scope), {
-            ...state,
-            currentObservationSequence: BigInt(String(params[3])),
-          })
-        }
-        return []
+        overrides.set(key(scope), {
+          ...state,
+          currentObservationSequence: BigInt(String(params[3])),
+        })
+        return [{ published: true }]
       }
       return undefined
     },

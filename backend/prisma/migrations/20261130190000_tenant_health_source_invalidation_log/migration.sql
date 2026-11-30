@@ -118,4 +118,116 @@ FOR EACH STATEMENT EXECUTE FUNCTION public.tenant_health_refuse_truncate();
 ALTER TABLE public.tenant_health_source_invalidations
   ENABLE ALWAYS TRIGGER tenant_health_refuse_truncate;
 
+-- The publisher's entry point: lock the scope's authority, then fold its
+-- pending appends into the row.
+--
+-- WHY THIS IS A FUNCTION AND NOT TWO STATEMENTS IN THE CALLER. Both this table
+-- and the authority table have ROW LEVEL SECURITY enabled with no policies, so
+-- a caller that is subject to RLS sees neither. A plain `DELETE` issued by such
+-- a caller would remove ZERO rows and report success, and the publisher would
+-- then fold nothing, find its captured revision unchanged, and publish a
+-- pointer over sources it never accounted for. That is the exact failure the
+-- authority exists to prevent, arriving silently.
+--
+-- `row_security = off` REJECTS RLS-dependent access rather than bypassing it,
+-- which is the same choice 20261114233000 made for the source writers. An
+-- RLS-subject publisher therefore gets an error, and `found = false` can only
+-- mean the scope genuinely has no authority row.
+--
+-- A DEAD authority is reported, never folded. Its appends were discarded by the
+-- tombstone, and folding a late one would advance a revision no reader can use.
+CREATE FUNCTION public.tenant_health_begin_publication(
+  p_organization_id uuid, p_customer_tenant_id uuid)
+RETURNS TABLE (found boolean, incarnation uuid, source_revision bigint, live boolean,
+               current_observation_sequence bigint, folded bigint)
+LANGUAGE plpgsql
+SET search_path = pg_catalog
+SET row_security = off
+AS $$
+DECLARE
+  locked public.tenant_health_source_authorities;
+  discarded bigint := 0;
+BEGIN
+  SELECT * INTO locked FROM public.tenant_health_source_authorities AS authority
+   WHERE authority.organization_id = p_organization_id
+     AND authority.customer_tenant_id = p_customer_tenant_id
+   FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN QUERY SELECT false, NULL::uuid, NULL::bigint, false, 0::bigint, 0::bigint;
+    RETURN;
+  END IF;
+  IF NOT locked.live THEN
+    RETURN QUERY SELECT true, locked.incarnation, locked.source_revision, false,
+      locked.current_observation_sequence, 0::bigint;
+    RETURN;
+  END IF;
+  -- An append committed by a source transaction after this statement stays
+  -- pending, which is exactly right: it invalidates the pointer the publisher
+  -- is about to set. An append from a transaction that has not committed is
+  -- invisible and therefore also survives. Overflow fails the transaction.
+  WITH removed AS (
+    DELETE FROM public.tenant_health_source_invalidations
+     WHERE organization_id = p_organization_id
+       AND customer_tenant_id = p_customer_tenant_id
+    RETURNING 1
+  )
+  SELECT count(*) INTO discarded FROM removed;
+  UPDATE public.tenant_health_source_authorities AS authority
+     SET source_revision = authority.source_revision + discarded
+   WHERE authority.organization_id = p_organization_id
+     AND authority.customer_tenant_id = p_customer_tenant_id
+  RETURNING authority.incarnation, authority.source_revision, authority.live,
+            authority.current_observation_sequence
+    INTO locked.incarnation, locked.source_revision, locked.live,
+         locked.current_observation_sequence;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'TENANT_HEALTH_AUTHORITY_FOLD_FAILED' USING ERRCODE = '55000';
+  END IF;
+  RETURN QUERY SELECT true, locked.incarnation, locked.source_revision, locked.live,
+    locked.current_observation_sequence, discarded;
+END;
+$$;
+
+-- The pointer write, for the same reason: a silently filtered UPDATE would
+-- leave the authority unpointed while the publisher reported success.
+CREATE FUNCTION public.tenant_health_publish_pointer(
+  p_organization_id uuid, p_customer_tenant_id uuid,
+  p_snapshot_id uuid, p_observation_sequence bigint)
+RETURNS boolean
+LANGUAGE plpgsql
+SET search_path = pg_catalog
+SET row_security = off
+AS $$
+BEGIN
+  UPDATE public.tenant_health_source_authorities AS authority
+     SET current_snapshot_id = p_snapshot_id,
+         current_observation_sequence = p_observation_sequence
+   WHERE authority.organization_id = p_organization_id
+     AND authority.customer_tenant_id = p_customer_tenant_id
+     AND authority.live;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'TENANT_HEALTH_POINTER_WRITE_REFUSED' USING ERRCODE = '55000';
+  END IF;
+  RETURN true;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.tenant_health_begin_publication(uuid, uuid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.tenant_health_publish_pointer(uuid, uuid, uuid, bigint) FROM PUBLIC;
+DO $$
+DECLARE
+  guarded text[] := ARRAY[
+    'public.tenant_health_begin_publication(uuid, uuid)',
+    'public.tenant_health_publish_pointer(uuid, uuid, uuid, bigint)'];
+  target text;
+  role_name text;
+BEGIN
+  FOREACH target IN ARRAY guarded LOOP
+    FOREACH role_name IN ARRAY ARRAY['anon', 'authenticated'] LOOP
+      IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = role_name) THEN
+        EXECUTE format('REVOKE ALL ON FUNCTION %s FROM %I', target, role_name);
+      END IF;
+    END LOOP;
+  END LOOP;
+END $$;
 COMMIT;
