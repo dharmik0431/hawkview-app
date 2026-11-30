@@ -29,14 +29,14 @@ function fixture() {
   return { expected, snapshots };
 }
 
-test('exact baseline membership, not candidate sorted prefix, yields the eighteen pending migrations', () => {
+test('exact baseline membership, not candidate sorted prefix, yields the nineteen pending migrations', () => {
   const { expected, snapshots } = fixture();
   const plan = verifyMigrationSourceSnapshots(expected, snapshots);
   assert.equal(plan.executionAllowed, false);
   assert.equal(plan.gitProvenanceVerified, false);
   assert.equal(plan.baselineFiles.filter(isMigration).length, 81);
-  assert.equal(plan.candidateFiles.filter(isMigration).length, 99);
-  assert.equal(plan.migrationAdditions.length, 18);
+  assert.equal(plan.candidateFiles.filter(isMigration).length, 100);
+  assert.equal(plan.migrationAdditions.length, 19);
   for (const name of baselineOnlyBoundary) assert.ok(plan.baselineFiles.some(file => file.path.includes(name)));
   for (const name of newlyInterleaved) assert.ok(plan.migrationAdditions.some(file => file.path.includes(name)));
   assert.deepEqual(verifyMigrationSourceSnapshots(expected, {
@@ -147,7 +147,7 @@ test('production wrapper stays pinned; valid synthetic-core bytes cannot imperso
   assert.throws(() => createHaw70UpgradeSourcePlan(snapshots), /Baseline snapshot differs/);
   assert.throws(() => createHaw70UpgradeSourcePlan({ ...snapshots, expected: fixture().expected }), /unexpected shape/);
   assert.equal(pins.baselineCommit, '8acedbf42fffa9e9933d454280a7567589c33507');
-  assert.equal(pins.reviewedCandidateCommit, '502c97c54841945f426015098d847d41ba2db84f');
+  assert.equal(pins.reviewedCandidateCommit, '4e238da30d3d3a00a0833017529809d7a9212c35');
   for (const stage of ['baselineFiles', 'candidateFiles']) {
     const rows = [...pins[stage]].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
     assert.equal(hash(JSON.stringify(rows.map(file => [file.path, file.mode, file.sha256]))),
