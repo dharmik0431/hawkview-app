@@ -159,11 +159,12 @@ const sha256 = (bytes: Buffer | string): string => createHash('sha256').update(b
  *
  * MEASURED, NOT ASSUMED, and re-measured after the 30 November 2026 writer and
  * history closure. `backend/prisma/migrations` hashes to
- * `8201cdde823d838ffcbf3c5a325c0aa2f3bc21b8` at the reviewed candidate
- * `7a53360aee492cc3cf2b50f3d62c35c0081f3ff1`, with 98 migrations: the 95 of the
+ * `53d0695ad0b3ba9cb0fa93482301197f15ae3430` at the reviewed candidate
+ * `502c97c54841945f426015098d847d41ba2db84f`, with 99 migrations: the 95 of the
  * integrated candidate `09fad71bdb8d4bfa343ca695f21a4a31229522dc`
- * (tree `1a7f46a9fb71e95939c8d6302b91ef3671305d5d`) plus the three that close
- * the writer and history gates. Both trees CONTAIN the truncate-refusal
+ * (tree `1a7f46a9fb71e95939c8d6302b91ef3671305d5d`), the three that closed the
+ * writer and history gates, and the fourth that corrects the fold's pointer
+ * coherence and retrofits the three integrated invalidators onto the log. Both trees CONTAIN the truncate-refusal
  * migration `20261115003500_tenant_health_truncate_refusal`, and the newest
  * three extend its guard to the four added child sources and to the
  * invalidation log. The pinned baseline
@@ -410,11 +411,11 @@ export async function executeHaw70UpgradeStages(
     counts.baselineMigrations = baselineExpected.length
     counts.candidateMigrations = candidateExpected.length
     if (baselineExpected.length !== 81) throw new Haw70WitnessMismatch('baseline migration inventory')
-    if (candidateExpected.length !== 98) throw new Haw70WitnessMismatch('candidate migration inventory')
+    if (candidateExpected.length !== 99) throw new Haw70WitnessMismatch('candidate migration inventory')
     const additions = candidateExpected.map(entry => entry.name)
       .filter(name => !baselineExpected.some(base => base.name === name))
     counts.additions = additions.length
-    if (additions.length !== 17) throw new Haw70WitnessMismatch('pending migration inventory')
+    if (additions.length !== 18) throw new Haw70WitnessMismatch('pending migration inventory')
 
     // ---- 3. connect, and refuse a target that is not empty ---------------
     // Installed tooling, BEFORE the first connection. The stage is owned and
