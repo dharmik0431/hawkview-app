@@ -2850,10 +2850,30 @@ async function licenseCollectorAuthorityWitness(
           `${name}: receipt and source publication share the transaction outcome`)
         assert.deepEqual(await readControlReceipts(), controlReceiptsBefore)
       }
-      assert.equal(BigInt(after.authority[0].source_revision),
-        BigInt(before.authority[0].source_revision) + 2n,
-        `${name}: RUNNING and terminal state, not inventory, advanced authority`)
-      assert.equal(after.authority[0].current_snapshot_id, null)
+      // THE ROW DOES NOT MOVE; THE FOLD DOES, BY EXACTLY WHAT THE LEDGER NAMES.
+      //
+      // This asserted a +2 advance on the RAW authority row -- the sync-state
+      // RUNNING and terminal transitions -- which an appending writer never
+      // touches, so the registered run measured no advance at all. The sources
+      // that participate now are named rather than counted: the two sync-state
+      // transitions always commit in their own transactions, and the
+      // collector's own licence statements append only when its transaction
+      // commits.
+      assert.equal(after.authority[0].source_revision, before.authority[0].source_revision,
+        `${name}: no participating source writer moves the authority row`)
+      context.diagnostic(`${name}: append ledger ${JSON.stringify(after.ledger)}`)
+      assert.deepEqual(after.ledger, abort
+        ? [{ source_table: 'sync_states', appended: '2' }]
+        : [{ source_table: 'sync_states', appended: '2' },
+          { source_table: 'tenant_licenses', appended: '2' }],
+      `${name}: RUNNING and terminal state always append; the licence upsert and `
+        + 'delete append only when the collection commits')
+      assert.equal(BigInt(after.effective[0].source_revision),
+        BigInt(before.effective[0].source_revision)
+          + after.ledger.reduce((total: bigint, row: { appended: string }) =>
+            total + BigInt(row.appended), 0n),
+      `${name}: the effective revision advanced by exactly those appends`)
+      assert.equal(after.effective[0].current_snapshot_id, null)
       if (abort) {
         assert.deepEqual(after.inventory, before.inventory)
         assert.deepEqual(after.snapshot, before.snapshot)
@@ -3241,10 +3261,24 @@ test('HAW-70 actual LICENSES publication blocks its audit producer and leaves th
         const evidence = (await query(`SELECT source::text, source_event_id, to_jsonb(e) AS row
           FROM change_evidence_events e WHERE organization_id = $1::uuid AND customer_tenant_id = $2::uuid
           ORDER BY source, source_event_id`, values))
+        // THE EFFECTIVE STATE, which is what `f.invalidated` describes and what
+        // a reader serves from. This projected the RAW row and then expected a
+        // source write to have advanced it; an appending writer never touches
+        // it, so that expectation threw INSIDE the collector's own boundary
+        // hook and the service reported it as a HAWKVIEW_INTERNAL collection
+        // failure -- which is how the registered run surfaced it, as a refused
+        // publication rather than as the assertion it was.
         const authority = (await query(`SELECT incarnation::text, source_revision::text, live,
           current_snapshot_id::text, current_observation_sequence::text
-          FROM tenant_health_source_authorities WHERE organization_id = $1::uuid AND customer_tenant_id = $2::uuid`, values))[0]
-        return { inventory, snapshots, work, state, raw, evidence, authority }
+          FROM tenant_health_source_authority_state
+          WHERE organization_id = $1::uuid AND customer_tenant_id = $2::uuid`, values))[0]
+        // The row itself, kept separate, so "the invalidator appends" stays a
+        // checkable statement rather than an assumption.
+        const committedAuthority = (await query(`SELECT source_revision::text,
+          current_snapshot_id::text
+          FROM tenant_health_source_authorities
+          WHERE organization_id = $1::uuid AND customer_tenant_id = $2::uuid`, values))[0]
+        return { inventory, snapshots, work, state, raw, evidence, authority, committedAuthority }
       }
       const readObserver = (index = 0) => read(observerQuery, index)
       const initial = await readObserver(), sibling = await readObserver(1), otherOrganization = await readObserver(2)
@@ -3421,6 +3455,8 @@ test('HAW-70 actual LICENSES publication blocks its audit producer and leaves th
         // it APPENDS, so it never touches the authority ROW this projection
         // reads, inside the publishing transaction or outside it.
         assert.deepEqual(inside.authority, gap.authority,
+          'the publishing transaction sees the same effective state as the observer')
+        assert.deepEqual(inside.committedAuthority, gap.committedAuthority,
           'the installed licence invalidator appends; it never moves the authority row')
         await assertReceiptTimestamp(query)
         assert.deepEqual(await readObserver(), gap, 'Publication and receipt are still uncommitted')
@@ -4436,6 +4472,16 @@ async function withRestrictedHealthWriter(
       ON public.tenant_health_source_invalidations TO "${role}"`)
     await f.writer.query(`GRANT USAGE
       ON SEQUENCE public.tenant_health_source_invalidations_id_seq TO "${role}"`)
+    // AND THE RESERVE FUNCTION THE HEADROOM GUARD CALLS. With the guard's own
+    // row_security reset, the append statement is issued and its AFTER INSERT
+    // statement trigger runs, which calls
+    // `tenant_health_fold_headroom_reserve()`. Without EXECUTE the control
+    // stopped there on a FUNCTION ACL -- the registered run measured
+    // "permission denied for function tenant_health_fold_headroom_reserve"
+    // seven times -- and never reached the row-level-security behaviour it
+    // exists to demonstrate. Fixture-only, and dropped with the role.
+    await f.writer.query(`GRANT EXECUTE
+      ON FUNCTION public.tenant_health_fold_headroom_reserve() TO "${role}"`)
     // UUID and identifiers are generated in this fixture, never caller input.
     await f.writer.query(`CREATE POLICY "${policy}" ON public.${table} FOR ALL TO "${role}"
       USING (organization_id IN (${policyOrganizations}))
@@ -4451,6 +4497,8 @@ async function withRestrictedHealthWriter(
         public.tenant_health_source_invalidations FROM "${role}"`)
       await f.writer.query(`REVOKE ALL
         ON SEQUENCE public.tenant_health_source_invalidations_id_seq FROM "${role}"`)
+      await f.writer.query(`REVOKE ALL
+        ON FUNCTION public.tenant_health_fold_headroom_reserve() FROM "${role}"`)
       await f.writer.query(`REVOKE ALL ON SCHEMA public FROM "${role}"`)
       await f.writer.query(`DROP ROLE "${role}"`)
     }
