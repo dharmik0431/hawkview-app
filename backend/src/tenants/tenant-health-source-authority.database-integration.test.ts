@@ -3611,18 +3611,58 @@ for (const schedule of ['publisher-first', 'deletion-first'] as const) {
           const deleterPid = await pid(deleter)
 
           if (schedule === 'publisher-first') {
+            // THE OVERLAP HAS TO BE AT THE CRITICAL BOUNDARY, or the schedule
+            // proves nothing about the installed order. Running the whole fold
+            // before starting the deletion also queues under the OLD inverted
+            // tombstone, because by then there is no pending row left to
+            // contend for.
+            //
+            // So the publisher takes ONLY its first lock -- the authority row,
+            // exactly the lock `tenant_health_begin_publication` takes first --
+            // and leaves the real pending invalidation unconsumed. The real
+            // tenant DELETE then starts and must WAIT on that authority before
+            // it can touch a pending row. Only then does the real publication
+            // function run, and it must still be able to drain.
+            //
+            // Under the previous log-before-authority tombstone the deletion
+            // would not have waited here at all: it would have taken the
+            // pending row first, and the real fold below would then have
+            // blocked on it while the deletion blocked on the authority. This
+            // case fails on that, which is what makes it a dynamic check of the
+            // installed protocol rather than of a generic cycle.
             await publisher.query('BEGIN')
-            const begun = await publish(publisher)
-            assert.equal(begun.rows[0].authority_found, true)
-            assert.equal(begun.rows[0].authority_live, true)
-            assert.equal(begun.rows[0].folded, '1', 'the publisher drained the append')
-            assert.equal(begun.rows[0].revision, (BigInt(tagged.source_revision) + 1n).toString())
+            await publisher.query("SET LOCAL lock_timeout = '20s'")
+            assert.equal((await publisher.query(
+              `SELECT 1 FROM tenant_health_source_authorities
+                WHERE organization_id = $1 AND customer_tenant_id = $2 FOR UPDATE`, keys)).rowCount,
+            1, 'the publisher holds the authority it is about to fold')
+            assert.deepEqual(await f.committed(f.observer, 0), {
+              committed_source_revision: tagged.source_revision, pending_invalidations: '1',
+            }, 'and the pending invalidation is still there to contend for')
+
             await deleter.query('BEGIN')
+            await deleter.query("SET LOCAL lock_timeout = '20s'")
             const deletion = deleter.query('DELETE FROM customer_tenants WHERE id = $1',
               [scope.tenantId]).then(result => ({ result }), (error: unknown) => ({ error }))
             await blockedOn(deleterPid, publisherPid)
+            // STILL UNCONSUMED while the deletion waits: the corrected
+            // tombstone reaches for the authority before any pending row.
+            assert.deepEqual(await f.committed(f.observer, 0), {
+              committed_source_revision: tagged.source_revision, pending_invalidations: '1',
+            }, 'the waiting deletion has not taken the pending row')
             assert.deepEqual(await f.authority(f.observer, 0), before,
               'an independent reader still sees the pre-publication state')
+
+            // The REAL function, at the overlap.
+            const begun = await publish(publisher)
+            assert.equal(begun.rows[0].authority_found, true)
+            assert.equal(begun.rows[0].authority_live, true)
+            assert.equal(begun.rows[0].folded, '1',
+              'the publication fold completes while the deletion waits')
+            assert.equal(begun.rows[0].revision, (BigInt(tagged.source_revision) + 1n).toString())
+            assert.deepEqual(await f.authority(f.observer, 0), before,
+              'and none of it is visible until it commits')
+
             await publisher.query('COMMIT')
             const settled = await deletion
             if ('error' in settled && settled.error) throw settled.error
@@ -3691,6 +3731,130 @@ for (const schedule of ['publisher-first', 'deletion-first'] as const) {
         }
       })
   }
+}
+
+for (const outcome of ['commit', 'rollback'] as const) {
+  test(`HAW-70 one deletion statement drains zero, one and many pending appends exactly, ${outcome}`,
+    { skip: !RUN, timeout: 90_000 }, async context => {
+      // THE GROUPED DRAIN, across several scopes in ONE statement.
+      //
+      // The tombstone consumes its DELETE's RETURNING rows through a grouped
+      // per-scope count. An earlier form kept one array element per PENDING
+      // INVALIDATION and unnested it only to group, so a single tenant deletion
+      // allocated in proportion to a backlog that has no workload cap. This
+      // checks the property the grouping has to preserve: each affected scope
+      // advances by one plus ITS OWN drained count, zero, one or many, with
+      // nothing left pending and no other scope touched.
+      const f = await syncStateAuthorityFixture(context)
+      const [none, many, outside] = f.scopes
+      const one = randomUUID()
+      assert.notEqual(none.organizationId, outside.organizationId)
+      await f.writer.query(`INSERT INTO customer_tenants
+        (id, organization_id, microsoft_tenant_id, updated_at) VALUES ($1, $2, $3, now())`,
+      [one, none.organizationId, randomUUID()])
+      const state = async (tenantId: string) => (await f.observer.query<{
+        incarnation: string; live: boolean; source_revision: string
+        committed_source_revision: string; pending_invalidations: string
+        current_snapshot_id: string | null; current_observation_sequence: string
+      }>(`SELECT incarnation::text, live, source_revision::text,
+                 committed_source_revision::text, pending_invalidations::text,
+                 current_snapshot_id::text, current_observation_sequence::text
+            FROM tenant_health_source_authority_state
+           WHERE organization_id = $1 AND customer_tenant_id = $2`,
+      [none.organizationId, tenantId])).rows[0]
+      const appendFor = (tenantId: string) => f.writer.query(`INSERT INTO sync_states
+        (id, organization_id, customer_tenant_id, resource_type, status, updated_at)
+        VALUES ($1, $2, $3, $4::"SyncResourceType", 'IDLE', now())`,
+      [randomUUID(), none.organizationId, tenantId, 'USERS'])
+
+      // ZERO for the first scope, ONE for the created scope, MANY -- three
+      // separate statements, so three separate appends -- for the third.
+      await f.tag(0)
+      await appendFor(one)
+      for (const resource of ['USERS', 'GROUPS', 'DEVICES']) {
+        await f.writer.query(`INSERT INTO sync_states
+          (id, organization_id, customer_tenant_id, resource_type, status, updated_at)
+          VALUES ($1, $2, $3, $4::"SyncResourceType", 'IDLE', now())`,
+        [randomUUID(), many.organizationId, many.tenantId, resource])
+      }
+      const expected = [
+        { tenantId: none.tenantId, pending: '0' },
+        { tenantId: one, pending: '1' },
+        { tenantId: many.tenantId, pending: '3' },
+      ]
+      const before = new Map<string, Awaited<ReturnType<typeof state>>>()
+      for (const scope of expected) {
+        const observed = await state(scope.tenantId)
+        assert.equal(observed.pending_invalidations, scope.pending,
+          `${scope.tenantId}: the fixture must establish exactly this many pending appends`)
+        assert.equal(observed.live, true)
+        before.set(scope.tenantId, observed)
+      }
+      const outsideBefore = await f.authority(f.observer, 2)
+
+      // ONE statement, three scopes, three different drain counts.
+      await f.writer.query('BEGIN')
+      try {
+        assert.equal((await f.writer.query('DELETE FROM customer_tenants WHERE id = ANY($1::uuid[])',
+          [expected.map(scope => scope.tenantId)])).rowCount, 3)
+        for (const scope of expected) {
+          const prior = before.get(scope.tenantId)!
+          const after = (await f.writer.query<{
+            incarnation: string; live: boolean; source_revision: string
+            committed_source_revision: string; pending_invalidations: string
+            current_snapshot_id: string | null; current_observation_sequence: string
+          }>(`SELECT incarnation::text, live, source_revision::text,
+                     committed_source_revision::text, pending_invalidations::text,
+                     current_snapshot_id::text, current_observation_sequence::text
+                FROM tenant_health_source_authority_state
+               WHERE organization_id = $1 AND customer_tenant_id = $2`,
+          [none.organizationId, scope.tenantId])).rows[0]
+          assert.deepEqual(after, {
+            incarnation: prior.incarnation, live: false,
+            source_revision: (BigInt(prior.committed_source_revision) + 1n
+              + BigInt(scope.pending)).toString(),
+            committed_source_revision: (BigInt(prior.committed_source_revision) + 1n
+              + BigInt(scope.pending)).toString(),
+            pending_invalidations: '0',
+            current_snapshot_id: null, current_observation_sequence: '0',
+          }, `${scope.tenantId}: one plus its own ${scope.pending} drained appends`)
+          // And exactly one past the effective revision that was visible.
+          assert.equal(after.source_revision,
+            (BigInt(prior.source_revision) + 1n).toString(),
+            `${scope.tenantId}: exactly one past the effective revision`)
+        }
+        if (outcome === 'commit') await f.writer.query('COMMIT')
+        else await f.writer.query('ROLLBACK')
+      } catch (error) {
+        await f.writer.query('ROLLBACK')
+        throw error
+      }
+
+      if (outcome === 'commit') {
+        for (const scope of expected) {
+          const prior = before.get(scope.tenantId)!
+          const after = await state(scope.tenantId)
+          assert.equal(after.live, false, scope.tenantId)
+          assert.equal(after.pending_invalidations, '0', scope.tenantId)
+          assert.equal(after.source_revision,
+            (BigInt(prior.source_revision) + 1n).toString(), scope.tenantId)
+        }
+        assert.equal((await f.observer.query(
+          'SELECT id FROM customer_tenants WHERE id = ANY($1::uuid[])',
+          [expected.map(scope => scope.tenantId)])).rowCount, 0)
+      } else {
+        // ROLLBACK restores every scope exactly, pending appends included.
+        for (const scope of expected) {
+          assert.deepEqual(await state(scope.tenantId), before.get(scope.tenantId),
+            `${scope.tenantId}: a rolled-back deletion drains and advances nothing`)
+        }
+        assert.equal((await f.observer.query(
+          'SELECT id FROM customer_tenants WHERE id = ANY($1::uuid[])',
+          [expected.map(scope => scope.tenantId)])).rowCount, 3)
+      }
+      // The other organization's scope is untouched either way.
+      assert.deepEqual(await f.authority(f.observer, 2), outsideBefore)
+    })
 }
 
 test('HAW-70 the inverted lock order really does deadlock, which is why the installed one is checked',

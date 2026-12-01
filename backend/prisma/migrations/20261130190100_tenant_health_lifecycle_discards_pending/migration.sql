@@ -72,56 +72,65 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog
 SET row_security = off
 AS $$
-DECLARE
-  scope_orgs uuid[];
-  scope_tenants uuid[];
-  drained_orgs uuid[];
-  drained_tenants uuid[];
 BEGIN
-  SELECT array_agg(deleted.organization_id ORDER BY deleted.organization_id, deleted.id),
-         array_agg(deleted.id ORDER BY deleted.organization_id, deleted.id)
-    INTO scope_orgs, scope_tenants
-    FROM (SELECT DISTINCT organization_id, id FROM tenant_deleted_rows) AS deleted;
-  IF scope_orgs IS NULL THEN RETURN NULL; END IF;
-
-  -- 1. THE AUTHORITY ROWS FIRST, in a stable order. A publisher holding one of
-  --    them blocks here, before this transaction has taken a single pending
-  --    row, so the two paths can only queue -- never cycle.
+  -- 1. THE AUTHORITY ROWS FIRST, in a stable order, as their own statement. A
+  --    publisher holding one of them blocks here, before this transaction has
+  --    taken a single pending row, so the two paths can only queue.
+  --
+  --    The deleted scopes are read straight from the transition table, so this
+  --    holds nothing proportional to anything but the rows the statement
+  --    actually deleted.
   PERFORM 1 FROM public.tenant_health_source_authorities AS authority
-   WHERE EXISTS (SELECT 1 FROM unnest(scope_orgs, scope_tenants)
-                        AS scope(organization_id, customer_tenant_id)
-                  WHERE scope.organization_id = authority.organization_id
-                    AND scope.customer_tenant_id = authority.customer_tenant_id)
+   WHERE EXISTS (SELECT 1 FROM tenant_deleted_rows AS deleted
+                  WHERE deleted.organization_id = authority.organization_id
+                    AND deleted.id = authority.customer_tenant_id)
    ORDER BY authority.organization_id, authority.customer_tenant_id
      FOR UPDATE;
 
-  -- 2. Drain, keeping exactly what was drained.
-  WITH drained AS (
+  -- 2. DRAIN AND ADVANCE IN ONE STATEMENT, consuming the DELETE's RETURNING
+  --    rows through a GROUPED count.
+  --
+  --    An earlier form of this correction collected the drained rows into two
+  --    plpgsql UUID arrays and unnested them only to group and count. That held
+  --    one array element per PENDING INVALIDATION, and pending volume has no
+  --    workload cap -- numeric headroom is not one -- so a large retained
+  --    backlog made a single tenant deletion allocate in proportion to it. The
+  --    grouped CTE keeps the retained count state proportional to the AFFECTED
+  --    SCOPES instead, which is what the arrays were being used to produce.
+  --
+  --    The lock above is a separate, earlier statement, so moving the drain and
+  --    the advance back into one statement does NOT restore the inversion: this
+  --    transaction already holds every affected authority before the DELETE
+  --    takes its first pending row. PostgreSQL executes a data-modifying CTE
+  --    exactly once and always to completion, and only its own RETURNING rows
+  --    are counted, so nothing can be discarded without being counted.
+  WITH deleted AS (
+    SELECT DISTINCT organization_id, id AS customer_tenant_id FROM tenant_deleted_rows
+  ), drained AS (
     DELETE FROM public.tenant_health_source_invalidations AS invalidation
-     USING unnest(scope_orgs, scope_tenants) AS scope(organization_id, customer_tenant_id)
-     WHERE invalidation.organization_id = scope.organization_id
-       AND invalidation.customer_tenant_id = scope.customer_tenant_id
+     USING deleted
+     WHERE invalidation.organization_id = deleted.organization_id
+       AND invalidation.customer_tenant_id = deleted.customer_tenant_id
     RETURNING invalidation.organization_id, invalidation.customer_tenant_id
+  ), counted AS (
+    SELECT drained.organization_id, drained.customer_tenant_id,
+           count(*)::bigint AS appended
+      FROM drained GROUP BY drained.organization_id, drained.customer_tenant_id
+  ), scope AS (
+    SELECT deleted.organization_id, deleted.customer_tenant_id,
+           COALESCE(counted.appended, 0::bigint) AS appended
+      FROM deleted LEFT JOIN counted
+        ON counted.organization_id = deleted.organization_id
+       AND counted.customer_tenant_id = deleted.customer_tenant_id
   )
-  SELECT array_agg(drained.organization_id), array_agg(drained.customer_tenant_id)
-    INTO drained_orgs, drained_tenants
-    FROM drained;
-
-  -- 3. Advance by one PLUS what was drained, so the tombstone strictly passes
-  --    the effective revision a reader could already have seen.
+  -- 3. Advance by one PLUS what this statement drained, so the tombstone
+  --    strictly passes the effective revision a reader could already have seen.
   UPDATE public.tenant_health_source_authorities AS authority
-     SET source_revision = authority.source_revision + 1 + COALESCE(counted.appended, 0::bigint),
+     SET source_revision = authority.source_revision + 1 + scope.appended,
          live = false,
          current_snapshot_id = NULL,
          current_observation_sequence = 0
-    FROM unnest(scope_orgs, scope_tenants) AS scope(organization_id, customer_tenant_id)
-    LEFT JOIN (SELECT drained.organization_id, drained.customer_tenant_id,
-                      count(*)::bigint AS appended
-                 FROM unnest(drained_orgs, drained_tenants)
-                        AS drained(organization_id, customer_tenant_id)
-                GROUP BY drained.organization_id, drained.customer_tenant_id) AS counted
-      ON counted.organization_id = scope.organization_id
-     AND counted.customer_tenant_id = scope.customer_tenant_id
+    FROM scope
    WHERE authority.organization_id = scope.organization_id
      AND authority.customer_tenant_id = scope.customer_tenant_id;
   RETURN NULL;
