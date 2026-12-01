@@ -147,7 +147,10 @@ test('production wrapper stays pinned; valid synthetic-core bytes cannot imperso
   assert.throws(() => createHaw70UpgradeSourcePlan(snapshots), /Baseline snapshot differs/);
   assert.throws(() => createHaw70UpgradeSourcePlan({ ...snapshots, expected: fixture().expected }), /unexpected shape/);
   assert.equal(pins.baselineCommit, '8acedbf42fffa9e9933d454280a7567589c33507');
-  assert.equal(pins.reviewedCandidateCommit, '604b594116b94f2bcea3b3566b7aa0f8dcf8d835');
+  // The reviewed pin moved to 9addf6ea when the profile was re-pinned, and this
+  // detector was not re-measured with it. See the coupled byte totals in
+  // `haw70-upgrade-materializer.test.mjs`: a re-pin must update all three.
+  assert.equal(pins.reviewedCandidateCommit, '9addf6ea48f66920d0d708baa4150f6d82eadc5e');
   for (const stage of ['baselineFiles', 'candidateFiles']) {
     const rows = [...pins[stage]].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
     assert.equal(hash(JSON.stringify(rows.map(file => [file.path, file.mode, file.sha256]))),

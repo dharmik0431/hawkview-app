@@ -180,7 +180,16 @@ test('actual committed source stages exactly the pinned 83 and 102 file sets and
   assert.equal(result.receipt.stages.baseline.fileCount, 83);
   assert.equal(result.receipt.stages.candidate.fileCount, 102);
   assert.equal(result.receipt.stages.baseline.bytes, 302_112);
-  assert.equal(result.receipt.stages.candidate.bytes, 392_988);
+  // RE-MEASURED CONSTANTS, COUPLED TO THE PINNED PROFILE. These two totals and
+  // the reviewed commit in `haw70-upgrade-source-plan.test.mjs` are independent
+  // reviewed figures, not values this test derives -- deriving them from the
+  // same trees the receipt was built from would make the assertion vacuous.
+  // The cost is that re-pinning the profile MUST re-measure all three in the
+  // same commit. It did not: the candidate stage has been 403_194 bytes since
+  // the profile moved to 9addf6ea, and this literal still read the pre-re-pin
+  // 392_988. The staleness went unobserved because this whole step is skipped
+  // whenever an earlier step in the job fails, which it had been doing.
+  assert.equal(result.receipt.stages.candidate.bytes, 403_194);
   assert.equal(candidateSource.sql.filter(path => !baselineSource.sql.includes(path)).length, 19);
 
   // ACTUAL copied bytes: every staged file equals the raw Git blob it came from.
