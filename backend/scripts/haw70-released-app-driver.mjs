@@ -120,7 +120,12 @@ async function construct() {
   const barriered = new Proxy(prisma, {
     get(instance, property) {
       if (property === '$transaction') {
-        return (work, options) => instance.$transaction(async (transaction) => {
+        return (work, options) => {
+          // ARRAY FORM PASSES THROUGH. `$transaction([...])` takes a list of
+          // promises, not a callback; wrapping it as a callback silently broke
+          // every batched call the released application makes.
+          if (Array.isArray(work)) return instance.$transaction(work, options);
+          return instance.$transaction(async (transaction) => {
           const touched = [];
           const watched = new Proxy(transaction, {
             get(client, field) {
@@ -131,15 +136,24 @@ async function construct() {
                     if (typeof value !== 'function') return value;
                     return async (args) => {
                       const result = await value.call(delegate, args);
-                      const scope = args?.where ?? args?.create ?? args?.data ?? {};
-                      const organizationId = scope.organizationId
-                        ?? scope.customerTenantId_resourceType?.organizationId;
-                      const customerTenantId = scope.customerTenantId
-                        ?? scope.customerTenantId_resourceType?.customerTenantId;
-                      if (field === hold.relation
+                      // THE EXACT INTENDED WRITE, by the key the released
+                      // collector really uses: tenantLicense.upsert keys on
+                      // customerTenantId_microsoftSkuId, and a later broad
+                      // deleteMany is NOT that write and must not stand in for
+                      // it -- so the operation and key shape are both named.
+                      const where = args?.where ?? {};
+                      const composite = where.customerTenantId_microsoftSkuId
+                        ?? where.customerTenantId_resourceType;
+                      const customerTenantId = composite?.customerTenantId ?? where.customerTenantId;
+                      const organizationId = where.organizationId ?? args?.create?.organizationId;
+                      const intended = hold.relation === 'tenantLicense'
+                        ? String(operation) === 'upsert' && Boolean(where.customerTenantId_microsoftSkuId)
+                        : String(operation) === 'upsert' || String(operation) === 'updateMany';
+                      if (field === hold.relation && intended
                         && customerTenantId === hold.customerTenantId
                         && (organizationId === undefined || organizationId === hold.organizationId)) {
-                        touched.push({ relation: field, operation: String(operation) });
+                        touched.push({ relation: field, operation: String(operation),
+                          key: Object.keys(where).sort().join(',') });
                       }
                       return result;
                     };
@@ -158,7 +172,8 @@ async function construct() {
             await hold.promise;
           }
           return result;
-        }, options);
+          }, options);
+        };
       }
       const value = Reflect.get(instance, property, instance);
       return typeof value === 'function' ? value.bind(instance) : value;
@@ -176,7 +191,16 @@ async function construct() {
   };
   const controller = new TenantsController(tenants, sync);
   // THE REAL VERIFIER, reading the fixture secret from this closed environment.
-  const scheduled = new ScheduledSyncController(sync, inert, new SchedulerTokenVerifier(), inert);
+  // THE REAL ORDER, read from released source: (SchedulerTokenVerifier,
+  // TenantSyncService, IdentityRiskMaintenanceService, AlertIntakeService,
+  // EmailAlertReleaseService?). The previous positional assembly put the sync
+  // service where the verifier belongs, so the first token check called
+  // verify() on the collector and a VALID token could only fail.
+  const schedulerTokenVerifier = new SchedulerTokenVerifier();
+  const identityRiskMaintenance = inert;
+  const alertIntake = inert;
+  const scheduled = new ScheduledSyncController(
+    schedulerTokenVerifier, sync, identityRiskMaintenance, alertIntake);
   Object.assign(state, { prisma, tenants, controller, sync, scheduled });
 
   // A REAL HTTP SERVER on the one permitted local port, so the API path is an
@@ -281,11 +305,32 @@ const operations = {
   },
   async outboundAttempts() { return { attempts: denial.attempts(), denied: denial.denied() }; },
   /** Bounded cleanup, safe to call after any failure. */
+  /**
+   * Bounded drain that cannot report success on failure. Suppressing the Prisma
+   * disconnect left a live pool behind while answering `shutdown: true`.
+   */
   async shutdown() {
-    if (hold) { const settle = hold.settle; hold = null; settle.reject(new Error('HAW70_SHUTDOWN')); }
-    if (state.server) await new Promise((resolve) => state.server.close(() => resolve()));
-    await state.prisma?.onModuleDestroy?.().catch?.(() => undefined);
-    return { shutdown: true };
+    const problems = [];
+    if (hold) {
+      const settle = hold.settle; hold = null;
+      settle.reject(new Error('HAW70_SHUTDOWN'));
+      problems.push('a held transaction was still parked at shutdown');
+    }
+    if (state.server) {
+      await new Promise((resolveClose) => {
+        const timer = setTimeout(() => {
+          problems.push('the HTTP server did not close within its bound'); resolveClose();
+        }, 15_000);
+        state.server.close(() => { clearTimeout(timer); resolveClose(); });
+      });
+    }
+    try {
+      await state.prisma?.onModuleDestroy?.();
+    } catch (error) {
+      problems.push(`prisma disconnect failed: ${String(error?.message).slice(0, 200)}`);
+    }
+    if (problems.length > 0) throw new Error(`HAW70_SHUTDOWN_INCOMPLETE: ${problems.join('; ')}`);
+    return { shutdown: true, drained: true };
   },
 };
 
