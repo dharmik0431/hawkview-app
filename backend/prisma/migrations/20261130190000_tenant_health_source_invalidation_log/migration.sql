@@ -64,12 +64,34 @@ CREATE TABLE "tenant_health_source_invalidations" (
   CONSTRAINT "tenant_health_source_invalidations_pkey" PRIMARY KEY ("id"),
   CONSTRAINT "tenant_health_source_invalidations_source_table_nonempty"
     CHECK (length("source_table") > 0),
+  -- NO FOREIGN KEY AT ALL, in either direction, and both absences are
+  -- load-bearing.
+  --
   -- No tenant FK, for the same reason the authority has none: a deleted tenant
   -- must not drag its scope out of the record before the tombstone is read.
-  -- Organization deletion removes the private scope.
-  CONSTRAINT "tenant_health_source_invalidations_organization_id_fkey"
-    FOREIGN KEY ("organization_id") REFERENCES "organizations"("id")
-    ON DELETE CASCADE ON UPDATE RESTRICT
+  --
+  -- NO ORGANIZATION FK EITHER, which this table originally had with
+  -- ON DELETE CASCADE. A referencing INSERT takes a FOR KEY SHARE lock on the
+  -- parent `organizations` row, and organization deletion needs that row
+  -- exclusively. Because every participating source now APPENDS, that gave
+  -- every source statement a lock on the organization row that its own
+  -- mutation did not already take -- an UPDATE or DELETE of a source row does
+  -- not re-check its own organization FK -- so a source writer and a concurrent
+  -- organization deletion could each hold what the other wanted. The registered
+  -- physical run measured exactly that: all twelve subtests of "organization
+  -- cascades with audit, sync-state and health-input snapshot rows preserve
+  -- source-before-authority ordering" failed with 40P01 at the exact head
+  -- 9e6bf06. Reintroducing a lock cycle is precisely what this log exists to
+  -- remove, so the key-share lock goes and the cleanup the cascade provided is
+  -- done explicitly below instead.
+  --
+  -- The authority table keeps ITS organization FK, and the asymmetry is
+  -- deliberate: that table is written only by tenant insert and tenant
+  -- deletion, which already hold the tenant row exclusively, so their
+  -- key-share lock on the organization row adds no edge a source writer can
+  -- take part in.
+  CONSTRAINT "tenant_health_source_invalidations_scope_not_null"
+    CHECK ("organization_id" IS NOT NULL AND "customer_tenant_id" IS NOT NULL)
 );
 
 -- The fold and the publisher's exact-id drain are the only two access paths.
@@ -116,6 +138,41 @@ BEGIN
     REVOKE ALL ON "tenant_health_source_invalidations" FROM authenticated;
     REVOKE ALL ON SEQUENCE "tenant_health_source_invalidations_id_seq" FROM authenticated;
     REVOKE ALL ON "tenant_health_source_authority_state" FROM authenticated;
+  END IF;
+END $$;
+
+-- WHAT THE DROPPED CASCADE USED TO DO, done without a lock a source writer can
+-- collide with. Organization deletion is the only path that removed this
+-- table's rows by cascade, and it runs in the deleting transaction either way;
+-- the difference is that an append no longer has to touch the parent row to be
+-- allowed.
+CREATE FUNCTION public.tenant_health_discard_on_organization_delete()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog
+SET row_security = off
+AS $$
+BEGIN
+  DELETE FROM public.tenant_health_source_invalidations AS invalidation
+   USING (SELECT DISTINCT id FROM organization_deleted_rows) AS deleted
+   WHERE invalidation.organization_id = deleted.id;
+  RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER tenant_health_discard_organization_invalidations
+AFTER DELETE ON public.organizations
+REFERENCING OLD TABLE AS organization_deleted_rows
+FOR EACH STATEMENT EXECUTE FUNCTION public.tenant_health_discard_on_organization_delete();
+
+REVOKE ALL ON FUNCTION public.tenant_health_discard_on_organization_delete() FROM PUBLIC;
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+    REVOKE ALL ON FUNCTION public.tenant_health_discard_on_organization_delete() FROM anon;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+    REVOKE ALL ON FUNCTION public.tenant_health_discard_on_organization_delete() FROM authenticated;
   END IF;
 END $$;
 

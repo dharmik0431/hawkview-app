@@ -659,19 +659,29 @@ export async function executeHaw70UpgradeStages(
     // (no non-TRUNCATE trigger on that relation, so nothing moved), then the
     // sibling's sync-state row, which APPENDED one invalidation, and then the
     // three tenants. `tenant_health_tombstone_on_tenant_delete`, as replaced by
-    // 20261130190100, advances each deleted scope's authority row by exactly
-    // one, marks it dead, clears the exact pointer, zeroes the sequence and
-    // DELETES that scope's pending appends. So every tombstone is committed
-    // revision 2 with zero pending -- UNIFORM, because the sibling's append was
-    // discarded rather than folded, and that is what the intermediate witness
-    // above exists to prove rather than assume.
+    // 20261130190100, advances each deleted scope's authority row by one PLUS
+    // the number of pending appends it discards, marks it dead, clears the
+    // exact pointer and zeroes the sequence. So the revisions are NOT uniform:
+    // the sibling carried one append and reaches 3, the other two reach 2, and
+    // every scope ends with nothing pending.
+    //
+    // The counted discard is what makes the tombstone strictly PASS the
+    // effective revision a reader could already have seen. An earlier form
+    // advanced by one and dropped the appends uncounted, which left the sibling
+    // at 2 -- the same effective revision it already had before the deletion,
+    // and lower than it for two or more appends. The registered physical run
+    // measured that unwind; this expectation is the corrected behaviour, and
+    // the intermediate witness above is what proves the sibling's append
+    // existed to be counted rather than assuming it.
     const expectedTombstones = [
       { organization: identifiers.organizations.primary,
         tenant: identifiers.tenants.withSnapshots,
         incarnation: mintedIncarnation(identifiers.tenants.withSnapshots), revision: '2' },
+      // The sibling owns the deleted sync-state row, so its one discarded
+      // append is counted into the tombstone.
       { organization: identifiers.organizations.primary,
         tenant: identifiers.tenants.sibling,
-        incarnation: mintedIncarnation(identifiers.tenants.sibling), revision: '2' },
+        incarnation: mintedIncarnation(identifiers.tenants.sibling), revision: '3' },
       { organization: identifiers.organizations.secondary,
         tenant: identifiers.tenants.otherOrganization,
         incarnation: mintedIncarnation(identifiers.tenants.otherOrganization), revision: '2' },
@@ -705,12 +715,12 @@ export async function executeHaw70UpgradeStages(
     }, { snapshots: identifiers.snapshots.length, syncStates: 1,
       tenants: fixtureTenants.length, organizations: 2, tombstones: expectedTombstones })
     retained.push('tenant_health_source_authorities: three verified tombstones, live=false, '
-      + 'pointer null, sequence 0, committed revision 2 and zero pending appends for '
+      + 'pointer null, sequence 0, zero pending appends, committed revisions 2/3/2 for '
       + 'with-snapshots/sibling/other-organization')
     retained.push('organizations: the two fixture organizations, kept so the tombstones are not cascaded away')
     retained.push('sync-state deletion appended one invalidation for the sibling, verified while it was '
       + 'still live as committed 1 / pending 1 / effective 2; tenant deletion then advanced every '
-      + 'authority row once and discarded its scope pending appends, so all three tombstones are at 2')
+      + 'authority row by one plus the appends it discarded, which is why the sibling tombstone is at 3')
 
     phase = 'completed'
     counts.deployments = deployments

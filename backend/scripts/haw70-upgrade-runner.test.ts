@@ -455,35 +455,35 @@ function fakeBoundary(overrides: Record<string, Override> = {}, options: {
         source_incarnation: null, source_revision: null, observation_sequence: null }))
       // The RAW authority rows. Backfill writes revision 1, live, unpointed.
       // After the tenant deletion each row is a TOMBSTONE: the committed
-      // replacement in 20261130190100 advances the row by exactly one, marks it
-      // dead, clears the pointer, zeroes the sequence and DISCARDS that scope's
-      // pending appends -- so all three land on 2, uniformly. The sibling's
-      // sync-state invalidation is NOT a second increment here, because after
-      // 20261130190300 that invalidator appends instead of touching the row,
-      // and the tombstone discards the append rather than folding it. The
-      // sibling's invalidation is therefore observable only at the intermediate
-      // stage, which is what `authorityState` below serves.
+      // replacement in 20261130190100 advances the row by one PLUS the pending
+      // appends it discards, marks it dead, clears the pointer and zeroes the
+      // sequence. The sibling owns the deleted sync-state row, whose invalidator
+      // appends after 20261130190300, so its one discarded append is counted and
+      // it reaches 3 while the other two reach 2. Counting the discard is what
+      // keeps the tombstone strictly ahead of the effective revision a reader
+      // could already have seen.
       case 'authorities': return store.tenants.map((tenant, index) => ({
         organization_id: index === 2 ? store.orgs.secondary : store.orgs.primary,
         customer_tenant_id: tenant,
         incarnation: `0000000${index}-0000-4000-8000-00000000000${index}`,
-        source_revision: store.cleaned ? '2' : '1',
+        source_revision: store.cleaned ? (index === 1 ? '3' : '2') : '1',
         live: !store.cleaned,
         current_snapshot_id: null, current_observation_sequence: '0' }))
       // The EFFECTIVE state, read twice: once mid-cleanup with the sibling's
       // append still pending against a live authority, and once after the
       // tenant deletion with every scope tombstoned and nothing pending.
       case 'authorityState': return store.tenants.map((tenant, index) => {
-        const committed = store.cleaned ? 1n : 0n
-        const pending = !store.cleaned && store.syncStateDeleted && index === 1 ? 1n : 0n
+        const sibling = index === 1
+        const pending = !store.cleaned && store.syncStateDeleted && sibling ? 1n : 0n
+        const committed = store.cleaned ? (sibling ? 3n : 2n) : 1n
         return {
           organization_id: index === 2 ? store.orgs.secondary : store.orgs.primary,
           customer_tenant_id: tenant,
           incarnation: `0000000${index}-0000-4000-8000-00000000000${index}`,
-          source_revision: (1n + committed + pending).toString(),
+          source_revision: (committed + pending).toString(),
           live: !store.cleaned,
           current_snapshot_id: null, current_observation_sequence: '0',
-          committed_source_revision: (1n + committed).toString(),
+          committed_source_revision: committed.toString(),
           pending_invalidations: pending.toString() }
       })
       case 'exactIndex': return copy(CATALOG.exactIndex)
@@ -1237,8 +1237,21 @@ test('each independently authored defect fails at its own check and stops the ru
     ['tombstone revision not incremented', { authorityState: ctx => ctx.store.cleaned
       ? ctx.base.map(row => ({ ...row, source_revision: '1', committed_source_revision: '1' }))
       : ctx.base }, 'retained tombstone committed revision'],
+    // THE SIBLING'S DISCARDED APPEND MUST BE COUNTED. A tombstone that advanced
+    // by one and dropped the appends uncounted leaves every scope at 2, which
+    // is the state the registered run actually measured and the reason the
+    // revision could unwind. The final expectation discriminates it again now
+    // that it is no longer uniform, and the intermediate witness above
+    // independently proves the append existed to be counted.
+    ['discarded append not counted into the tombstone', { authorityState: ctx => ctx.store.cleaned
+      ? ctx.base.map(row => ({ ...row, source_revision: '2', committed_source_revision: '2' }))
+      : ctx.base }, 'retained tombstone committed revision'],
     ['tombstone revision incremented twice', { authorityState: ctx => ctx.store.cleaned
       ? ctx.base.map((row, i) => i === 1
+        ? { ...row, source_revision: '4', committed_source_revision: '4' } : row) : ctx.base },
+    'retained tombstone committed revision'],
+    ['a non-sibling counted an append it never had', { authorityState: ctx => ctx.store.cleaned
+      ? ctx.base.map((row, i) => i === 0
         ? { ...row, source_revision: '3', committed_source_revision: '3' } : row) : ctx.base },
     'retained tombstone committed revision'],
     // THE DISCARD IS PART OF THE TOMBSTONE. An append the tombstone failed to
@@ -1246,10 +1259,10 @@ test('each independently authored defect fails at its own check and stops the ru
     // and the uniform committed revision alone would not notice.
     ['tombstone left a pending append behind', { authorityState: ctx => ctx.store.cleaned
       ? ctx.base.map((row, i) => i === 1
-        ? { ...row, source_revision: '3', pending_invalidations: '1' } : row) : ctx.base },
+        ? { ...row, source_revision: '4', pending_invalidations: '1' } : row) : ctx.base },
     'retained tombstone pending discard'],
     ['tombstone fold disagrees with its own row', { authorityState: ctx => ctx.store.cleaned
-      ? ctx.base.map((row, i) => i === 1 ? { ...row, source_revision: '3' } : row) : ctx.base },
+      ? ctx.base.map((row, i) => i === 1 ? { ...row, source_revision: '4' } : row) : ctx.base },
     'retained tombstone revision'],
     ['tombstone incarnation replaced', { authorityState: ctx => ctx.store.cleaned
       ? ctx.base.map((row, i) => i === 1

@@ -3616,8 +3616,18 @@ for (const deleteTarget of ['tenant', 'organization'] as const) {
 // touch the authority scope, so the same prosecdef and row_security guards must
 // hold for them, and leaving them out would have let two new writers escape the
 // only assertion that checks those settings.
+// EVERY `row_security = off` function the protocol installs, not only the
+// invalidators. The append log's own statement guard and the organization
+// discard run in the same write paths and carry the same setting, so leaving
+// them out meant their owner, ACL, body and settings were never asserted --
+// and, worse, that the negative controls below reset only PART of the path they
+// claim to disarm. The registered physical run found that: seven restricted
+// cases failed because the append raised from the headroom guard the control
+// had not reset.
 const healthGuardFunctions = [
+  'tenant_health_assert_fold_headroom',
   'tenant_health_authorize_on_tenant_insert',
+  'tenant_health_discard_on_organization_delete',
   'tenant_health_invalidate_on_audit_change',
   'tenant_health_invalidate_on_input_snapshot_change',
   'tenant_health_invalidate_on_sync_state_change',
@@ -3625,6 +3635,28 @@ const healthGuardFunctions = [
   'tenant_health_invalidate_on_tenant_update',
   'tenant_health_tombstone_on_tenant_delete',
 ] as const
+
+/**
+ * THE APPEND PATH HAS TWO GUARDS, so a control that disarms one disarms half a
+ * path. An invalidator's INSERT into the append log fires
+ * `tenant_health_assert_fold_headroom`, which also runs `row_security = off`
+ * and also reads the authority, so an RLS-subject writer is refused there even
+ * when the invalidator itself has been reset. Resetting both is what makes the
+ * "unguarded body commits a stale source write while invalidating nothing"
+ * control REACHABLE; it does not weaken it, because the whole point is that row
+ * level security still hides the authority the append is filtered on.
+ */
+const pathGuards = (fn: string) => [fn, 'tenant_health_assert_fold_headroom']
+const resetPathGuards = async (client: pg.Client, fn: string) => {
+  for (const guard of pathGuards(fn)) {
+    await client.query(`ALTER FUNCTION public.${guard}() RESET row_security`)
+  }
+}
+const restorePathGuards = async (client: pg.Client, fn: string) => {
+  for (const guard of pathGuards(fn)) {
+    await client.query(`ALTER FUNCTION public.${guard}() SET row_security = off`)
+  }
+}
 
 async function healthFunctionSettings(client: pg.Client) {
   return (await client.query(`SELECT p.proname, p.prosecdef, p.proowner::text,
@@ -3779,7 +3811,7 @@ for (const source of ['audit', 'sync-state'] as const) {
         // Restore its guard before COMMIT: only the fixture mutation commits.
         const settings = await healthFunctionSettings(f.writer)
         await f.writer.query('BEGIN')
-        await f.writer.query(`ALTER FUNCTION public.${fn}() RESET row_security`)
+        await resetPathGuards(f.writer, fn)
         await f.writer.query('SET LOCAL row_security = on')
         await f.writer.query(`SET LOCAL ROLE "${role}"`)
         assert.equal((await readSource(f.writer)).length, 1)
@@ -3788,7 +3820,7 @@ for (const source of ['audit', 'sync-state'] as const) {
         await f.writer.query('RESET ROLE')
         assert.deepEqual(await f.authority(f.writer, 0), before)
         assert.deepEqual(await readSource(), sourceBefore, 'The observer must not see uncommitted source data')
-        await f.writer.query(`ALTER FUNCTION public.${fn}() SET row_security = off`)
+        await restorePathGuards(f.writer, fn)
         assert.deepEqual(await healthFunctionSettings(f.writer), settings)
         await f.writer.query('COMMIT')
         const staleSource = await readSource()
@@ -3812,7 +3844,7 @@ for (const source of ['audit', 'sync-state'] as const) {
         // temporary guard reset and failed write both roll back together.
         await f.writer.query(`REVOKE SELECT, INSERT, UPDATE ON public.tenant_health_source_authorities FROM "${role}"`)
         await f.writer.query('BEGIN')
-        await f.writer.query(`ALTER FUNCTION public.${fn}() RESET row_security`)
+        await resetPathGuards(f.writer, fn)
         await f.writer.query('SET LOCAL row_security = on')
         await f.writer.query(`SET LOCAL ROLE "${role}"`)
         await assert.rejects(update('no-authority-acl'), error => {
@@ -3879,7 +3911,7 @@ for (const source of ['audit', 'sync-state'] as const) {
               await beginRestricted()
               try {
                 await f.writer.query('RESET ROLE')
-                await f.writer.query(`ALTER FUNCTION public.${fn}() RESET row_security`)
+                await resetPathGuards(f.writer, fn)
                 await f.writer.query(`SET LOCAL ROLE "${role}"`)
                 assert.deepEqual(await readSource(f.writer), sourceBefore)
                 await f.restrictedAuthorityHidden(f.writer, 0)
@@ -3889,7 +3921,7 @@ for (const source of ['audit', 'sync-state'] as const) {
                 await f.writer.query('RESET ROLE')
                 assert.deepEqual(await readAuthorities(f.writer), before)
                 assert.deepEqual(await readSource(f.observer), sourceBefore)
-                await f.writer.query(`ALTER FUNCTION public.${fn}() SET row_security = off`)
+                await restorePathGuards(f.writer, fn)
                 assert.deepEqual(await healthFunctionSettings(f.writer), settings)
                 await f.writer.query('COMMIT')
               } finally { await f.writer.query('ROLLBACK') }
@@ -3988,7 +4020,7 @@ test('HAW-70 snapshot RLS and authority permissions fail closed while unrelated 
       // Isolate ACL denial from the RLS rewrite guard; reset only inside this
       // rollback-only transaction, as in the existing audit/sync witnesses.
       await f.writer.query('BEGIN')
-      await f.writer.query('ALTER FUNCTION public.tenant_health_invalidate_on_input_snapshot_change() RESET row_security')
+      await resetPathGuards(f.writer, 'tenant_health_invalidate_on_input_snapshot_change')
       await f.writer.query('SET LOCAL row_security = on')
       await f.writer.query(`SET LOCAL ROLE "${role}"`)
       await assert.rejects(update(), error => {

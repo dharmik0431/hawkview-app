@@ -768,11 +768,13 @@ export function assertUpgradedCatalog(observed: {
  *
  * 2. FINAL, after the tenants are deleted.
  *    `20261130190100_tenant_health_lifecycle_discards_pending` advances each
- *    deleted scope's authority row by exactly one, marks it dead, clears the
- *    exact pointer, zeroes the sequence AND DISCARDS that scope's pending
- *    appends. So all three tombstones land on committed revision 2 with zero
- *    pending: the sibling's invalidation is not counted twice, because the
- *    tombstone consumed its scope's appends rather than folding them.
+ *    deleted scope's authority row by one PLUS the number of pending appends it
+ *    discards, marks it dead, clears the exact pointer and zeroes the sequence.
+ *    So the sibling reaches committed 3 and the other two reach 2, every scope
+ *    ends with nothing pending, and the tombstone strictly passes the effective
+ *    revision a reader could already have observed. Advancing by one and
+ *    dropping the appends uncounted left the sibling at the revision it already
+ *    had, and below it for two or more appends.
  *
  * The expectation is PER IDENTITY, and the incarnation must be the one the
  * backfill minted: a tombstone for a different incarnation is a different
