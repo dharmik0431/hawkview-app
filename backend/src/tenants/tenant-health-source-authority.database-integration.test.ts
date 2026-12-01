@@ -2830,8 +2830,29 @@ async function licenseCollectorAuthorityWitness(
         { id: scope.tenantId, organizationId: scope.organizationId }, 'synthetic-token', visitOwner ?? undefined,
         ...(audit ? [audit.revision] : []))
       try {
-        if (abort) await assert.rejects(collect())
-        else {
+        if (abort) {
+          // THE ABORT PATH HAS TO SAY WHY IT REJECTED. `assert.rejects` with no
+          // matcher accepts ANY rejection, so an unrelated failure before the
+          // injected precommit boundary satisfied it and only showed up two
+          // assertions later as `injected !== abort` with no reason attached --
+          // which is what the registered run at f1b7899 reported for this
+          // witness. The rejection is now captured and its cause chain carried
+          // into the failure message, and the injected error must be the one
+          // that caused it.
+          const rejected = await collect().then(
+            () => undefined, (error: unknown) => error)
+          assert.notEqual(rejected, undefined, `${name}: the injected abort must reject`)
+          const chain: string[] = []
+          for (let current: unknown = rejected, depth = 0; current !== undefined
+            && current !== null && depth < 4; depth += 1) {
+            chain.push(redact(current))
+            current = (current as { cause?: unknown }).cause
+          }
+          assert.equal(injected, true,
+            `${name}: the rejection must come from the injected precommit boundary. `
+              + `rejected=${safeJson(chain).slice(0, 900)} `
+              + `logged=${safeJson(logged.slice(-6))}`)
+        } else {
           try {
             await collect()
           } catch (error) {
@@ -3090,7 +3111,7 @@ test('HAW-70 actual audit producer before LICENSES publication leaves newer work
         // datasource string can reach a diagnostic.
         publishIncident: async (...args: unknown[]) => assert.fail(
           'The complete synthetic source must not publish a failure. '
-          + `incident=${redact(JSON.stringify(args)).slice(0, 900)} `
+          + `incident=${redact(safeJson(args)).slice(0, 900)} `
           + `logged=${JSON.stringify(logged.slice(-8))}`),
         publishIncidentIfMissingInTransaction: async () => assert.fail('The exact license event is not a security notice') }
       const builder = new ChangeEvidenceService(database)
@@ -3459,7 +3480,7 @@ test('HAW-70 actual LICENSES publication blocks its audit producer and leaves th
         publishIncident: async (...args: unknown[]) => assert.fail(
           'The complete synthetic source must not publish a failure. '
           + `threw=${JSON.stringify(transactionThrows.slice(-2))} `
-          + `incident=${redact(JSON.stringify(args)).slice(0, 700)} `
+          + `incident=${redact(safeJson(args)).slice(0, 700)} `
           + `logged=${JSON.stringify(logged.slice(-8))}`),
         publishIncidentIfMissingInTransaction: async () => assert.fail('The exact license event is not a security notice') }
       const builder = new ChangeEvidenceService(database)
@@ -4504,6 +4525,23 @@ const ledgerDelta = (before: AppendLedger, after: AppendLedger): AppendLedger =>
 }
 const ledgerTotal = (ledger: AppendLedger): bigint =>
   ledger.reduce((total, row) => total + BigInt(row.appended), 0n)
+
+/**
+ * A DIAGNOSTIC MUST NOT BECOME THE FAILURE. `JSON.stringify` throws
+ * "Do not know how to serialize a BigInt", and the incident payloads these
+ * witnesses print carry revision values as BigInt -- so the capture I added to
+ * read the refusal reason REPLACED it with a TypeError from inside
+ * `publishIncident`, which is exactly what the registered run at f1b7899
+ * reported for the publication witness. Serialize through this instead.
+ */
+const safeJson = (value: unknown): string => {
+  try {
+    return JSON.stringify(value, (_key, entry) =>
+      typeof entry === 'bigint' ? `${entry}n` : entry) ?? 'undefined'
+  } catch (error) {
+    return `<unserializable: ${(error as Error).name}>`
+  }
+}
 
 const healthGuardFunctions = [
   'tenant_health_assert_fold_headroom',
