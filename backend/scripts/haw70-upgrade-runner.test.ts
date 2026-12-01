@@ -1363,7 +1363,31 @@ test('a transport rejection and a cleanup failure both preserve the first failur
 })
 
 test('no outcome ever carries a credential, URL, row value or raw error', async () => {
-  const { outcome } = await run()
+  // AN ABSENCE SEARCH IS ONLY EVIDENCE OVER AN OUTCOME THAT REACHED THE STAGES
+  // WHERE A LEAK COULD HAPPEN.
+  //
+  // This case used to serialize the positive run's outcome and assert that no
+  // URL or credential appeared, without ever asserting that the run COMPLETED.
+  // A refusal in an early phase -- `{completed: false, phase: 'materialize',
+  // failure: 'refused before completion'}` -- contains no `://` and no
+  // `hawkview_ci` either, because it never connected, never queried and never
+  // deployed. The search would then pass while proving nothing, which is the
+  // same vacuous-absence mistake as a forbidden-token scan matching its own
+  // denial. The positive path is therefore pinned first.
+  const { outcome, harness } = await run()
+  assert.equal(outcome.completed, true, String(outcome.failure))
+  assert.equal(outcome.phase, 'completed')
+  assert.equal(outcome.failure, null)
+  // And it reached every stage at which a credential, a URL or a row value
+  // could have entered the outcome: it connected, it queried the target, it
+  // deployed three times, and it carries the populated counts and retained
+  // lines that a broken boundary would have to put values into.
+  assert.deepEqual(harness.state(), { closed: 1, connected: 1 })
+  assert.ok(harness.queries.length > 0)
+  assert.equal(harness.deploys.length, 3)
+  assert.equal(outcome.counts.deployments, 3)
+  assert.equal(outcome.counts.candidateMigrations, 100)
+  assert.equal(outcome.retained.length, 3)
   const serialized = JSON.stringify(outcome)
   assert.equal(serialized.includes('://'), false)
   assert.equal(serialized.includes('hawkview_ci'), false)
@@ -1374,6 +1398,14 @@ test('no outcome ever carries a credential, URL, row value or raw error', async 
     probe.boundary.connect().then(s => s.query('history', 'SELECT 1')),
     /postgresql:\/\/secret@host\/db/)
   const rejected = await run({}, { rejectQuery: 'history' })
+  // The SAME requirement on the rejected path: `refused before completion` is
+  // the generic label for ANY raw error, including one thrown before the first
+  // connection, so the secret-bearing rejection has to be shown to have
+  // actually happened before its absence from the outcome means anything.
+  assert.equal(rejected.outcome.completed, false)
+  assert.equal(rejected.harness.state().connected, 1)
+  assert.ok(rejected.harness.queries.some(query => query.name === 'history'),
+    'the rejection under test must have been reached')
   assert.equal(JSON.stringify(rejected.outcome).includes('secret'), false)
   assert.equal(JSON.stringify(rejected.outcome).includes('://'), false)
   assert.equal(rejected.outcome.failure, 'refused before completion')
