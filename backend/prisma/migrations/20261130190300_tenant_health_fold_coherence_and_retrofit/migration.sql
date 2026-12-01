@@ -209,6 +209,23 @@ END $$;
 --    participant left.
 -- ---------------------------------------------------------------------------
 --
+-- WHY EVERY BRANCH COLLECTS THE CHANGED SCOPES FIRST AND ONLY THEN APPENDS.
+--
+-- `row_security = off` is refused during REWRITE, before a single row is
+-- examined, so merely ISSUING a statement that reads the append log or the
+-- authority is enough to refuse an RLS-subject writer. An invalidator that
+-- always issued its INSERT therefore refused writes it had nothing to say
+-- about: the registered physical run measured an excluded resource's no-op
+-- update -- a resource saved health never reads -- failing with 42501 from
+-- inside the private append path, which is an unrelated-write regression and
+-- not fail-closed proof. A zero-row statement had the same shape.
+--
+-- Collecting the changed scopes from the TRANSITION TABLES alone touches
+-- neither protocol relation, so a statement with no relevant changed scope
+-- pair returns having read nothing private. A statement that does have one
+-- still reaches the same single INSERT, under the same authority filter and
+-- the same headroom guard, so refusal for RELEVANT rows is unchanged.
+--
 -- Each replacement restates `search_path` AND `row_security`: CREATE OR REPLACE
 -- discards a function's existing SET clauses, and omitting row_security would
 -- silently revert the writer row-security guard installed by 20261114233000.
@@ -221,39 +238,37 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog
 SET row_security = off
 AS $$
+DECLARE
+  changed_orgs uuid[];
+  changed_tenants uuid[];
 BEGIN
   IF TG_OP = 'INSERT' THEN
-    INSERT INTO public.tenant_health_source_invalidations
-      (organization_id, customer_tenant_id, source_table)
-    SELECT changed.organization_id, changed.customer_tenant_id, TG_TABLE_NAME
-      FROM (SELECT DISTINCT organization_id, customer_tenant_id FROM audit_new_rows) AS changed
-     WHERE EXISTS (SELECT 1 FROM public.tenant_health_source_authorities AS authority
-                    WHERE authority.organization_id = changed.organization_id
-                      AND authority.customer_tenant_id = changed.customer_tenant_id
-                      AND authority.live);
+    SELECT array_agg(changed.organization_id), array_agg(changed.customer_tenant_id)
+      INTO changed_orgs, changed_tenants
+      FROM (SELECT DISTINCT organization_id, customer_tenant_id FROM audit_new_rows) AS changed;
   ELSIF TG_OP = 'DELETE' THEN
-    INSERT INTO public.tenant_health_source_invalidations
-      (organization_id, customer_tenant_id, source_table)
-    SELECT changed.organization_id, changed.customer_tenant_id, TG_TABLE_NAME
-      FROM (SELECT DISTINCT organization_id, customer_tenant_id FROM audit_old_rows) AS changed
-     WHERE EXISTS (SELECT 1 FROM public.tenant_health_source_authorities AS authority
-                    WHERE authority.organization_id = changed.organization_id
-                      AND authority.customer_tenant_id = changed.customer_tenant_id
-                      AND authority.live);
+    SELECT array_agg(changed.organization_id), array_agg(changed.customer_tenant_id)
+      INTO changed_orgs, changed_tenants
+      FROM (SELECT DISTINCT organization_id, customer_tenant_id FROM audit_old_rows) AS changed;
   ELSIF TG_OP = 'UPDATE' THEN
     -- A scope-changing correction must invalidate both source and destination.
     -- No-op updates conservatively invalidate; they cannot retain stale health.
-    INSERT INTO public.tenant_health_source_invalidations
-      (organization_id, customer_tenant_id, source_table)
-    SELECT changed.organization_id, changed.customer_tenant_id, TG_TABLE_NAME
+    SELECT array_agg(changed.organization_id), array_agg(changed.customer_tenant_id)
+      INTO changed_orgs, changed_tenants
       FROM (SELECT organization_id, customer_tenant_id FROM audit_old_rows
             UNION
-            SELECT organization_id, customer_tenant_id FROM audit_new_rows) AS changed
-     WHERE EXISTS (SELECT 1 FROM public.tenant_health_source_authorities AS authority
-                    WHERE authority.organization_id = changed.organization_id
-                      AND authority.customer_tenant_id = changed.customer_tenant_id
-                      AND authority.live);
+            SELECT organization_id, customer_tenant_id FROM audit_new_rows) AS changed;
   END IF;
+  IF changed_orgs IS NULL OR cardinality(changed_orgs) = 0 THEN RETURN NULL; END IF;
+  INSERT INTO public.tenant_health_source_invalidations
+    (organization_id, customer_tenant_id, source_table)
+  SELECT changed.organization_id, changed.customer_tenant_id, TG_TABLE_NAME
+    FROM unnest(changed_orgs, changed_tenants)
+           AS changed(organization_id, customer_tenant_id)
+   WHERE EXISTS (SELECT 1 FROM public.tenant_health_source_authorities AS authority
+                  WHERE authority.organization_id = changed.organization_id
+                    AND authority.customer_tenant_id = changed.customer_tenant_id
+                    AND authority.live);
   RETURN NULL;
 END;
 $$;
@@ -264,37 +279,35 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog
 SET row_security = off
 AS $$
+DECLARE
+  changed_orgs uuid[];
+  changed_tenants uuid[];
 BEGIN
   IF TG_OP = 'INSERT' THEN
-    INSERT INTO public.tenant_health_source_invalidations
-      (organization_id, customer_tenant_id, source_table)
-    SELECT changed.organization_id, changed.customer_tenant_id, TG_TABLE_NAME
-      FROM (SELECT DISTINCT organization_id, customer_tenant_id FROM sync_state_new_rows) AS changed
-     WHERE EXISTS (SELECT 1 FROM public.tenant_health_source_authorities AS authority
-                    WHERE authority.organization_id = changed.organization_id
-                      AND authority.customer_tenant_id = changed.customer_tenant_id
-                      AND authority.live);
+    SELECT array_agg(changed.organization_id), array_agg(changed.customer_tenant_id)
+      INTO changed_orgs, changed_tenants
+      FROM (SELECT DISTINCT organization_id, customer_tenant_id FROM sync_state_new_rows) AS changed;
   ELSIF TG_OP = 'DELETE' THEN
-    INSERT INTO public.tenant_health_source_invalidations
-      (organization_id, customer_tenant_id, source_table)
-    SELECT changed.organization_id, changed.customer_tenant_id, TG_TABLE_NAME
-      FROM (SELECT DISTINCT organization_id, customer_tenant_id FROM sync_state_old_rows) AS changed
-     WHERE EXISTS (SELECT 1 FROM public.tenant_health_source_authorities AS authority
-                    WHERE authority.organization_id = changed.organization_id
-                      AND authority.customer_tenant_id = changed.customer_tenant_id
-                      AND authority.live);
+    SELECT array_agg(changed.organization_id), array_agg(changed.customer_tenant_id)
+      INTO changed_orgs, changed_tenants
+      FROM (SELECT DISTINCT organization_id, customer_tenant_id FROM sync_state_old_rows) AS changed;
   ELSIF TG_OP = 'UPDATE' THEN
-    INSERT INTO public.tenant_health_source_invalidations
-      (organization_id, customer_tenant_id, source_table)
-    SELECT changed.organization_id, changed.customer_tenant_id, TG_TABLE_NAME
+    SELECT array_agg(changed.organization_id), array_agg(changed.customer_tenant_id)
+      INTO changed_orgs, changed_tenants
       FROM (SELECT organization_id, customer_tenant_id FROM sync_state_old_rows
             UNION
-            SELECT organization_id, customer_tenant_id FROM sync_state_new_rows) AS changed
-     WHERE EXISTS (SELECT 1 FROM public.tenant_health_source_authorities AS authority
-                    WHERE authority.organization_id = changed.organization_id
-                      AND authority.customer_tenant_id = changed.customer_tenant_id
-                      AND authority.live);
+            SELECT organization_id, customer_tenant_id FROM sync_state_new_rows) AS changed;
   END IF;
+  IF changed_orgs IS NULL OR cardinality(changed_orgs) = 0 THEN RETURN NULL; END IF;
+  INSERT INTO public.tenant_health_source_invalidations
+    (organization_id, customer_tenant_id, source_table)
+  SELECT changed.organization_id, changed.customer_tenant_id, TG_TABLE_NAME
+    FROM unnest(changed_orgs, changed_tenants)
+           AS changed(organization_id, customer_tenant_id)
+   WHERE EXISTS (SELECT 1 FROM public.tenant_health_source_authorities AS authority
+                  WHERE authority.organization_id = changed.organization_id
+                    AND authority.customer_tenant_id = changed.customer_tenant_id
+                    AND authority.live);
   RETURN NULL;
 END;
 $$;
@@ -305,46 +318,46 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog
 SET row_security = off
 AS $$
+DECLARE
+  changed_orgs uuid[];
+  changed_tenants uuid[];
 BEGIN
   -- The AUTH_REGISTRATIONS/RISKY_USERS filter is the measured saved-health
   -- input set and is reproduced exactly: SECURE_SCORES, CONDITIONAL_ACCESS and
   -- SECURITY_DEFAULTS change neighbouring evidence, not the saved projection.
+  -- The filter is applied HERE, over the transition tables, so an excluded
+  -- resource's write never reaches the append log or the authority at all.
   IF TG_OP = 'INSERT' THEN
-    INSERT INTO public.tenant_health_source_invalidations
-      (organization_id, customer_tenant_id, source_table)
-    SELECT changed.organization_id, changed.customer_tenant_id, TG_TABLE_NAME
+    SELECT array_agg(changed.organization_id), array_agg(changed.customer_tenant_id)
+      INTO changed_orgs, changed_tenants
       FROM (SELECT DISTINCT organization_id, customer_tenant_id
               FROM health_input_snapshot_new_rows
-             WHERE resource_type IN ('AUTH_REGISTRATIONS', 'RISKY_USERS')) AS changed
-     WHERE EXISTS (SELECT 1 FROM public.tenant_health_source_authorities AS authority
-                    WHERE authority.organization_id = changed.organization_id
-                      AND authority.customer_tenant_id = changed.customer_tenant_id
-                      AND authority.live);
+             WHERE resource_type IN ('AUTH_REGISTRATIONS', 'RISKY_USERS')) AS changed;
   ELSIF TG_OP = 'DELETE' THEN
-    INSERT INTO public.tenant_health_source_invalidations
-      (organization_id, customer_tenant_id, source_table)
-    SELECT changed.organization_id, changed.customer_tenant_id, TG_TABLE_NAME
+    SELECT array_agg(changed.organization_id), array_agg(changed.customer_tenant_id)
+      INTO changed_orgs, changed_tenants
       FROM (SELECT DISTINCT organization_id, customer_tenant_id
               FROM health_input_snapshot_old_rows
-             WHERE resource_type IN ('AUTH_REGISTRATIONS', 'RISKY_USERS')) AS changed
-     WHERE EXISTS (SELECT 1 FROM public.tenant_health_source_authorities AS authority
-                    WHERE authority.organization_id = changed.organization_id
-                      AND authority.customer_tenant_id = changed.customer_tenant_id
-                      AND authority.live);
+             WHERE resource_type IN ('AUTH_REGISTRATIONS', 'RISKY_USERS')) AS changed;
   ELSIF TG_OP = 'UPDATE' THEN
-    INSERT INTO public.tenant_health_source_invalidations
-      (organization_id, customer_tenant_id, source_table)
-    SELECT changed.organization_id, changed.customer_tenant_id, TG_TABLE_NAME
+    SELECT array_agg(changed.organization_id), array_agg(changed.customer_tenant_id)
+      INTO changed_orgs, changed_tenants
       FROM (SELECT organization_id, customer_tenant_id FROM health_input_snapshot_old_rows
              WHERE resource_type IN ('AUTH_REGISTRATIONS', 'RISKY_USERS')
             UNION
             SELECT organization_id, customer_tenant_id FROM health_input_snapshot_new_rows
-             WHERE resource_type IN ('AUTH_REGISTRATIONS', 'RISKY_USERS')) AS changed
-     WHERE EXISTS (SELECT 1 FROM public.tenant_health_source_authorities AS authority
-                    WHERE authority.organization_id = changed.organization_id
-                      AND authority.customer_tenant_id = changed.customer_tenant_id
-                      AND authority.live);
+             WHERE resource_type IN ('AUTH_REGISTRATIONS', 'RISKY_USERS')) AS changed;
   END IF;
+  IF changed_orgs IS NULL OR cardinality(changed_orgs) = 0 THEN RETURN NULL; END IF;
+  INSERT INTO public.tenant_health_source_invalidations
+    (organization_id, customer_tenant_id, source_table)
+  SELECT changed.organization_id, changed.customer_tenant_id, TG_TABLE_NAME
+    FROM unnest(changed_orgs, changed_tenants)
+           AS changed(organization_id, customer_tenant_id)
+   WHERE EXISTS (SELECT 1 FROM public.tenant_health_source_authorities AS authority
+                  WHERE authority.organization_id = changed.organization_id
+                    AND authority.customer_tenant_id = changed.customer_tenant_id
+                    AND authority.live);
   RETURN NULL;
 END;
 $$;

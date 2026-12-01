@@ -97,64 +97,56 @@ SET row_security = off
 AS $$
 DECLARE
   relevant text[] := public.tenant_health_input_columns(TG_RELID::regclass);
+  changed_orgs uuid[];
+  changed_tenants uuid[];
 BEGIN
   IF relevant IS NULL THEN
     RAISE EXCEPTION 'TENANT_HEALTH_UNREGISTERED_INPUT_SOURCE: %', TG_TABLE_NAME
       USING ERRCODE = '55000', SCHEMA = TG_TABLE_SCHEMA, TABLE = TG_TABLE_NAME;
   END IF;
+  -- THE CHANGED SCOPES ARE COLLECTED FROM THE TRANSITION TABLES ALONE, so a
+  -- statement that changed no registered column -- or no row at all -- returns
+  -- below without reading the append log or the authority. Issuing a statement
+  -- that reads either is enough to refuse an RLS-subject writer, because
+  -- `row_security = off` is refused during rewrite rather than per row, and the
+  -- registered physical run measured exactly that refusal on a write to a
+  -- resource saved health never reads.
   IF TG_OP = 'INSERT' THEN
-    INSERT INTO public.tenant_health_source_invalidations
-      (organization_id, customer_tenant_id, source_table)
-    SELECT changed.organization_id, changed.customer_tenant_id, TG_TABLE_NAME
+    SELECT array_agg(changed.organization_id), array_agg(changed.customer_tenant_id)
+      INTO changed_orgs, changed_tenants
       FROM (SELECT DISTINCT organization_id, customer_tenant_id
-              FROM health_source_new_rows) AS changed
-     WHERE EXISTS (SELECT 1 FROM public.tenant_health_source_authorities AS authority
-                    WHERE authority.organization_id = changed.organization_id
-                      AND authority.customer_tenant_id = changed.customer_tenant_id
-                      AND authority.live);
+              FROM health_source_new_rows) AS changed;
   ELSIF TG_OP = 'DELETE' THEN
-    INSERT INTO public.tenant_health_source_invalidations
-      (organization_id, customer_tenant_id, source_table)
-    SELECT changed.organization_id, changed.customer_tenant_id, TG_TABLE_NAME
+    SELECT array_agg(changed.organization_id), array_agg(changed.customer_tenant_id)
+      INTO changed_orgs, changed_tenants
       FROM (SELECT DISTINCT organization_id, customer_tenant_id
-              FROM health_source_old_rows) AS changed
-     WHERE EXISTS (SELECT 1 FROM public.tenant_health_source_authorities AS authority
-                    WHERE authority.organization_id = changed.organization_id
-                      AND authority.customer_tenant_id = changed.customer_tenant_id
-                      AND authority.live);
+              FROM health_source_old_rows) AS changed;
   ELSIF TG_OP = 'UPDATE' THEN
-    INSERT INTO public.tenant_health_source_invalidations
-      (organization_id, customer_tenant_id, source_table)
-    SELECT changed.organization_id, changed.customer_tenant_id, TG_TABLE_NAME
+    SELECT array_agg(changed.organization_id), array_agg(changed.customer_tenant_id)
+      INTO changed_orgs, changed_tenants
       FROM (
+        WITH paired AS (
+          SELECT old_row.organization_id AS old_organization_id,
+                 old_row.customer_tenant_id AS old_customer_tenant_id,
+                 new_row.organization_id AS new_organization_id,
+                 new_row.customer_tenant_id AS new_customer_tenant_id,
+                 public.tenant_health_input_projection(to_jsonb(old_row), relevant)
+                   AS old_projection,
+                 public.tenant_health_input_projection(to_jsonb(new_row), relevant)
+                   AS new_projection
+            FROM health_source_old_rows AS old_row
+            JOIN health_source_new_rows AS new_row ON new_row.id = old_row.id
+        )
         -- Rows present on both sides, compared on the registered columns only.
         -- A scope move changes the key, which is itself registered, so both the
         -- old and the new scope appear here.
         SELECT paired.old_organization_id AS organization_id,
                paired.old_customer_tenant_id AS customer_tenant_id
-          FROM (SELECT old_row.organization_id AS old_organization_id,
-                       old_row.customer_tenant_id AS old_customer_tenant_id,
-                       new_row.organization_id AS new_organization_id,
-                       new_row.customer_tenant_id AS new_customer_tenant_id,
-                       public.tenant_health_input_projection(to_jsonb(old_row), relevant)
-                         AS old_projection,
-                       public.tenant_health_input_projection(to_jsonb(new_row), relevant)
-                         AS new_projection
-                  FROM health_source_old_rows AS old_row
-                  JOIN health_source_new_rows AS new_row ON new_row.id = old_row.id) AS paired
+          FROM paired
          WHERE paired.old_projection IS DISTINCT FROM paired.new_projection
         UNION
         SELECT paired.new_organization_id, paired.new_customer_tenant_id
-          FROM (SELECT old_row.organization_id AS old_organization_id,
-                       old_row.customer_tenant_id AS old_customer_tenant_id,
-                       new_row.organization_id AS new_organization_id,
-                       new_row.customer_tenant_id AS new_customer_tenant_id,
-                       public.tenant_health_input_projection(to_jsonb(old_row), relevant)
-                         AS old_projection,
-                       public.tenant_health_input_projection(to_jsonb(new_row), relevant)
-                         AS new_projection
-                  FROM health_source_old_rows AS old_row
-                  JOIN health_source_new_rows AS new_row ON new_row.id = old_row.id) AS paired
+          FROM paired
          WHERE paired.old_projection IS DISTINCT FROM paired.new_projection
         UNION
         -- A changed primary key has no pair to compare. Fail closed: invalidate
@@ -168,12 +160,18 @@ BEGIN
           FROM health_source_new_rows AS new_row
          WHERE NOT EXISTS (SELECT 1 FROM health_source_old_rows AS old_row
                             WHERE old_row.id = new_row.id)
-      ) AS changed
-     WHERE EXISTS (SELECT 1 FROM public.tenant_health_source_authorities AS authority
-                    WHERE authority.organization_id = changed.organization_id
-                      AND authority.customer_tenant_id = changed.customer_tenant_id
-                      AND authority.live);
+      ) AS changed;
   END IF;
+  IF changed_orgs IS NULL OR cardinality(changed_orgs) = 0 THEN RETURN NULL; END IF;
+  INSERT INTO public.tenant_health_source_invalidations
+    (organization_id, customer_tenant_id, source_table)
+  SELECT changed.organization_id, changed.customer_tenant_id, TG_TABLE_NAME
+    FROM unnest(changed_orgs, changed_tenants)
+           AS changed(organization_id, customer_tenant_id)
+   WHERE EXISTS (SELECT 1 FROM public.tenant_health_source_authorities AS authority
+                  WHERE authority.organization_id = changed.organization_id
+                    AND authority.customer_tenant_id = changed.customer_tenant_id
+                    AND authority.live);
   RETURN NULL;
 END;
 $$;
@@ -197,6 +195,8 @@ AS $$
 DECLARE
   relevant text[] := public.tenant_health_input_columns('public.customer_tenants'::regclass);
   moved bigint;
+  changed_orgs uuid[];
+  changed_tenants uuid[];
 BEGIN
   SELECT count(*) INTO moved
     FROM tenant_updated_old_rows AS old_row
@@ -207,15 +207,23 @@ BEGIN
     RAISE EXCEPTION 'TENANT_HEALTH_TENANT_SCOPE_MOVE_REFUSED'
       USING ERRCODE = '55000', SCHEMA = TG_TABLE_SCHEMA, TABLE = TG_TABLE_NAME;
   END IF;
-  INSERT INTO public.tenant_health_source_invalidations
-    (organization_id, customer_tenant_id, source_table)
-  SELECT changed.organization_id, changed.customer_tenant_id, TG_TABLE_NAME
+  -- Collected from the transition tables alone, for the reason given on
+  -- `tenant_health_invalidate_on_tenant_input_change`: an update that changed
+  -- no registered column must not reach either protocol relation.
+  SELECT array_agg(changed.organization_id), array_agg(changed.customer_tenant_id)
+    INTO changed_orgs, changed_tenants
     FROM (SELECT DISTINCT new_row.organization_id, new_row.id AS customer_tenant_id
             FROM tenant_updated_old_rows AS old_row
             JOIN tenant_updated_new_rows AS new_row ON new_row.id = old_row.id
            WHERE public.tenant_health_input_projection(to_jsonb(old_row), relevant)
                  IS DISTINCT FROM
-                 public.tenant_health_input_projection(to_jsonb(new_row), relevant)) AS changed
+                 public.tenant_health_input_projection(to_jsonb(new_row), relevant)) AS changed;
+  IF changed_orgs IS NULL OR cardinality(changed_orgs) = 0 THEN RETURN NULL; END IF;
+  INSERT INTO public.tenant_health_source_invalidations
+    (organization_id, customer_tenant_id, source_table)
+  SELECT changed.organization_id, changed.customer_tenant_id, TG_TABLE_NAME
+    FROM unnest(changed_orgs, changed_tenants)
+           AS changed(organization_id, customer_tenant_id)
    WHERE EXISTS (SELECT 1 FROM public.tenant_health_source_authorities AS authority
                   WHERE authority.organization_id = changed.organization_id
                     AND authority.customer_tenant_id = changed.customer_tenant_id

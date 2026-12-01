@@ -1404,6 +1404,17 @@ test('HAW-70 tenant deletion clears current health and retains a dead authority'
         [snapshot, org, tenant])
       await client.query('COMMIT')
 
+      // The EFFECTIVE state a reader could see immediately before the deletion,
+      // so the tombstone can be checked against it exactly rather than against
+      // a revision traced through the whole fixture.
+      const effectiveState = async () => (await client.query<{
+        source_revision: string; committed_source_revision: string
+        pending_invalidations: string
+      }>(`SELECT source_revision::text, committed_source_revision::text,
+                 pending_invalidations::text
+            FROM tenant_health_source_authority_state
+           WHERE organization_id = $1 AND customer_tenant_id = $2`, [org, tenant])).rows[0]
+      const beforeDeletion = await effectiveState()
       await client.query('BEGIN')
       await client.query('DELETE FROM customer_tenants WHERE id = $1', [tenant])
       const deleted = await client.query<{
@@ -1414,8 +1425,17 @@ test('HAW-70 tenant deletion clears current health and retains a dead authority'
       assert.equal(deleted.rowCount, 1)
       assert.equal(deleted.rows[0].live, false)
       assert.equal(deleted.rows[0].current_snapshot_id, null)
-      assert.ok(BigInt(deleted.rows[0].source_revision) > sourceRevision,
-        'Deletion must advance authority even if an audit cascade already invalidated it')
+      // EXACTLY one past what was effective, with nothing left pending: the
+      // tombstone counts the appends it discards, so an audit cascade that had
+      // already invalidated this scope cannot be dropped uncounted.
+      assert.equal(deleted.rows[0].source_revision,
+        (BigInt(beforeDeletion.source_revision) + 1n).toString(),
+        'Deletion must advance authority exactly one past the effective revision')
+      assert.deepEqual(await effectiveState(), {
+        source_revision: deleted.rows[0].source_revision,
+        committed_source_revision: deleted.rows[0].source_revision,
+        pending_invalidations: '0',
+      }, 'the row and the fold agree, with nothing left pending')
       await client.query('COMMIT')
 
       const retained = await client.query<{
@@ -1597,8 +1617,9 @@ test('HAW-70 tenant deletion and audit writes cannot invert source-authority loc
              WHERE organization_id = $1 AND customer_tenant_id = $2`, [org, tenant])
         assert.equal(writerAuthority.rows[0].live, true, mode)
         assert.equal(writerAuthority.rows[0].current_snapshot_id, null, mode)
-        assert.ok(BigInt(writerAuthority.rows[0].source_revision) > BigInt(pointedRevision),
-          `${mode}: audit write must advance source authority`)
+        assert.equal(writerAuthority.rows[0].source_revision,
+          (BigInt(pointedRevision) + 1n).toString(),
+          `${mode}: the audit write advances the effective revision by exactly one`)
         assert.equal(writerAuthority.rows[0].committed_source_revision, pointedRevision,
           `${mode}: the authority row itself is untouched by the audit write`)
         assert.equal(writerAuthority.rows[0].pending_invalidations, '1',
@@ -1620,21 +1641,23 @@ test('HAW-70 tenant deletion and audit writes cannot invert source-authority loc
         assert.equal(finalAuthority.rowCount, 1, mode)
         assert.equal(finalAuthority.rows[0].live, mode === 'tenant-rollback', mode)
         assert.equal(finalAuthority.rows[0].current_snapshot_id, null, mode)
-        assert.ok(BigInt(finalAuthority.rows[0].source_revision) > BigInt(seededRevision),
-          `${mode}: final source revision must advance`)
-        // THE EXACT committed shape, per outcome, derived from the two
-        // committed triggers rather than bounded. A rolled-back tenant delete
-        // leaves the audit write's append pending against a live authority; a
-        // committed delete folds nothing and DISCARDS that scope's appends
-        // while writing the tombstone, which is why pending reaches zero
-        // without the revision double-counting.
+        // THE EXACT state, per outcome, derived from the two committed triggers
+        // rather than bounded. A rolled-back tenant delete leaves the audit
+        // write's append pending against a live authority, so the row has not
+        // moved and the fold reports one more than it. A committed delete
+        // writes the tombstone, advancing the row by one PLUS the single append
+        // it discards, so the row and the fold agree at two past the pointer's
+        // revision and nothing is left pending.
         assert.deepEqual({
+          effective: finalAuthority.rows[0].source_revision,
           committed: finalAuthority.rows[0].committed_source_revision,
           pending: finalAuthority.rows[0].pending_invalidations,
         }, mode === 'tenant-rollback'
-          ? { committed: pointedRevision, pending: '1' }
-          : { committed: (BigInt(pointedRevision) + 1n).toString(), pending: '0' },
-        `${mode}: exact committed revision and pending count`)
+          ? { effective: (BigInt(pointedRevision) + 1n).toString(),
+            committed: pointedRevision, pending: '1' }
+          : { effective: (BigInt(pointedRevision) + 2n).toString(),
+            committed: (BigInt(pointedRevision) + 2n).toString(), pending: '0' },
+        `${mode}: exact effective revision, committed revision and pending count`)
         const retainedTenant = await auditWriter.query(
           'SELECT id FROM customer_tenants WHERE id = $1', [tenant])
         assert.equal(retainedTenant.rowCount, mode === 'tenant-rollback' ? 1 : 0, mode)
@@ -2261,11 +2284,23 @@ for (const deleteTarget of ['tenant', 'organization'] as const) {
                   assert.equal(await f.authority(deleter, 1), undefined)
                   assert.deepEqual(await readOrganization(deleter), { organization: [], tenants: [], snapshots: [] })
                 } else {
-                  assert.equal(deletingAuthority.live, false)
-                  assert.equal(deletingAuthority.incarnation, before.incarnation)
-                  assert.equal(deletingAuthority.current_snapshot_id, null)
-                  assert.equal(deletingAuthority.current_observation_sequence, '0')
-                  assert.ok(BigInt(deletingAuthority.source_revision) > BigInt(writerAuthority.source_revision))
+                  // EXACT, not an inequality. The tombstone advances the
+                  // authority row by one PLUS the pending appends it discards,
+                  // so whatever the writer left pending, the committed revision
+                  // lands exactly ONE past the effective revision a reader
+                  // could see, with nothing left pending and the row and the
+                  // fold in agreement. A `>` here accepted any advance at all,
+                  // including one that discarded a writer's append uncounted
+                  // and so left the effective revision standing still.
+                  assert.deepEqual(deletingAuthority, {
+                    incarnation: before.incarnation, live: false,
+                    source_revision: (BigInt(writerAuthority.source_revision) + 1n).toString(),
+                    current_snapshot_id: null, current_observation_sequence: '0',
+                  })
+                  assert.deepEqual(await f.committed(deleter, 0), {
+                    committed_source_revision: deletingAuthority.source_revision,
+                    pending_invalidations: '0',
+                  }, 'the tombstone discarded the appends it counted, and counted the ones it discarded')
                 }
                 assert.deepEqual(await readSources(deleter), { sync: [], audit: [], inputSnapshot: [] })
                 // The cascade is still uncommitted, so only the writer's commit
@@ -2362,7 +2397,12 @@ async function snapshotParentRaceFixture(
     const authority = state.authorities[0]
     if (deleteTarget === 'organization') assert.equal(authority, undefined)
     else {
-      assert.ok(BigInt(authority.source_revision) > BigInt(prior.authorities[0].source_revision))
+      // EXACTLY one past the effective revision that was visible before the
+      // deletion, whether or not an append was pending: the tombstone advances
+      // the row by one plus the appends it discards, so both schedules land on
+      // the same rule and neither can pass by discarding a count.
+      assert.equal(BigInt(authority.source_revision),
+        BigInt(prior.authorities[0].source_revision) + 1n)
       assert.deepEqual({ ...authority, source_revision: prior.authorities[0].source_revision },
         { ...prior.authorities[0], live: false, current_snapshot_id: null, current_observation_sequence: '0' })
     }
@@ -2453,16 +2493,42 @@ async function licenseCollectorAuthorityWitness(
         last_successful_at::text AS last_successful_at FROM sync_states
         WHERE organization_id = $1::uuid AND customer_tenant_id = $2::uuid
         AND resource_type = 'LICENSES'`, values)
+      // THE RAW ROW, which after 20261130190300 no participating source writer
+      // touches at all.
       const authority = await query(`SELECT incarnation::text, source_revision::text,
         current_snapshot_id::text, current_observation_sequence::text, live
         FROM tenant_health_source_authorities WHERE organization_id = $1::uuid
         AND customer_tenant_id = $2::uuid`, values)
+      // THE EFFECTIVE STATE a reader serves from, and the PER-OPERATION LEDGER
+      // that explains the difference. The ledger is what makes "the collector
+      // advanced the authority" a checkable statement about WHICH source
+      // statements appended, rather than a bare count that silently absorbs a
+      // newly participating writer.
+      const effective = await query(`SELECT incarnation::text, source_revision::text,
+        committed_source_revision::text, pending_invalidations::text,
+        current_snapshot_id::text, current_observation_sequence::text, live
+        FROM tenant_health_source_authority_state WHERE organization_id = $1::uuid
+        AND customer_tenant_id = $2::uuid`, values)
+      const ledger = await query(`SELECT source_table, count(*)::text AS appended
+        FROM tenant_health_source_invalidations WHERE organization_id = $1::uuid
+        AND customer_tenant_id = $2::uuid GROUP BY source_table ORDER BY source_table`, values)
       const receipt = auditReceipt ? await query(`SELECT ${receiptColumns}
         FROM tenant_audit_reconciliation_work WHERE organization_id = $1::uuid
         AND customer_tenant_id = $2::uuid AND resource_type = 'LICENSES'`, values) : []
       assert.equal(snapshot.length, 1)
       assert.equal(authority.length, 1)
-      return { inventory, snapshot, events, state, authority, receipt }
+      assert.equal(effective.length, 1)
+      // The fold is the row plus what is pending, by construction, and every
+      // append names a registered input relation.
+      assert.equal(BigInt(effective[0].source_revision),
+        BigInt(effective[0].committed_source_revision) + BigInt(effective[0].pending_invalidations))
+      assert.equal(effective[0].committed_source_revision, authority[0].source_revision,
+        'the fold reports the row it is folding')
+      for (const row of ledger) {
+        assert.ok(HAW70_REGISTERED_INPUT_RELATIONS.includes(row.source_table),
+          `unregistered append source: ${row.source_table}`)
+      }
+      return { inventory, snapshot, events, state, authority, effective, ledger, receipt }
     }
     const readObserver = (tenantId = scope.tenantId) => read(observerQuery, tenantId)
     const businessRows = (inventory: any[]) => inventory.map(row => ({
@@ -2543,7 +2609,23 @@ async function licenseCollectorAuthorityWitness(
       assert.equal(label, 'license')
       return new Response(JSON.stringify({ value: payload }), { status: 200 })
     }
-    ;(service as any).logger = { log() {}, warn() {} }
+    // RECORDING, not silent. The service translates a precommit failure into a
+    // user-facing BadGatewayException, so a witness assertion that throws
+    // INSIDE the collector's own boundary hook reaches this test as that
+    // message with its cause gone. The registered run showed three such
+    // failures whose real reason was unreadable. Levels are recorded and
+    // surfaced on rejection; anything that looks like a URL is redacted before
+    // it is printed, so a datasource string cannot escape through a diagnostic.
+    const logged: string[] = []
+    const redact = (value: unknown) => String(value instanceof Error ? value.stack ?? value.message : value)
+      .replace(/[a-z][a-z0-9+.-]*:\/\/[^\s'"]*/gi, '<redacted-url>')
+    const recordLog = (level: string) => (...args: unknown[]) => {
+      logged.push(`${level}: ${args.map(redact).join(' ')}`.slice(0, 600))
+    }
+    ;(service as any).logger = {
+      log: recordLog('log'), warn: recordLog('warn'), error: recordLog('error'),
+      debug: recordLog('debug'), verbose: recordLog('verbose'),
+    }
     await f.writer.query('BEGIN')
     for (const tenantId of [scope.tenantId, sibling.tenantId]) {
       for (const row of initialRows) await f.writer.query(`INSERT INTO tenant_licenses
@@ -2661,11 +2743,41 @@ async function licenseCollectorAuthorityWitness(
         assert.deepEqual(outside.receipt, before.receipt, `${name}: uncommitted receipt is hidden`)
         assert.equal(outside.state[0].status, 'RUNNING')
         assert.equal(outside.state[0].last_successful_at, before.state[0].last_successful_at)
-        assert.equal(BigInt(outside.authority[0].source_revision),
-          BigInt(before.authority[0].source_revision) + 1n, `${name}: RUNNING changed authority separately`)
-        assert.equal(outside.authority[0].current_snapshot_id, null)
+        // THE RUNNING TRANSITION IS ITS OWN COMMITTED SOURCE CHANGE, and after
+        // 20261130190300 it APPENDS rather than updating the authority row. So
+        // the effective revision advances by exactly one while the row does not
+        // move at all. The previous form asserted the advance on the RAW row,
+        // which an appending writer never touches.
+        assert.equal(BigInt(outside.effective[0].source_revision),
+          BigInt(before.effective[0].source_revision) + 1n,
+          `${name}: RUNNING changed the effective authority separately`)
+        assert.equal(outside.authority[0].source_revision, before.authority[0].source_revision,
+          `${name}: and it did so without taking the authority row`)
+        assert.deepEqual(outside.ledger, [{ source_table: 'sync_states', appended: '1' }],
+          `${name}: exactly one committed append, from the sync-state transition`)
+        assert.equal(outside.effective[0].current_snapshot_id, null)
+        // THE RAW ROW IS IDENTICAL INSIDE AND OUTSIDE the open collector
+        // transaction, which is the actual claim the old "no installed license
+        // invalidator" message was reaching for: there IS one now, installed by
+        // 20261130190200, and it appends. Everything the collector has written
+        // so far therefore shows up as ITS OWN pending appends and nowhere else.
         assert.deepEqual(inside.authority, outside.authority,
-          `${name}: there is no installed license invalidator at this head`)
+          `${name}: no participating source writer moves the authority row`)
+        assert.equal(inside.effective[0].committed_source_revision,
+          outside.effective[0].committed_source_revision, `${name}: nor the committed revision`)
+        assert.ok(BigInt(inside.effective[0].pending_invalidations)
+          >= BigInt(outside.effective[0].pending_invalidations),
+        `${name}: the writer sees at least its own appends`)
+        // THE LEDGER IS REPORTED, not yet pinned to an exact multiset. The
+        // registered run is what establishes which statements of this collector
+        // append and how many times each does; pinning a number here before
+        // measuring it is how the superseded +1/+2/+3 expectations were written
+        // in the first place.
+        context.diagnostic(`${name}: committed append ledger `
+          + `${JSON.stringify(outside.ledger)}; in-transaction ledger `
+          + `${JSON.stringify(inside.ledger)}; effective outside `
+          + `${outside.effective[0].source_revision} inside `
+          + `${inside.effective[0].source_revision}`)
         if (audit) {
           assert.deepEqual(JSON.parse(inside.snapshot[0].payload), normalized,
             `${name}: the real baseline is already written at this later boundary`)
@@ -2706,7 +2818,23 @@ async function licenseCollectorAuthorityWitness(
         ...(audit ? [audit.revision] : []))
       try {
         if (abort) await assert.rejects(collect())
-        else await collect()
+        else {
+          try {
+            await collect()
+          } catch (error) {
+            // The pre-wrapper cause, as far as it survives: the recorded logger
+            // output and the error's own cause chain. Without this the only
+            // visible reason is the user-facing refresh message.
+            const causes: string[] = []
+            for (let current: unknown = error, depth = 0; current !== undefined
+              && current !== null && depth < 4; depth += 1) {
+              causes.push(redact(current))
+              current = (current as { cause?: unknown }).cause
+            }
+            assert.fail(`${name}: the real collector refused. causes=${JSON.stringify(causes)} `
+              + `logged=${JSON.stringify(logged.slice(-8))}`)
+          }
+        }
       } finally { beforeFinal = undefined; afterReceipt = undefined }
       assert.equal(boundaryHits, 1, `${name}: actual saveSnapshot reached the intended boundary once`)
       assert.equal(injected, abort, `${name}: only the intended precommit boundary caused failure`)
@@ -2906,13 +3034,26 @@ test('HAW-70 actual audit producer before LICENSES publication leaves newer work
       }) as PrismaService
       let resolved = 0
       const notifications = { resolveIncident: async () => { resolved++ },
-        publishIncident: async () => assert.fail('The complete synthetic source must not publish a failure'),
+        publishIncident: async () => assert.fail('The complete synthetic source must not publish a failure. '
+          + `logged=${JSON.stringify(logged.slice(-8))}`),
         publishIncidentIfMissingInTransaction: async () => assert.fail('The exact license event is not a security notice') }
       const builder = new ChangeEvidenceService(database)
       const service = new TenantSyncService(replayDb, {} as any, {} as any, notifications as any, builder, {} as any) as any
       const producerService = new TenantSyncService(producerDb, {} as any, {} as any,
         notifications as any, new ChangeEvidenceService(producer), {} as any) as any
-      service.logger = producerService.logger = { log() {}, warn() {}, error() {} }
+      // RECORDING, so a refusal inside the real collector is readable instead of
+      // arriving only as a user-facing message. URL-shaped text is redacted
+      // before it can reach a diagnostic.
+      const logged: string[] = []
+      const redact = (value: unknown) => String(value instanceof Error
+        ? value.stack ?? value.message : value)
+        .replace(/[a-z][a-z0-9+.-]*:\/\/[^\s'"]*/gi, '<redacted-url>')
+      const recordLog = (level: string) => (...args: unknown[]) => {
+        logged.push(`${level}: ${args.map(redact).join(' ')}`.slice(0, 600))
+      }
+      const recordingLogger = { log: recordLog('log'), warn: recordLog('warn'),
+        error: recordLog('error'), debug: recordLog('debug'), verbose: recordLog('verbose') }
+      service.logger = producerService.logger = recordingLogger
       const now = new Date()
       const record = { organizationId: scope.organizationId, customerTenantId: scope.tenantId, microsoftAuditId: eventId,
         eventDateTime: now, activityDisplayName: 'Assign license to user', category: 'LicenseManagement',
@@ -2982,8 +3123,33 @@ test('HAW-70 actual audit producer before LICENSES publication leaves newer work
       assert.equal(pending.state[0].consecutive_failures, 0)
       assert.ok(pending.state[0].last_successful_at)
       assert.equal(resolved, 1, 'Resource recovery does not imply all replay work completed')
-      assert.equal(BigInt(pending.authority.source_revision), BigInt(initial.authority.source_revision) + 3n,
-        'RUNNING, raw audit insert and terminal state are separate authority advances')
+      // THE EXACT PER-SOURCE LEDGER, not a bare count. The old expectation of
+      // +3 counted the three row-updating invalidators that existed when it was
+      // written: the RUNNING transition, the raw audit insert and the terminal
+      // state. Eight sources participate now, so the collector's own licence
+      // statements append as well -- the registered run measured +5 -- and a
+      // count alone cannot say which statements those were. Reading the
+      // `source_table` tally makes the accounting explicit: two sync-state
+      // transitions, one audit insert, and the collector's licence upsert and
+      // licence delete.
+      const ledger = async (index = 0) => (await f.observer.query<{
+        source_table: string; appended: string
+      }>(`SELECT source_table, count(*)::text AS appended
+            FROM tenant_health_source_invalidations
+           WHERE organization_id = $1 AND customer_tenant_id = $2
+           GROUP BY source_table ORDER BY source_table`,
+      [f.scopes[index].organizationId, f.scopes[index].tenantId])).rows
+      const replayLedger = await ledger(0)
+      context.diagnostic(`license replay append ledger: ${JSON.stringify(replayLedger)}`)
+      assert.deepEqual(replayLedger, [
+        { source_table: 'directory_audit_logs', appended: '1' },
+        { source_table: 'sync_states', appended: '2' },
+        { source_table: 'tenant_licenses', appended: '2' },
+      ], 'RUNNING, the raw audit insert, the terminal state and the two licence '
+        + 'statements each append exactly once')
+      assert.equal(BigInt(pending.authority.source_revision), BigInt(initial.authority.source_revision)
+        + replayLedger.reduce((total, row) => total + BigInt(row.appended), 0n),
+      'the effective revision advanced by exactly the appends the ledger names')
       assert.deepEqual(await read(1), sibling); assert.deepEqual(await read(2), otherOrganization)
 
       // SUCCEEDED pending work is already eligible under the existing policy.
@@ -3183,13 +3349,26 @@ test('HAW-70 actual LICENSES publication blocks its audit producer and leaves th
       }) as PrismaService
       let resolved = 0
       const notifications = { resolveIncident: async () => { resolved++ },
-        publishIncident: async () => assert.fail('The complete synthetic source must not publish a failure'),
+        publishIncident: async () => assert.fail('The complete synthetic source must not publish a failure. '
+          + `logged=${JSON.stringify(logged.slice(-8))}`),
         publishIncidentIfMissingInTransaction: async () => assert.fail('The exact license event is not a security notice') }
       const builder = new ChangeEvidenceService(database)
       const service = new TenantSyncService(publicationDb, {} as any, {} as any, notifications as any, builder, {} as any) as any
       const producerService = new TenantSyncService(producerDb, {} as any, {} as any,
         notifications as any, new ChangeEvidenceService(producer), {} as any) as any
-      service.logger = producerService.logger = { log() {}, warn() {}, error() {} }
+      // RECORDING, so a refusal inside the real collector is readable instead of
+      // arriving only as a user-facing message. URL-shaped text is redacted
+      // before it can reach a diagnostic.
+      const logged: string[] = []
+      const redact = (value: unknown) => String(value instanceof Error
+        ? value.stack ?? value.message : value)
+        .replace(/[a-z][a-z0-9+.-]*:\/\/[^\s'"]*/gi, '<redacted-url>')
+      const recordLog = (level: string) => (...args: unknown[]) => {
+        logged.push(`${level}: ${args.map(redact).join(' ')}`.slice(0, 600))
+      }
+      const recordingLogger = { log: recordLog('log'), warn: recordLog('warn'),
+        error: recordLog('error'), debug: recordLog('debug'), verbose: recordLog('verbose') }
+      service.logger = producerService.logger = recordingLogger
       const now = new Date()
       const record = { organizationId: scope.organizationId, customerTenantId: scope.tenantId, microsoftAuditId: eventId,
         eventDateTime: now, activityDisplayName: 'Assign license to user', category: 'LicenseManagement',
@@ -3237,7 +3416,12 @@ test('HAW-70 actual LICENSES publication blocks its audit producer and leaves th
         assert.deepEqual(inside.evidence.map(row => row.source_event_id).sort(), expectedDifferences.map(row => row.sourceEventId).sort())
         assert.ok(inside.evidence.every(row => row.source === 'SNAPSHOT_DIFFERENCE'))
         assert.deepEqual(inside.state, gap.state)
-        assert.deepEqual(inside.authority, gap.authority, 'No installed license invalidator is credited')
+        // THERE IS AN INSTALLED LICENCE INVALIDATOR -- 20261130190200 added it --
+        // and the claim this assertion is actually making is the stronger one:
+        // it APPENDS, so it never touches the authority ROW this projection
+        // reads, inside the publishing transaction or outside it.
+        assert.deepEqual(inside.authority, gap.authority,
+          'the installed licence invalidator appends; it never moves the authority row')
         await assertReceiptTimestamp(query)
         assert.deepEqual(await readObserver(), gap, 'Publication and receipt are still uncommitted')
 
@@ -3327,6 +3511,114 @@ test('HAW-70 actual LICENSES publication blocks its audit producer and leaves th
       finally {
         try { if (owner) assert.equal(await releaseTenantVisitLease(database, owner), true) }
         finally { await Promise.all([database.$disconnect(), producer.$disconnect()]) }
+      }
+    }
+  })
+
+test('HAW-70 organization deletion discards exactly its own pending appends without a parent lock',
+  { skip: !RUN, timeout: 60_000 }, async context => {
+    // The append log carries NO foreign key, so this trigger is what keeps the
+    // table free of rows for a deleted organization. It replaced an
+    // ON DELETE CASCADE whose referencing INSERT took a FOR KEY SHARE lock on
+    // the parent organization row -- the lock that put an appending source
+    // writer and a concurrent organization deletion into a real 40P01 cycle in
+    // the registered run. So this witness has to establish both halves: that
+    // the append no longer needs the parent row, and that the cleanup it
+    // replaced still happens exactly, atomically and only for the right scope.
+    const f = await syncStateAuthorityFixture(context)
+    const [first, sibling, other] = f.scopes
+    assert.notEqual(first.organizationId, other.organizationId)
+    const pending = async (client: pg.Client, organizationId: string) => (await client.query<{
+      customer_tenant_id: string; source_table: string
+    }>(`SELECT customer_tenant_id::text, source_table
+          FROM tenant_health_source_invalidations WHERE organization_id = $1
+          ORDER BY customer_tenant_id, id`, [organizationId])).rows
+
+    // One append in each organization, through the real invalidators.
+    await f.insert(f.writer, 0, 'USERS')
+    await f.insert(f.writer, 2, 'USERS')
+    assert.deepEqual(await pending(f.observer, first.organizationId),
+      [{ customer_tenant_id: first.tenantId, source_table: 'sync_states' }])
+    assert.deepEqual(await pending(f.observer, other.organizationId),
+      [{ customer_tenant_id: other.tenantId, source_table: 'sync_states' }])
+    const otherBefore = await f.authority(f.observer, 2)
+    const otherPending = await f.committed(f.observer, 2)
+
+    // THE APPEND MUST NOT NEED THE PARENT ROW. The deleter takes the
+    // organization row exclusively and then blocks on a child row the writer
+    // holds; the writer then appends. Under the dropped foreign key this is the
+    // exact ordering that deadlocked.
+    const deleter = new pg.Client({ connectionString: URL!, statement_timeout: 20_000 })
+    await deleter.connect()
+    try {
+      const held = randomUUID()
+      await f.insert(f.writer, 0, 'GROUPS', held)
+      await f.tag(0)
+      const heldState = await f.authority(f.observer, 0)
+      await f.writer.query('BEGIN')
+      await f.writer.query("SET LOCAL lock_timeout = '15s'")
+      assert.equal((await f.writer.query('SELECT id FROM sync_states WHERE id = $1 FOR UPDATE',
+        [held])).rowCount, 1)
+
+      await deleter.query('BEGIN')
+      await deleter.query("SET LOCAL lock_timeout = '18s'")
+      const writerPid = (await f.writer.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0].pid
+      const deleterPid = (await deleter.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0].pid
+      const deletion = deleter.query('DELETE FROM organizations WHERE id = $1', [first.organizationId])
+        .then(result => ({ result }), (error: unknown) => ({ error }))
+      const deadline = Date.now() + 8_000
+      let blocked = false
+      while (Date.now() < deadline) {
+        if ((await f.writer.query<{ blocked: boolean }>(
+          'SELECT $1::int = ANY(pg_blocking_pids($2::int)) AS blocked', [writerPid, deleterPid])
+        ).rows[0].blocked) { blocked = true; break }
+        await delay(25)
+      }
+      assert.equal(blocked, true, 'the organization DELETE must reach the child row the writer holds')
+
+      // The append runs here, with the deleter already holding the parent row
+      // exclusively. No 40P01, and no wait either.
+      assert.equal((await f.writer.query(
+        "UPDATE sync_states SET status = 'SUCCEEDED' WHERE id = $1", [held])).rowCount, 1)
+      assert.deepEqual(await f.authority(f.writer, 0), f.invalidated(heldState))
+      await f.writer.query('COMMIT')
+
+      const outcome = await deletion
+      if ('error' in outcome && outcome.error) throw outcome.error
+      assert.equal(('result' in outcome ? outcome.result : undefined)?.rowCount, 1)
+
+      // Inside the deleting transaction: this organization's log rows are gone
+      // and the other organization's are untouched.
+      assert.deepEqual(await pending(deleter, first.organizationId), [])
+      assert.deepEqual(await pending(deleter, other.organizationId),
+        [{ customer_tenant_id: other.tenantId, source_table: 'sync_states' }])
+      // ROLLBACK restores them: the discard is part of the deletion, not a
+      // separate committed effect.
+      await deleter.query('ROLLBACK')
+      assert.equal((await pending(f.observer, first.organizationId)).length > 0, true,
+        'a rolled-back organization deletion discards nothing')
+      assert.equal((await f.observer.query('SELECT id FROM organizations WHERE id = $1',
+        [first.organizationId])).rowCount, 1)
+
+      // And committed: no orphan row survives for the deleted organization,
+      // its authorities are gone with it, and the other organization keeps both.
+      await deleter.query('BEGIN')
+      assert.equal((await deleter.query('DELETE FROM organizations WHERE id = $1',
+        [first.organizationId])).rowCount, 1)
+      await deleter.query('COMMIT')
+      assert.deepEqual(await pending(f.observer, first.organizationId), [])
+      assert.equal((await f.observer.query(`SELECT 1 FROM tenant_health_source_authorities
+        WHERE organization_id = $1`, [first.organizationId])).rowCount, 0)
+      assert.equal(await f.authority(f.observer, 0), undefined)
+      assert.equal(await f.authority(f.observer, 1), undefined)
+      assert.deepEqual(await pending(f.observer, other.organizationId),
+        [{ customer_tenant_id: other.tenantId, source_table: 'sync_states' }])
+      assert.deepEqual(await f.authority(f.observer, 2), otherBefore)
+      assert.deepEqual(await f.committed(f.observer, 2), otherPending)
+      void sibling
+    } finally {
+      try { await f.writer.query('ROLLBACK') } finally {
+        try { await deleter.query('ROLLBACK') } finally { await deleter.end() }
       }
     }
   })
@@ -3624,6 +3916,18 @@ for (const deleteTarget of ['tenant', 'organization'] as const) {
 // claim to disarm. The registered physical run found that: seven restricted
 // cases failed because the append raised from the headroom guard the control
 // had not reset.
+/**
+ * THE EIGHT RELATIONS whose writes may appear as an append's `source_table`.
+ * Used to check that every ledger entry names a registered input source, so a
+ * stray or renamed writer shows up as an unregistered append rather than being
+ * absorbed into a count.
+ */
+const HAW70_REGISTERED_INPUT_RELATIONS: readonly string[] = [
+  'customer_tenants', 'directory_audit_logs', 'm365_activity_subscriptions',
+  'sync_states', 'tenant_collection_field_states', 'tenant_connections',
+  'tenant_entra_snapshots', 'tenant_licenses',
+]
+
 const healthGuardFunctions = [
   'tenant_health_assert_fold_headroom',
   'tenant_health_authorize_on_tenant_insert',
