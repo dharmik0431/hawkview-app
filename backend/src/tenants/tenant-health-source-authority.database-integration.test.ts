@@ -2726,9 +2726,32 @@ async function licenseCollectorAuthorityWitness(
      * abort, where the collector's own statements roll back and only the
      * sync-state transitions survive.
      */
+    /**
+     * `expectedBoundaryHits` is whether this scenario reaches the collector's
+     * precommit boundary at all.
+     *
+     * The boundary is the real `saveSnapshot`, so it is reached exactly when
+     * the collection PERSISTS a baseline. A response that differs from the
+     * stored baseline persists one, and so does a non-empty response that is
+     * identical to it, because the baseline is upserted with a new
+     * `observed_at` -- which is why replaying an identical response reaches the
+     * boundary once while appending no licence rows at all, its registered
+     * columns being unchanged. An EMPTY response over an already-empty
+     * inventory persists nothing: there is no row to upsert and none to
+     * delete, so the boundary is never reached.
+     *
+     * The registered run measured exactly that: every scenario reached it once
+     * until `unchanged empty`, which reached it zero times, and the assertion
+     * that it is always reached once was stale rather than the collector being
+     * wrong. Each scenario therefore names its own expectation, and an abort
+     * scenario must expect the boundary, because the injection lives inside
+     * the hook and could not otherwise fire.
+     */
     const run = async (name: string, graphRows: unknown[], expectedNewEvents: number,
-      expectedLicenseAppends: number, abort = false,
+      expectedLicenseAppends: number, expectedBoundaryHits: 0 | 1, abort = false,
       audit?: { revision: bigint; count: 0 | 1 }) => {
+      assert.ok(!abort || expectedBoundaryHits === 1,
+        `${name}: an injected abort fires inside the boundary, so it must be reached`)
       assert.equal(Boolean(audit), auditReceipt)
       const before = await readObserver()
       const normalized = validatedLicenseRows(graphRows)
@@ -2874,7 +2897,10 @@ async function licenseCollectorAuthorityWitness(
           }
           assert.equal(injected, true,
             `${name}: the rejection must come from the injected precommit boundary. `
-              + `rejected=${safeJson(chain).slice(0, 900)} `
+              + `rejected=${safeJson(chain).slice(0, 700)} `
+              + `transactionThrew=${redact(String(inventoryTransactionError
+                && (inventoryTransactionError as Error).stack
+                  ? (inventoryTransactionError as Error).stack : inventoryTransactionError)).slice(0, 700)} `
               + `logged=${safeJson(logged.slice(-6))}`)
         } else {
           try {
@@ -2889,12 +2915,23 @@ async function licenseCollectorAuthorityWitness(
               causes.push(redact(current))
               current = (current as { cause?: unknown }).cause
             }
-            assert.fail(`${name}: the real collector refused. causes=${JSON.stringify(causes)} `
-              + `logged=${JSON.stringify(logged.slice(-8))}`)
+            // THE ORIGINAL THROW IS ALREADY IN HAND. This witness's own
+            // transaction proxy records whatever the collector's work function
+            // rejected with before the service translates it, so the cause does
+            // not have to be inferred from a sanitized BadGateway message -- it
+            // only had to be reported, which it now is.
+            assert.fail(`${name}: the real collector refused. `
+              + `causes=${safeJson(causes).slice(0, 700)} `
+              + `transactionThrew=${redact(String(inventoryTransactionError
+                && (inventoryTransactionError as Error).stack
+                  ? (inventoryTransactionError as Error).stack : inventoryTransactionError)).slice(0, 900)} `
+              + `logged=${safeJson(logged.slice(-8))}`)
           }
         }
       } finally { beforeFinal = undefined; afterReceipt = undefined }
-      assert.equal(boundaryHits, 1, `${name}: actual saveSnapshot reached the intended boundary once`)
+      assert.equal(boundaryHits, expectedBoundaryHits,
+        `${name}: actual saveSnapshot reached the intended boundary exactly `
+          + `${expectedBoundaryHits} time(s)`)
       assert.equal(injected, abort, `${name}: only the intended precommit boundary caused failure`)
       assert.equal(inventoryTransactionError, abort ? injectedError : undefined,
         `${name}: Prisma must preserve the known precommit cause before the wrapper translates it`)
@@ -2903,9 +2940,18 @@ async function licenseCollectorAuthorityWitness(
       assert.deepEqual(await readObserver(sibling.tenantId), siblingBefore)
       assert.deepEqual(await f.authority(f.observer, 2), outsideAuthorityBefore)
       if (audit) {
-        assert.ok(receiptAtBoundary)
-        assert.deepEqual(after.receipt, abort ? before.receipt : receiptAtBoundary,
-          `${name}: receipt and source publication share the transaction outcome`)
+        if (expectedBoundaryHits === 0) {
+          // The boundary was never reached, so there is no in-boundary receipt
+          // to share an outcome with, and nothing may have changed.
+          assert.equal(receiptAtBoundary, undefined,
+            `${name}: a collection that persists nothing captures no receipt`)
+          assert.deepEqual(after.receipt, before.receipt,
+            `${name}: nor may it move the receipt`)
+        } else {
+          assert.ok(receiptAtBoundary)
+          assert.deepEqual(after.receipt, abort ? before.receipt : receiptAtBoundary,
+            `${name}: receipt and source publication share the transaction outcome`)
+        }
         assert.deepEqual(await readControlReceipts(), controlReceiptsBefore)
       }
       // THE ROW DOES NOT MOVE; THE FOLD DOES, BY EXACTLY WHAT THE LEDGER NAMES.
@@ -2972,29 +3018,29 @@ async function licenseCollectorAuthorityWitness(
           WHERE organization_id = $1::uuid AND customer_tenant_id = $2::uuid AND resource_type = 'LICENSES'`,
         [scope.organizationId, scope.tenantId, revision.toString()])).rowCount, 1)
       // Fixture-only revision setup is not a competing real audit producer.
-      await run('matching audit receipt', responseOne, 3, 3, false, { revision: 2n, count: 1 })
+      await run('matching audit receipt', responseOne, 3, 3, 1, false, { revision: 2n, count: 1 })
       await request(3n)
-      await run('known post-receipt precommit rollback', responseTwo, 3, 3, true, { revision: 3n, count: 1 })
-      await run('positive receipt retry', responseTwo, 3, 3, false, { revision: 3n, count: 1 })
+      await run('known post-receipt precommit rollback', responseTwo, 3, 3, 1, true, { revision: 3n, count: 1 })
+      await run('positive receipt retry', responseTwo, 3, 3, 1, false, { revision: 3n, count: 1 })
       await request(4n)
-      await run('stale selected request', responseOne, 3, 3, false, { revision: 3n, count: 0 })
+      await run('stale selected request', responseOne, 3, 3, 1, false, { revision: 3n, count: 0 })
       assert.deepEqual((await readObserver()).receipt.map(row => [row.requested_revision, row.completed_revision]), [['4', '3']])
-      await run('current request after stale selection', responseOne, 0, 0, false, { revision: 4n, count: 1 })
-      await run('already completed request', responseTwo, 3, 3, false, { revision: 4n, count: 0 })
+      await run('current request after stale selection', responseOne, 0, 0, 1, false, { revision: 4n, count: 1 })
+      await run('already completed request', responseTwo, 3, 3, 1, false, { revision: 4n, count: 0 })
       await request(5n)
-      await run('complete empty receipt', [], 2, 1, false, { revision: 5n, count: 1 })
+      await run('complete empty receipt', [], 2, 1, 1, false, { revision: 5n, count: 1 })
       await request(6n)
-      await run('unchanged empty receipt', [], 0, 0, false, { revision: 6n, count: 1 })
+      await run('unchanged empty receipt', [], 0, 0, 0, false, { revision: 6n, count: 1 })
       assert.equal((await f.writer.query(`DELETE FROM tenant_audit_reconciliation_work
         WHERE organization_id = $1::uuid AND customer_tenant_id = $2::uuid AND resource_type = 'LICENSES'`,
       [scope.organizationId, scope.tenantId])).rowCount, 1)
-      await run('missing exact request', responseOne, 2, 2, false, { revision: 6n, count: 0 })
+      await run('missing exact request', responseOne, 2, 2, 1, false, { revision: 6n, count: 0 })
     } else {
-      await run('acknowledged commit', responseOne, 3, 3)
-      await run('known precommit rollback', responseTwo, 3, 3, true)
-      await run('positive retry', responseTwo, 3, 3)
-      await run('complete empty', [], 2, 1)
-      await run('unchanged empty', [], 0, 0)
+      await run('acknowledged commit', responseOne, 3, 3, 1)
+      await run('known precommit rollback', responseTwo, 3, 3, 1, true)
+      await run('positive retry', responseTwo, 3, 3, 1)
+      await run('complete empty', [], 2, 1, 1)
+      await run('unchanged empty', [], 0, 0, 0)
     }
   } finally {
     beforeFinal = undefined
