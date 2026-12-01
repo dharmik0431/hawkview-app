@@ -172,8 +172,18 @@ export function materializeHaw70ReleasedApp(input) {
       DOTENV_CONFIG_PATH: '/dev/null',
       DATABASE_URL: 'postgresql://generate-only:generate-only@127.0.0.1:1/generate_only?schema=public' },
   });
-  require_(generated.status === 0,
-    `old client generation failed: ${(generated.stderr || generated.stdout || '').slice(0, 900)}`);
+  // The generator's own output is RETAINED, so the generation is auditable
+  // rather than author-reported. Anything URL-shaped is redacted first: the
+  // generator is handed a connection string, and an error could echo it.
+  const redact = (text) => String(text ?? '')
+    .replace(/[a-z][a-z0-9+.-]*:\/\/[^\s'"]+/gi, '[redacted-url]');
+  const generation = Object.freeze({
+    command: 'prisma generate --config <appRoot>/prisma.config.ts',
+    status: generated.status, signal: generated.signal ?? null,
+    stdout: redact(generated.stdout).slice(0, 4000),
+    stderr: redact(generated.stderr).slice(0, 4000),
+  });
+  require_(generated.status === 0, `old client generation failed: ${generation.stderr || generation.stdout}`);
   const generatedRoot = join(appRoot, GENERATED_PREFIX.replace(/\/$/, ''));
   const walkGenerated = (directory, prefix = '') => readdirSync(directory, { withFileTypes: true })
     .flatMap((entry) => entry.isDirectory()
@@ -229,7 +239,11 @@ export function materializeHaw70ReleasedApp(input) {
       byteTotal: clientFiles.reduce((total, file) => total + file.bytes, 0),
       files: Object.freeze(clientFiles.map((file) => Object.freeze({ ...file }))),
       absentCandidateNames: Object.freeze(candidateOnly),
-      connected: false,
+      generation,
+      // NOT a measurement of network behaviour: `prisma generate` is an offline
+      // build step and this records only that no connection is part of it. The
+      // enforced, observed denial lives in haw70-network-denial.mjs.
+      connectionNotPartOfGeneration: true,
     }),
     externalPackages: Object.freeze([...externals].sort()),
     nodeModules: realNodeModules,

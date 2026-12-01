@@ -107,7 +107,18 @@ test('the generated client is the OLD one, generated from the released schema', 
   assert.equal(client.tool.package, 'prisma');
   assert.equal(client.tool.version, JSON.parse(readFileSync(
     join(repositoryRoot, 'backend', 'node_modules', 'prisma', 'package.json'), 'utf8')).version);
-  assert.equal(client.connected, false, 'generation is an offline build step, not a connection');
+  // Relabelled deliberately: this field records that no connection is part of
+  // the generation step. It is NOT observed network denial, which the separate
+  // enforced boundary supplies, and the raw generator output is retained so the
+  // generation is auditable rather than author-reported.
+  assert.equal(client.connectionNotPartOfGeneration, true);
+  assert.equal(client.generation.status, 0);
+  assert.equal(client.generation.signal, null);
+  assert.match(client.generation.stdout, /Generated Prisma Client/);
+  // No connection string may survive into the retained output.
+  for (const stream of [client.generation.stdout, client.generation.stderr]) {
+    assert.equal(/postgres(ql)?:\/\//.test(stream), false, 'a URL must be redacted from retained output');
+  }
   assert.ok(client.fileCount > 50, `generated ${client.fileCount} files`);
 
   // Every generated file is on disk with the recorded hash.
