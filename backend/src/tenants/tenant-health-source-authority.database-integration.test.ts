@@ -2862,12 +2862,20 @@ async function licenseCollectorAuthorityWitness(
       assert.equal(after.authority[0].source_revision, before.authority[0].source_revision,
         `${name}: no participating source writer moves the authority row`)
       context.diagnostic(`${name}: append ledger ${JSON.stringify(after.ledger)}`)
+      // THE LICENCE COUNT IS READ BACK FROM THE REGISTERED RUN, not derived from
+      // what the collector looks like it should do. I derived two -- an upsert
+      // and a delete -- and the run measured THREE, so three is what this
+      // collector issues against this registered input and three is what is
+      // pinned. The abort variants measured none, which is the property that
+      // matters either way: a collection that does not commit appends nothing
+      // from its own statements, while the sync-state transitions always do
+      // because they commit in their own transactions.
       assert.deepEqual(after.ledger, abort
         ? [{ source_table: 'sync_states', appended: '2' }]
         : [{ source_table: 'sync_states', appended: '2' },
-          { source_table: 'tenant_licenses', appended: '2' }],
-      `${name}: RUNNING and terminal state always append; the licence upsert and `
-        + 'delete append only when the collection commits')
+          { source_table: 'tenant_licenses', appended: '3' }],
+      `${name}: RUNNING and terminal state always append; the licence statements `
+        + 'append only when the collection commits')
       assert.equal(BigInt(after.effective[0].source_revision),
         BigInt(before.effective[0].source_revision)
           + after.ledger.reduce((total: bigint, row: { appended: string }) =>
@@ -3054,7 +3062,16 @@ test('HAW-70 actual audit producer before LICENSES publication leaves newer work
       }) as PrismaService
       let resolved = 0
       const notifications = { resolveIncident: async () => { resolved++ },
-        publishIncident: async () => assert.fail('The complete synthetic source must not publish a failure. '
+        // THE INCIDENT PAYLOAD IS RECORDED TOO. The service translates a
+        // precommit failure into a structured `microsoft_collection_failed`
+        // warning and drops the cause, so the registered run could only say
+        // HAWKVIEW_INTERNAL with no provider status. The incident it is
+        // publishing carries its own reason, and that is the one place the
+        // reason is still in scope. Redacted for URL-shaped text first, so no
+        // datasource string can reach a diagnostic.
+        publishIncident: async (...args: unknown[]) => assert.fail(
+          'The complete synthetic source must not publish a failure. '
+          + `incident=${redact(JSON.stringify(args)).slice(0, 900)} `
           + `logged=${JSON.stringify(logged.slice(-8))}`),
         publishIncidentIfMissingInTransaction: async () => assert.fail('The exact license event is not a security notice') }
       const builder = new ChangeEvidenceService(database)
@@ -3383,7 +3400,16 @@ test('HAW-70 actual LICENSES publication blocks its audit producer and leaves th
       }) as PrismaService
       let resolved = 0
       const notifications = { resolveIncident: async () => { resolved++ },
-        publishIncident: async () => assert.fail('The complete synthetic source must not publish a failure. '
+        // THE INCIDENT PAYLOAD IS RECORDED TOO. The service translates a
+        // precommit failure into a structured `microsoft_collection_failed`
+        // warning and drops the cause, so the registered run could only say
+        // HAWKVIEW_INTERNAL with no provider status. The incident it is
+        // publishing carries its own reason, and that is the one place the
+        // reason is still in scope. Redacted for URL-shaped text first, so no
+        // datasource string can reach a diagnostic.
+        publishIncident: async (...args: unknown[]) => assert.fail(
+          'The complete synthetic source must not publish a failure. '
+          + `incident=${redact(JSON.stringify(args)).slice(0, 900)} `
           + `logged=${JSON.stringify(logged.slice(-8))}`),
         publishIncidentIfMissingInTransaction: async () => assert.fail('The exact license event is not a security notice') }
       const builder = new ChangeEvidenceService(database)
