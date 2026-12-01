@@ -22,6 +22,7 @@
  */
 
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
@@ -86,184 +87,178 @@ const released = (relative) => import(join(appRoot, 'src', relative));
 /** The armed hold: one operation, one scope, one session. */
 let hold = null;
 const state = {
-  prisma: null, tenants: null, controller: null, sync: null, scheduled: null,
-  server: null, graphPayload: [], graphCalls: [], started: false,
+  app: null, prisma: null, sync: null, identity: null, denial: null,
+  graphPayload: [], graphCalls: [], started: false,
 };
 
-const plain = (value) => JSON.parse(JSON.stringify(value, (_key, inner) =>
-  typeof inner === 'bigint' ? inner.toString() : inner));
+/**
+ * Park ONE identified write, in the application's own client.
+ *
+ * Not "the next transaction": the collector opens several and the sync-state
+ * transitions are not the snapshot transaction. This parks only a transaction
+ * that performed the intended write -- for licences, the released upsert keyed
+ * on `customerTenantId_microsoftSkuId`, not a later broad delete -- records the
+ * database session holding it, and announces that it is parked so the parent
+ * observes the uncommitted state BEFORE it releases.
+ */
+function installHold(prisma) {
+  const real = prisma.$transaction.bind(prisma);
+  prisma.$transaction = (work, options) => {
+    // Array form passes through: it takes a list of promises, not a callback.
+    if (Array.isArray(work)) return real(work, options);
+    return real(async (transaction) => {
+      const touched = [];
+      const watched = new Proxy(transaction, {
+        get(client, field) {
+          if ((field === 'tenantLicense' || field === 'tenantEntraSnapshot') && hold) {
+            return new Proxy(client[field], {
+              get(delegate, operation) {
+                const value = Reflect.get(delegate, operation, delegate);
+                if (typeof value !== 'function') return value;
+                return async (args) => {
+                  const result = await value.call(delegate, args);
+                  const where = args?.where ?? {};
+                  const composite = where.customerTenantId_microsoftSkuId
+                    ?? where.customerTenantId_resourceType;
+                  const customerTenantId = composite?.customerTenantId ?? where.customerTenantId;
+                  const organizationId = where.organizationId ?? args?.create?.organizationId;
+                  const intended = hold.relation === 'tenantLicense'
+                    ? String(operation) === 'upsert' && Boolean(where.customerTenantId_microsoftSkuId)
+                    : String(operation) === 'upsert' || String(operation) === 'updateMany';
+                  if (field === hold.relation && intended
+                    && customerTenantId === hold.customerTenantId
+                    && (organizationId === undefined || organizationId === hold.organizationId)) {
+                    touched.push({ relation: field, operation: String(operation),
+                      key: Object.keys(where).sort().join(',') });
+                  }
+                  return result;
+                };
+              },
+            });
+          }
+          const value = Reflect.get(client, field, client);
+          return typeof value === 'function' ? value.bind(client) : value;
+        },
+      });
+      const result = await work(watched);
+      if (hold && touched.length > 0 && !hold.parked) {
+        const session = await transaction.$queryRawUnsafe('SELECT pg_backend_pid() AS pid');
+        hold.parked = { sessionPid: Number(session[0].pid), touched: [...touched] };
+        hold.announceParked();
+        await hold.promise;
+      }
+      return result;
+    }, options);
+  };
+}
+
+/**
+ * Offline identity material. Real RS256 keys, generated here, served from a
+ * loopback JWKS endpoint so the RELEASED `IdentityTokenVerifier` performs its
+ * actual `createRemoteJWKSet` verification against them. Only the key material
+ * and its transport are fixture-local: the signature check, the `authenticated`
+ * audience, the issuer, the MFA assurance rule, the console-session handling
+ * and the organization resolution are all the application's own.
+ */
+async function identityMaterial() {
+  const { exportJWK, generateKeyPair, SignJWT } = await import('jose');
+  const { publicKey, privateKey } = await generateKeyPair('RS256', { extractable: true });
+  const jwk = { ...(await exportJWK(publicKey)), kid: 'haw70-witness', alg: 'RS256', use: 'sig' };
+  const jwksServer = createServer((request, response) => {
+    if (request.url !== '/auth/v1/.well-known/jwks.json') {
+      response.writeHead(404).end('{}');
+      return;
+    }
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({ keys: [jwk] }));
+  });
+  await new Promise((resolveListen, reject) => {
+    jwksServer.once('error', reject);
+    jwksServer.listen(0, '127.0.0.1', resolveListen);
+  });
+  const jwksPort = jwksServer.address().port;
+  const issuer = `http://127.0.0.1:${jwksPort}/auth/v1`;
+  /** A REAL signed token, with the claims the released guard actually checks. */
+  const mint = async (claims) => new SignJWT({
+    email: claims.email, aal: claims.assuranceLevel ?? 'aal2',
+    session_id: claims.sessionId ?? randomUUID(),
+    amr: [{ method: claims.assuranceLevel === 'aal1' ? 'password' : 'mfa' }],
+    ...claims.extra,
+  })
+    .setProtectedHeader({ alg: 'RS256', kid: 'haw70-witness' })
+    .setSubject(claims.subject)
+    .setIssuer(issuer)
+    .setAudience('authenticated')
+    .setIssuedAt()
+    .setExpirationTime('10m')
+    .sign(privateKey);
+  return { jwksServer, jwksPort, issuer, mint };
+}
 
 async function construct() {
   if (state.started) throw new Error('startup is one-shot');
   state.started = true;
+
+  // 1. Identity material and its endpoint FIRST, because the released
+  //    `IdentityTokenVerifier` reads SUPABASE_URL in its constructor.
+  const identity = await identityMaterial();
+  process.env.SUPABASE_URL = `http://127.0.0.1:${identity.jwksPort}`;
+  state.identity = identity;
+
+  // 2. THE REAL APPLICATION, through the real factory. `bootstrap.ts` is the
+  //    only NestFactory.create call in the codebase and takes a module
+  //    parameter expressly so a test boots through the same factory, options
+  //    and middleware order. So the global IdentityAuthGuard, the pipes and
+  //    the middleware here are the application's own, not a stand-in.
+  const { createHawkviewApp } = await released('bootstrap.js');
+  const { buildHaw70WitnessModule } = await import(join(import.meta.dirname, 'haw70-released-app-module.mjs'));
+  const { Haw70WitnessModule } = await buildHaw70WitnessModule(released, {});
+  const app = await createHawkviewApp(Haw70WitnessModule);
+  await app.listen(0, '127.0.0.1');
+  const apiPort = app.getHttpServer().address().port;
+  state.app = app;
+
+  // 3. The single provider-network seam, applied to the CONTAINER's own
+  //    instance so dependency injection stays real.
+  // THE HOLD WRAPS THE CONTAINER'S OWN CLIENT. Previously it wrapped a client
+  // this driver constructed, which the application never used once DI became
+  // real. Patching the injected instance keeps one client for everything.
   const { PrismaService } = await released('prisma/prisma.service.js');
-  const { TenantsService } = await released('tenants/tenants.service.js');
-  const { TenantsController } = await released('tenants/tenants.controller.js');
+  const prisma = app.get(PrismaService);
+  installHold(prisma);
+  state.prisma = prisma;
+
   const { TenantSyncService } = await released('tenants/tenant-sync.service.js');
-  const { ScheduledSyncController } = await released('tenants/scheduled-sync.controller.js');
-  const { SchedulerTokenVerifier } = await released('tenants/scheduler-token-verifier.service.js');
-  const { ChangeEvidenceService } = await released('changes/change-evidence.service.js');
-
-  const prisma = new PrismaService();
-  await prisma.onModuleInit?.();
-
-  /**
-   * A barrier bound to ONE operation, scope and session.
-   *
-   * Parking "the next transaction" was imprecise: the collector opens several,
-   * and the sync-state transitions are not the snapshot transaction. This parks
-   * only a transaction that actually wrote the armed scope's licence inventory
-   * or snapshot, records the database session that holds it, and announces that
-   * it is parked so the parent can observe the uncommitted state BEFORE it
-   * releases. A release can never precede the parked state.
-   */
-  const barriered = new Proxy(prisma, {
-    get(instance, property) {
-      if (property === '$transaction') {
-        return (work, options) => {
-          // ARRAY FORM PASSES THROUGH. `$transaction([...])` takes a list of
-          // promises, not a callback; wrapping it as a callback silently broke
-          // every batched call the released application makes.
-          if (Array.isArray(work)) return instance.$transaction(work, options);
-          return instance.$transaction(async (transaction) => {
-          const touched = [];
-          const watched = new Proxy(transaction, {
-            get(client, field) {
-              if ((field === 'tenantEntraSnapshot' || field === 'tenantLicense') && hold) {
-                return new Proxy(client[field], {
-                  get(delegate, operation) {
-                    const value = Reflect.get(delegate, operation, delegate);
-                    if (typeof value !== 'function') return value;
-                    return async (args) => {
-                      const result = await value.call(delegate, args);
-                      // THE EXACT INTENDED WRITE, by the key the released
-                      // collector really uses: tenantLicense.upsert keys on
-                      // customerTenantId_microsoftSkuId, and a later broad
-                      // deleteMany is NOT that write and must not stand in for
-                      // it -- so the operation and key shape are both named.
-                      const where = args?.where ?? {};
-                      const composite = where.customerTenantId_microsoftSkuId
-                        ?? where.customerTenantId_resourceType;
-                      const customerTenantId = composite?.customerTenantId ?? where.customerTenantId;
-                      const organizationId = where.organizationId ?? args?.create?.organizationId;
-                      const intended = hold.relation === 'tenantLicense'
-                        ? String(operation) === 'upsert' && Boolean(where.customerTenantId_microsoftSkuId)
-                        : String(operation) === 'upsert' || String(operation) === 'updateMany';
-                      if (field === hold.relation && intended
-                        && customerTenantId === hold.customerTenantId
-                        && (organizationId === undefined || organizationId === hold.organizationId)) {
-                        touched.push({ relation: field, operation: String(operation),
-                          key: Object.keys(where).sort().join(',') });
-                      }
-                      return result;
-                    };
-                  },
-                });
-              }
-              const value = Reflect.get(client, field, client);
-              return typeof value === 'function' ? value.bind(client) : value;
-            },
-          });
-          const result = await work(watched);
-          if (hold && touched.length > 0 && !hold.parked) {
-            const session = await transaction.$queryRawUnsafe('SELECT pg_backend_pid() AS pid');
-            hold.parked = { sessionPid: Number(session[0].pid), touched: [...touched] };
-            hold.announceParked();
-            await hold.promise;
-          }
-          return result;
-          }, options);
-        };
-      }
-      const value = Reflect.get(instance, property, instance);
-      return typeof value === 'function' ? value.bind(instance) : value;
-    },
-  });
-
-  const inert = new Proxy({}, { get: () => async () => undefined });
-  const notifications = { resolveIncident: async () => undefined, publishIncident: async () => undefined };
-  const tenants = new TenantsService(barriered, { getAccessContract: () => ({}) }, notifications);
-  const sync = new TenantSyncService(barriered, inert, inert, notifications, new ChangeEvidenceService(), inert);
+  const sync = app.get(TenantSyncService);
   sync.fetchGraphPage = async (url, token, label) => {
     state.graphCalls.push({ url, token, label });
     if (!url.startsWith('https://graph.microsoft.com/')) throw new Error(`unexpected provider URL: ${url}`);
     return new Response(JSON.stringify({ value: state.graphPayload }), { status: 200 });
   };
-  const controller = new TenantsController(tenants, sync);
-  // THE REAL VERIFIER, reading the fixture secret from this closed environment.
-  // THE REAL ORDER, read from released source: (SchedulerTokenVerifier,
-  // TenantSyncService, IdentityRiskMaintenanceService, AlertIntakeService,
-  // EmailAlertReleaseService?). The previous positional assembly put the sync
-  // service where the verifier belongs, so the first token check called
-  // verify() on the collector and a VALID token could only fail.
-  const schedulerTokenVerifier = new SchedulerTokenVerifier();
-  const identityRiskMaintenance = inert;
-  const alertIntake = inert;
-  const scheduled = new ScheduledSyncController(
-    schedulerTokenVerifier, sync, identityRiskMaintenance, alertIntake);
-  Object.assign(state, { prisma, tenants, controller, sync, scheduled });
+  state.sync = sync;
 
-  // A REAL HTTP SERVER on the one permitted local port, so the API path is an
-  // actual request with an actual Authorization header rather than a direct
-  // method call on a controller.
-  state.server = createServer((request, response) => {
-    const send = (status, body) => {
-      response.writeHead(status, { 'content-type': 'application/json' });
-      response.end(JSON.stringify(body));
-    };
-    const authorization = request.headers.authorization;
-    const match = /^Bearer ([^\s]+)$/.exec(authorization ?? '');
-    if (!match) { send(401, { error: 'a bearer identity is required' }); return; }
-    let identity;
-    try { identity = JSON.parse(Buffer.from(match[1], 'base64url').toString('utf8')); }
-    catch { send(401, { error: 'unreadable identity' }); return; }
-    if (typeof identity?.subject !== 'string' || identity.subject.length === 0) {
-      send(401, { error: 'an identity subject is required' }); return;
-    }
-    if (request.method !== 'GET' || request.url !== '/tenants') { send(404, { error: 'no route' }); return; }
-    // The released controller, reached through a real request.
-    Promise.resolve(state.controller.list({ auth: identity }))
-      .then((body) => send(200, plain(body)))
-      .catch((error) => send(error?.status ?? error?.getStatus?.() ?? 500,
-        { error: error?.name ?? 'error', message: String(error?.message).slice(0, 300) }));
+  // 4. OUTBOUND POLICY DERIVED FROM THE ACTUAL TOPOLOGY, not an assumed count:
+  //    exactly the ports this process really bound, plus the fixture database.
+  const { installHaw70NetworkDenial } = await import(join(import.meta.dirname, 'haw70-network-denial.mjs'));
+  state.denial = installHaw70NetworkDenial({
+    connection: HAW70_REGISTERED_CONNECTION,
+    localHttpPorts: [apiPort, identity.jwksPort],
   });
-  await new Promise((resolve, reject) => {
-    state.server.once('error', reject);
-    state.server.listen(httpPort, '127.0.0.1', resolve);
-  });
-  return { httpPort, target: { candidateCommit: target.candidateCommit, releasedCommit: target.releasedCommit } };
+
+  return {
+    topology: { apiPort, jwksPort: identity.jwksPort, issuer: identity.issuer,
+      routes: { tenants: '/api/tenants', scheduled: '/api/internal/sync/due-tenants' } },
+    target: { candidateCommit: target.candidateCommit, releasedCommit: target.releasedCommit },
+    oldClientFileCount: receipt.generatedClient.fileCount,
+    denialScope: state.denial.scope,
+  };
 }
 
 const operations = {
-  async ready() {
-    const started = await construct();
-    return { ...started, oldClientFileCount: receipt.generatedClient.fileCount,
-      denialScope: denial.scope };
-  },
-  /** The real token-verified scheduled admission path. */
-  async scheduledSync({ authorization, payload }) {
-    state.graphPayload = payload ?? [];
-    const before = state.graphCalls.length;
-    try {
-      const result = await state.scheduled.syncDueTenants({ headers: { authorization } });
-      return { admitted: true, result: plain(result), graphCalls: state.graphCalls.slice(before) };
-    } catch (error) {
-      return { admitted: false, error: error?.name ?? 'error',
-        status: error?.status ?? error?.getStatus?.() ?? null,
-        message: String(error?.message).slice(0, 300) };
-    }
-  },
-  /** A real old source write through the released collector. */
-  async syncLicenses({ tenant, payload }) {
-    state.graphPayload = payload ?? [];
-    const before = state.graphCalls.length;
-    try {
-      await state.sync.syncLicenses(tenant, 'synthetic-token');
-      return { committed: true, graphCalls: state.graphCalls.slice(before) };
-    } catch (error) {
-      return { committed: false, error: error?.name ?? 'error',
-        message: String(error?.message).slice(0, 300) };
-    }
+  async ready() { return construct(); },
+  /** A real signed token for the real guard; the parent never fabricates auth. */
+  async mintIdentity({ subject, email, assuranceLevel, sessionId }) {
+    return { token: await state.identity.mint({ subject, email, assuranceLevel, sessionId }) };
   },
   /** Arm a hold on ONE relation and scope. */
   async armHold({ relation, organizationId, customerTenantId }) {
@@ -303,31 +298,49 @@ const operations = {
     else settle.resolve();
     return { outcome: outcome === 'rollback' ? 'rollback' : 'commit' };
   },
-  async outboundAttempts() { return { attempts: denial.attempts(), denied: denial.denied() }; },
+  async outboundAttempts() {
+    return { attempts: state.denial.attempts(), denied: state.denial.denied() };
+  },
   /** Bounded cleanup, safe to call after any failure. */
   /**
    * Bounded drain that cannot report success on failure. Suppressing the Prisma
    * disconnect left a live pool behind while answering `shutdown: true`.
    */
+  /**
+   * Bounded drain for the whole application, which cannot report success on
+   * failure. Each stage has its own bound and its own recorded problem, and a
+   * still-parked transaction at shutdown is itself a problem rather than
+   * something to clear quietly.
+   */
   async shutdown() {
     const problems = [];
+    const bounded = async (label, action, ms) => {
+      let timer;
+      try {
+        await Promise.race([
+          action(),
+          new Promise((_resolve, reject) => { timer = setTimeout(() => reject(new Error('timeout')), ms); }),
+        ]);
+      } catch (error) {
+        problems.push(`${label}: ${String(error?.message ?? error).slice(0, 180)}`);
+      } finally { clearTimeout(timer); }
+    };
     if (hold) {
       const settle = hold.settle; hold = null;
       settle.reject(new Error('HAW70_SHUTDOWN'));
       problems.push('a held transaction was still parked at shutdown');
     }
-    if (state.server) {
-      await new Promise((resolveClose) => {
-        const timer = setTimeout(() => {
-          problems.push('the HTTP server did not close within its bound'); resolveClose();
-        }, 15_000);
-        state.server.close(() => { clearTimeout(timer); resolveClose(); });
-      });
+    if (state.app) await bounded('nest close', () => state.app.close(), 30_000);
+    if (state.identity?.jwksServer) {
+      await bounded('jwks close', () => new Promise((resolveClose, reject) =>
+        state.identity.jwksServer.close((error) => error ? reject(error) : resolveClose())), 15_000);
     }
-    try {
-      await state.prisma?.onModuleDestroy?.();
-    } catch (error) {
-      problems.push(`prisma disconnect failed: ${String(error?.message).slice(0, 200)}`);
+    // The pool is drained explicitly and its failure is REPORTED, not
+    // swallowed: a suppressed disconnect left a live client behind while this
+    // answered success.
+    if (state.prisma) {
+      await bounded('prisma disconnect', () => state.prisma.onModuleDestroy?.()
+        ?? state.prisma.$disconnect?.(), 20_000);
     }
     if (problems.length > 0) throw new Error(`HAW70_SHUTDOWN_INCOMPLETE: ${problems.join('; ')}`);
     return { shutdown: true, drained: true };

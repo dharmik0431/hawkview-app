@@ -35,12 +35,15 @@ const HTTP_PORT = Number(process.env.HAW70_WITNESS_HTTP_PORT ?? 38080)
 const SCRATCH = process.env.HAW70_WITNESS_SCRATCH ?? '/tmp'
 const repositoryRoot = resolve(import.meta.dirname, '..', '..', '..')
 
+// The closure must reach the REAL factory and the REAL module graph, because
+// the harness boots `createHawkviewApp` -- the only NestFactory.create call in
+// the codebase, whose module parameter exists so a test boots through the same
+// factory, options and middleware order.
 const ENTRY_POINTS = [
-  'backend/src/tenants/tenants.service.ts',
-  'backend/src/tenants/tenants.controller.ts',
-  'backend/src/tenants/tenant-sync.service.ts',
-  'backend/src/tenants/scheduled-sync.controller.ts',
-  'backend/src/tenants/scheduler-token-verifier.service.ts',
+  'backend/src/bootstrap.ts',
+  'backend/src/auth/auth.module.ts',
+  'backend/src/prisma/prisma.module.ts',
+  'backend/src/tenants/tenants.module.ts',
 ]
 
 /** One line-protocol conversation with the released application. */

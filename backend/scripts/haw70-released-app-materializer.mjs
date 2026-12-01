@@ -76,6 +76,10 @@ export function materializeHaw70ReleasedApp(input) {
   for (const entry of entryPoints) {
     require_(typeof entry === 'string' && entry.startsWith('backend/src/') && entry.endsWith('.ts'),
       `entry point must be a backend/src TypeScript path: ${entry}`);
+    // `bootstrap.ts` is the only NestFactory.create call in the codebase and is
+    // written to accept a module parameter so a test boots through the SAME
+    // factory, options and middleware order. A harness that reaches the real
+    // guard chain must therefore materialize it.
     require_(!entry.includes('..'), 'no traversal component in an entry point');
   }
 
