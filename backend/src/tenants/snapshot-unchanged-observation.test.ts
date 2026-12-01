@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { TenantSyncService, authoritativeSnapshot, type SnapshotCollectionResult } from './tenant-sync.service.js'
 import { TenantVisitLeaseLostError } from './tenant-visit-lease-error.js'
+import { validatedLicenseRows } from './license-validation.js'
 
 const tenant = { id: 'tenant-haw89', organizationId: 'organization-haw89' }
 const owner = {
@@ -600,4 +601,96 @@ test('a document whose key characters exceed the comparison budget is written in
     'budget exhaustion keeps the existing write')
   assert.equal(fake.of('tenantEntraSnapshot.upsert').length, 1)
   assert.equal(fake.committed(), true, 'and never fails the collection')
+})
+
+test('a replayed licence inventory keeps the full write, and only an empty one is observed', async () => {
+  // THE BRIDGE THE DISPOSABLE-DATABASE LICENCE WITNESS RESTS ON.
+  //
+  // "A number anywhere keeps the full write" is already established above, for
+  // a document that happens to carry one. What makes EVERY non-empty licence
+  // collection a full write is stronger and is not asserted anywhere yet:
+  // `validatedLicenseRows` always emits numbers -- `consumedUnits` and the four
+  // `prepaidUnits` counts, each through `units()`, which returns a number even
+  // for an absent input. So no licence row can ever be decidable, however
+  // faithfully it is replayed, and the empty inventory is the only licence
+  // document that can take the observation path.
+  //
+  // That is what lets the licence witness name a branch per scenario: `upsert`
+  // for every non-empty response, including one it replays unchanged and whose
+  // registered projection therefore appends nothing, and `observation` only for
+  // the two empty replays.
+  const graph = [{
+    skuId: 'sku-a', skuPartNumber: 'PART_A', consumedUnits: 2, capabilityStatus: 'Enabled',
+    prepaidUnits: { enabled: 5, warning: 0, suspended: 0, lockedOut: 0 },
+    servicePlans: [{
+      servicePlanId: 'plan-a', servicePlanName: 'PLAN_A',
+      provisioningStatus: 'Success', appliesTo: 'User',
+    }],
+  }]
+  // The two sides are the same document: the normalizer is deterministic, so
+  // the full write below cannot be blamed on a difference between them.
+  assert.deepEqual(validatedLicenseRows(graph), validatedLicenseRows(graph))
+
+  const replay = harness({ stored: storedRow(validatedLicenseRows(graph)) })
+  await replay.save(tenant, 'LICENSES', supported(validatedLicenseRows(graph)))
+  assert.deepEqual(replay.of('tenantEntraSnapshot.updateMany'), [],
+    'a licence row always carries counts, so an identical replay is still undecidable')
+  assert.equal(replay.of('tenantEntraSnapshot.upsert').length, 1)
+  assert.equal(replay.committed(), true)
+
+  // AND THE FULL WRITE'S REQUEST SHAPE, which is what the licence witness's own
+  // transaction proxy matches a baseline operation on. If the real `where` or
+  // `create` were shaped differently, that fixture would recognise no scoped
+  // baseline operation at all and would fail on its own predicate rather than
+  // on anything the collector did -- a failure that reads exactly like a
+  // skipped baseline. Pinned here, where it runs without a database.
+  const write = replay.of('tenantEntraSnapshot.upsert')[0]!.args[0] as {
+    where: { customerTenantId_resourceType: Record<string, unknown> }
+    create: Record<string, unknown>
+    update: Record<string, unknown>
+  }
+  assert.deepEqual(Object.keys(write.where), ['customerTenantId_resourceType'])
+  assert.deepEqual(Object.keys(write.where.customerTenantId_resourceType).sort(),
+    ['customerTenantId', 'resourceType'])
+  assert.equal(write.where.customerTenantId_resourceType.customerTenantId, tenant.id)
+  assert.equal(write.where.customerTenantId_resourceType.resourceType, 'LICENSES')
+  assert.equal('payload' in write.create, true)
+  assert.equal('payload' in write.update, true)
+  assert.equal(write.create.organizationId, tenant.organizationId)
+  assert.equal(write.create.customerTenantId, tenant.id)
+  assert.ok(write.update.observedAt instanceof Date)
+
+  // THE CONTROL. The same replay with every count written as text IS decidable,
+  // so the full write above is caused by the counts and not by the row shape,
+  // the nesting or the service-plan array -- which a uniformly conservative
+  // comparison would also have produced.
+  const asText = (rows: unknown[]) => JSON.parse(JSON.stringify(rows,
+    (_key, value) => (typeof value === 'number' ? String(value) : value)))
+  const textual = harness({ stored: storedRow(asText(validatedLicenseRows(graph))) })
+  await textual.save(tenant, 'LICENSES', supported(asText(validatedLicenseRows(graph))))
+  assert.deepEqual(textual.of('tenantEntraSnapshot.upsert'), [],
+    'with no number left, the identical licence document is omitted')
+  assert.equal(textual.of('tenantEntraSnapshot.updateMany').length, 1)
+
+  // AND THE EMPTY INVENTORY, which is the branch the witness calls
+  // `observation`: no row to upsert, no count to decide, one scoped
+  // observation carrying nothing but its timestamp.
+  const empty = harness({ stored: storedRow([]) })
+  await empty.save(tenant, 'LICENSES', supported([]))
+  assert.deepEqual(empty.of('tenantEntraSnapshot.upsert'), [])
+  const observations = empty.of('tenantEntraSnapshot.updateMany')
+  assert.equal(observations.length, 1)
+  const request = observations[0]!.args[0] as { where: Record<string, unknown>; data: Record<string, unknown> }
+  assert.deepEqual(Object.keys(request.data), ['observedAt'])
+  assert.deepEqual(Object.keys(request.where).sort(),
+    ['customerTenantId', 'id', 'organizationId', 'resourceType'])
+  assert.equal(request.where.resourceType, 'LICENSES')
+  assert.equal(request.where.organizationId, tenant.organizationId)
+  assert.equal(request.where.customerTenantId, tenant.id)
+  // The exact row the transaction read, which is the identity the witness pins
+  // its observation against.
+  assert.equal(request.where.id, empty.rowId())
+  assert.ok(request.data.observedAt instanceof Date)
+  assert.deepEqual(documentKeys(request), [])
+  assert.equal(empty.committed(), true)
 })

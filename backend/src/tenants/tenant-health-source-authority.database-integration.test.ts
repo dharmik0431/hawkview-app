@@ -2539,24 +2539,118 @@ async function licenseCollectorAuthorityWitness(
       servicePlans: row.service_plans === null ? null : JSON.parse(row.service_plans),
     })).sort((left, right) => left.skuId.localeCompare(right.skuId))
     let inventoryTransactionError: unknown
+    // The KINDS of baseline operation a committed collection completed, so the
+    // scenario's own expectation can be checked against what actually ran.
+    let observedBaselineOperations: ('upsert' | 'observation')[] | undefined
+    // The KINDS of scoped baseline operation a collection ENTERED, recorded
+    // before the pre-final observer runs so that a precommit abort -- which
+    // throws before the operation itself executes -- still names the branch the
+    // real collector chose. An empty list therefore means no scoped baseline
+    // operation was performed at all, which is a different failure from
+    // performing the wrong one.
+    let attemptedBaselineOperations: ('upsert' | 'observation')[] = []
+    // The snapshot row this scenario read before the collection, so the
+    // observation path can be pinned to that exact row rather than to any id.
+    let expectedSnapshotRowId: string | undefined
     const serviceDb = new Proxy(prisma, {
       get(target, property) {
         if (property === '$transaction') return (work: (transaction: any) => Promise<unknown>, options?: unknown) => {
           assert.equal(typeof work, 'function', 'Collector witness requires callback-form transactions')
+          // PER OUTER `$transaction` CALL, not per collection. `syncLicenses`
+          // opens its two sync-state transitions through this same proxy and the
+          // terminal one commits AFTER the snapshot transaction, so a committed
+          // outcome recorded unconditionally at the end of every transaction
+          // would be overwritten by that later, empty one.
+          const baselineOperations: ('upsert' | 'observation')[] = []
           return target.$transaction(async transaction => {
             let baselineWrites = 0
             let receiptCalls = 0
+            // THE REAL `saveSnapshot` HAS TWO LEGITIMATE BASELINE OPERATIONS,
+            // and this fixture used to observe only one of them.
+            //
+            // `tenant-sync.service.ts` writes the full snapshot through `upsert`
+            // when the document is absent, changed or undecidable, and records
+            // an identical document through an exact-row `updateMany` that
+            // carries ONLY `observedAt` -- released behaviour that avoids
+            // retransmitting the payload. An empty array takes that second
+            // path, so `unchanged empty` never reached the pre-final observer
+            // and never incremented the baseline counter: the registered run
+            // measured zero boundary hits in 313 and 314, and in 315 the
+            // receipt wrapper's own "baseline before receipt" guard rejected
+            // zero before the receipt delegate ran, which the service then
+            // translated into a BadGateway.
+            //
+            // So both operations are modelled, each only for the exact LICENSES
+            // row of the intended scope, and the KIND of each completed
+            // operation is recorded -- so a wrong branch, a double write, a
+            // wrong scope or a skipped baseline cannot satisfy the boundary by
+            // accident. Zero licence appends is NOT used as a synonym for the
+            // observation branch: numeric SKU documents fall back
+            // conservatively to the full write, so each scenario names its own
+            // expected operation.
             return work(new Proxy(transaction, {
               get(client, field) {
                 if (field === 'tenantEntraSnapshot') return new Proxy(client.tenantEntraSnapshot, {
                   get(delegate, operation) {
                     if (operation === 'upsert') return async (args: any) => {
-                      if (args.where?.customerTenantId_resourceType?.resourceType === 'LICENSES' && beforeFinal) {
-                        await beforeFinal(client)
+                      // Only the exact LICENSES row of the intended scope is
+                      // this fixture's baseline, for the full write exactly as
+                      // for the observation.
+                      const mine = args.where?.customerTenantId_resourceType?.resourceType === 'LICENSES'
+                        && args.where?.customerTenantId_resourceType?.customerTenantId === scope.tenantId
+                      if (mine) {
+                        // The full write is the branch that CARRIES the
+                        // document, on its insert and its update side alike --
+                        // which is what distinguishes it from the observation,
+                        // checked here rather than inferred from a counter.
+                        assert.equal('payload' in args.create, true,
+                          'the full write creates the document it stores')
+                        assert.equal('payload' in args.update, true,
+                          'the full write re-sends the document it stores')
+                        assert.ok(args.update.observedAt instanceof Date)
+                        assert.equal(args.create.organizationId, scope.organizationId)
+                        assert.equal(args.create.customerTenantId, scope.tenantId)
+                        attemptedBaselineOperations.push('upsert')
+                        if (beforeFinal) await beforeFinal(client)
                       }
                       const result = await delegate.upsert(args)
-                      if (args.where?.customerTenantId_resourceType?.resourceType === 'LICENSES' &&
-                          args.where.customerTenantId_resourceType.customerTenantId === scope.tenantId) baselineWrites++
+                      if (mine) {
+                        baselineWrites++
+                        baselineOperations.push('upsert')
+                      }
+                      return result
+                    }
+                    if (operation === 'updateMany') return async (args: any) => {
+                      // Only the exact LICENSES row of the intended scope is
+                      // treated as this fixture's baseline observation.
+                      const mine = args.where?.resourceType === 'LICENSES'
+                        && args.where?.organizationId === scope.organizationId
+                        && args.where?.customerTenantId === scope.tenantId
+                      if (mine) {
+                        // The exact filter, and data that carries the
+                        // observation and nothing else: no payload in either.
+                        // Checked BEFORE the observer runs, so an aborting
+                        // scenario still pins the request it would have issued.
+                        assert.deepEqual(Object.keys(args.where).sort(),
+                          ['customerTenantId', 'id', 'organizationId', 'resourceType'],
+                          'the observation must be scoped to the exact row it read')
+                        assert.equal(args.where.id, expectedSnapshotRowId,
+                          'the observation must target exactly the row this fixture read')
+                        assert.deepEqual(Object.keys(args.data), ['observedAt'],
+                          'the observation carries only observedAt')
+                        assert.ok(args.data.observedAt instanceof Date)
+                        assert.equal('payload' in args.data, false)
+                        assert.equal('payload' in args.where, false)
+                        attemptedBaselineOperations.push('observation')
+                        if (beforeFinal) await beforeFinal(client)
+                      }
+                      const result = await delegate.updateMany(args)
+                      if (mine) {
+                        assert.equal(result.count, 1,
+                          'the observation must match exactly the one row it read')
+                        baselineWrites++
+                        baselineOperations.push('observation')
+                      }
                       return result
                     }
                     const value = Reflect.get(delegate, operation, delegate)
@@ -2574,7 +2668,11 @@ async function licenseCollectorAuthorityWitness(
                           completedRevision: { lt: hook.revision },
                         }, 'The actual receipt delegate must match the exact fixture request')
                         assert.equal(args.data.completedRevision, hook.revision)
-                        assert.equal(baselineWrites, 1, 'The real baseline upsert must finish before the receipt')
+                        assert.equal(baselineWrites, 1,
+                          'exactly one real baseline operation -- full write or observation -- '
+                          + 'must finish before the receipt')
+                        assert.equal(baselineOperations.length, 1,
+                          `one completed baseline operation, saw ${baselineOperations.join(',')}`)
                         assert.equal(++receiptCalls, 1, 'Only one actual receipt update is expected')
                         const result = await delegate.updateMany(args)
                         await hook.observe(client, result.count)
@@ -2588,9 +2686,13 @@ async function licenseCollectorAuthorityWitness(
                 const value = Reflect.get(client, field, client)
                 return typeof value === 'function' ? value.bind(client) : value
               },
-            }))
+            })).then(result => {
+              if (baselineOperations.length > 0) observedBaselineOperations = [...baselineOperations]
+              return result
+            })
           }, options as any).catch(error => {
             inventoryTransactionError = error
+            if (baselineOperations.length > 0) observedBaselineOperations = undefined
             throw error
           })
         }
@@ -2727,33 +2829,40 @@ async function licenseCollectorAuthorityWitness(
      * sync-state transitions survive.
      */
     /**
-     * `expectedBoundaryHits` is whether this scenario reaches the collector's
-     * precommit boundary at all.
+     * `expectedBaselineOperation` is WHICH of `saveSnapshot`'s two real
+     * completion operations this scenario performs.
      *
-     * The boundary is the real `saveSnapshot`, so it is reached exactly when
-     * the collection PERSISTS a baseline. A response that differs from the
-     * stored baseline persists one, and so does a non-empty response that is
-     * identical to it, because the baseline is upserted with a new
-     * `observed_at` -- which is why replaying an identical response reaches the
-     * boundary once while appending no licence rows at all, its registered
-     * columns being unchanged. An EMPTY response over an already-empty
-     * inventory persists nothing: there is no row to upsert and none to
-     * delete, so the boundary is never reached.
+     * Every collection that reaches the boundary performs exactly one scoped
+     * write, but not always the same one. Where the stored document is absent,
+     * changed or undecidable the collector upserts the row, payload and
+     * `observed_at` together. Where `identicalSnapshotDocument` PROVES the
+     * document unchanged it keeps the released no-op optimisation and issues an
+     * exact-row, `observed_at`-only `updateMany` instead: one row, no payload,
+     * in either the data or the filter. So the boundary is reached exactly once
+     * either way and `boundaryHits` is invariably one -- the earlier zero was
+     * this fixture observing only the first operation, not the collector
+     * skipping the boundary.
      *
-     * The registered run measured exactly that: every scenario reached it once
-     * until `unchanged empty`, which reached it zero times, and the assertion
-     * that it is always reached once was stale rather than the collector being
-     * wrong. Each scenario therefore names its own expectation, and an abort
-     * scenario must expect the boundary, because the injection lives inside
-     * the hook and could not otherwise fire.
+     * WHICH branch is not derivable from the licence count. A zero licence
+     * delta does not imply an identical document -- `current request after
+     * stale selection` replays a document the invalidator's registered
+     * projection finds unchanged, so it appends nothing, yet it still takes the
+     * full write because `identicalSnapshotDocument` answers false for any
+     * document containing a number anywhere, and every licence row carries
+     * unit counts. Only the EMPTY document is decidably identical here. Hence
+     * `observation` for the two empty replays and `upsert` everywhere else,
+     * each scenario naming its own branch rather than inheriting one.
      */
     const run = async (name: string, graphRows: unknown[], expectedNewEvents: number,
-      expectedLicenseAppends: number, expectedBoundaryHits: 0 | 1, abort = false,
-      audit?: { revision: bigint; count: 0 | 1 }) => {
-      assert.ok(!abort || expectedBoundaryHits === 1,
-        `${name}: an injected abort fires inside the boundary, so it must be reached`)
+      expectedLicenseAppends: number, expectedBaselineOperation: 'upsert' | 'observation',
+      abort = false, audit?: { revision: bigint; count: 0 | 1 }) => {
       assert.equal(Boolean(audit), auditReceipt)
+      // Nothing a previous scenario recorded may satisfy this one's oracle.
+      attemptedBaselineOperations = []
+      observedBaselineOperations = undefined
       const before = await readObserver()
+      assert.equal(before.snapshot.length, 1, `${name}: the fixture holds exactly one baseline row`)
+      expectedSnapshotRowId = before.snapshot[0].id
       const normalized = validatedLicenseRows(graphRows)
       const expected = evidenceBuilder.buildSnapshotDifferenceEvidence({
         tenant: { id: scope.tenantId, organizationId: scope.organizationId },
@@ -2841,6 +2950,16 @@ async function licenseCollectorAuthorityWitness(
         if (audit) {
           assert.deepEqual(JSON.parse(inside.snapshot[0].payload), normalized,
             `${name}: the real baseline is already written at this later boundary`)
+          // AND IT IS THE SAME ROW, FRESHLY OBSERVED. On the observation path
+          // the payload is unchanged by construction, so the only evidence that
+          // the completion operation ran at all is that it moved `observed_at`
+          // on exactly the row this transaction read.
+          assert.equal(inside.snapshot[0].id, before.snapshot[0].id,
+            `${name}: the baseline row is observed, never replaced`)
+          assert.ok(new Date(inside.snapshot[0].observed_at).getTime()
+            > new Date(before.snapshot[0].observed_at).getTime(),
+          `${name}: the completion operation advanced observed_at from `
+            + `${before.snapshot[0].observed_at} to ${inside.snapshot[0].observed_at}`)
           if (audit.count === 1) {
             assert.equal(inside.receipt.length, 1)
             assert.equal(inside.receipt[0].completed_revision, audit.revision.toString())
@@ -2862,7 +2981,9 @@ async function licenseCollectorAuthorityWitness(
           receiptAtBoundary = inside.receipt
           assert.deepEqual(await readControlReceipts(), controlReceiptsBefore)
         } else {
-          assert.deepEqual(inside.snapshot, before.snapshot, `${name}: held before final baseline upsert`)
+          assert.deepEqual(inside.snapshot, before.snapshot,
+            `${name}: held before either final baseline operation, so neither the stored `
+              + 'document nor its observation has moved yet')
         }
         assert.deepEqual(inside.events.map((row: any) => row.source_event_id), expectedEventIds)
         assert.deepEqual(businessRows(inside.inventory),
@@ -2929,9 +3050,18 @@ async function licenseCollectorAuthorityWitness(
           }
         }
       } finally { beforeFinal = undefined; afterReceipt = undefined }
-      assert.equal(boundaryHits, expectedBoundaryHits,
-        `${name}: actual saveSnapshot reached the intended boundary exactly `
-          + `${expectedBoundaryHits} time(s)`)
+      assert.equal(boundaryHits, 1,
+        `${name}: the actual saveSnapshot reaches the precommit boundary exactly once, `
+          + 'whichever of its two completion operations it performs')
+      // THE BRANCH, NOT THE COUNT. An empty list rejects a skipped baseline or
+      // one written outside the intended scope; two entries reject a double
+      // write; a different kind rejects the wrong branch. An adjusted hit count
+      // cannot tell any of those apart from a correct run.
+      assert.deepEqual(attemptedBaselineOperations, [expectedBaselineOperation],
+        `${name}: exactly one scoped baseline operation of the named kind was entered, saw `
+          + `[${attemptedBaselineOperations.join(',')}]`)
+      assert.deepEqual(observedBaselineOperations, abort ? undefined : [expectedBaselineOperation],
+        `${name}: the completed baseline operation survives exactly when its transaction commits`)
       assert.equal(injected, abort, `${name}: only the intended precommit boundary caused failure`)
       assert.equal(inventoryTransactionError, abort ? injectedError : undefined,
         `${name}: Prisma must preserve the known precommit cause before the wrapper translates it`)
@@ -2940,18 +3070,13 @@ async function licenseCollectorAuthorityWitness(
       assert.deepEqual(await readObserver(sibling.tenantId), siblingBefore)
       assert.deepEqual(await f.authority(f.observer, 2), outsideAuthorityBefore)
       if (audit) {
-        if (expectedBoundaryHits === 0) {
-          // The boundary was never reached, so there is no in-boundary receipt
-          // to share an outcome with, and nothing may have changed.
-          assert.equal(receiptAtBoundary, undefined,
-            `${name}: a collection that persists nothing captures no receipt`)
-          assert.deepEqual(after.receipt, before.receipt,
-            `${name}: nor may it move the receipt`)
-        } else {
-          assert.ok(receiptAtBoundary)
-          assert.deepEqual(after.receipt, abort ? before.receipt : receiptAtBoundary,
-            `${name}: receipt and source publication share the transaction outcome`)
-        }
+        // EVERY scenario completes a baseline operation, so every receipt
+        // scenario reaches the in-boundary capture. The branch that excused an
+        // absent capture existed only because the observation path was
+        // invisible to this fixture.
+        assert.ok(receiptAtBoundary)
+        assert.deepEqual(after.receipt, abort ? before.receipt : receiptAtBoundary,
+          `${name}: receipt and source publication share the transaction outcome`)
         assert.deepEqual(await readControlReceipts(), controlReceiptsBefore)
       }
       // THE ROW DOES NOT MOVE; THE FOLD DOES, BY EXACTLY WHAT THE LEDGER NAMES.
@@ -3006,6 +3131,15 @@ async function licenseCollectorAuthorityWitness(
           [...normalized].sort((left, right) => left.skuId.localeCompare(right.skuId)))
         assert.ok(after.inventory.every((row: any) => Number.isFinite(new Date(row.last_seen_at).getTime())))
         assert.deepEqual(JSON.parse(after.snapshot[0].payload), normalized)
+        assert.equal(after.snapshot[0].id, before.snapshot[0].id,
+          `${name}: the committed baseline is the same row, not a replacement`)
+        const observedBefore = new Date(before.snapshot[0].observed_at).getTime()
+        const observedAfter = new Date(after.snapshot[0].observed_at).getTime()
+        assert.ok(Number.isFinite(observedBefore) && Number.isFinite(observedAfter),
+          `${name}: both baseline observation timestamps must be readable`)
+        assert.ok(observedAfter > observedBefore,
+          `${name}: the committed baseline operation advanced observed_at from `
+            + `${before.snapshot[0].observed_at} to ${after.snapshot[0].observed_at}`)
         assert.deepEqual(after.events.map((row: any) => row.source_event_id), expectedEventIds)
         assert.equal(after.state[0].status, 'SUCCEEDED')
         assert.ok(after.state[0].last_successful_at)
@@ -3018,29 +3152,44 @@ async function licenseCollectorAuthorityWitness(
           WHERE organization_id = $1::uuid AND customer_tenant_id = $2::uuid AND resource_type = 'LICENSES'`,
         [scope.organizationId, scope.tenantId, revision.toString()])).rowCount, 1)
       // Fixture-only revision setup is not a competing real audit producer.
-      await run('matching audit receipt', responseOne, 3, 3, 1, false, { revision: 2n, count: 1 })
+      await run('matching audit receipt', responseOne, 3, 3, 'upsert', false, { revision: 2n, count: 1 })
       await request(3n)
-      await run('known post-receipt precommit rollback', responseTwo, 3, 3, 1, true, { revision: 3n, count: 1 })
-      await run('positive receipt retry', responseTwo, 3, 3, 1, false, { revision: 3n, count: 1 })
+      await run('known post-receipt precommit rollback', responseTwo, 3, 3, 'upsert', true, { revision: 3n, count: 1 })
+      await run('positive receipt retry', responseTwo, 3, 3, 'upsert', false, { revision: 3n, count: 1 })
       await request(4n)
-      await run('stale selected request', responseOne, 3, 3, 1, false, { revision: 3n, count: 0 })
+      await run('stale selected request', responseOne, 3, 3, 'upsert', false, { revision: 3n, count: 0 })
       assert.deepEqual((await readObserver()).receipt.map(row => [row.requested_revision, row.completed_revision]), [['4', '3']])
-      await run('current request after stale selection', responseOne, 0, 0, 1, false, { revision: 4n, count: 1 })
-      await run('already completed request', responseTwo, 3, 3, 1, false, { revision: 4n, count: 0 })
+      await run('current request after stale selection', responseOne, 0, 0, 'upsert', false, { revision: 4n, count: 1 })
+      await run('already completed request', responseTwo, 3, 3, 'upsert', false, { revision: 4n, count: 0 })
       await request(5n)
-      await run('complete empty receipt', [], 2, 1, 1, false, { revision: 5n, count: 1 })
+      await run('complete empty receipt', [], 2, 1, 'upsert', false, { revision: 5n, count: 1 })
       await request(6n)
-      await run('unchanged empty receipt', [], 0, 0, 0, false, { revision: 6n, count: 1 })
+      await run('unchanged empty receipt', [], 0, 0, 'observation', false, { revision: 6n, count: 1 })
+      await request(7n)
+      // THE OBSERVATION PATH, ROLLED BACK AFTER ITS RECEIPT. The full write
+      // already had this pair; the branch that actually failed the registered
+      // run had neither, so an adjusted hit count would have left the receipt
+      // ordering, the rollback and the retry of this branch unexercised.
+      await run('unchanged empty post-receipt rollback', [], 0, 0, 'observation', true,
+        { revision: 7n, count: 1 })
+      await run('unchanged empty positive receipt retry', [], 0, 0, 'observation', false,
+        { revision: 7n, count: 1 })
       assert.equal((await f.writer.query(`DELETE FROM tenant_audit_reconciliation_work
         WHERE organization_id = $1::uuid AND customer_tenant_id = $2::uuid AND resource_type = 'LICENSES'`,
       [scope.organizationId, scope.tenantId])).rowCount, 1)
-      await run('missing exact request', responseOne, 2, 2, 1, false, { revision: 6n, count: 0 })
+      await run('missing exact request', responseOne, 2, 2, 'upsert', false, { revision: 6n, count: 0 })
     } else {
-      await run('acknowledged commit', responseOne, 3, 3, 1)
-      await run('known precommit rollback', responseTwo, 3, 3, 1, true)
-      await run('positive retry', responseTwo, 3, 3, 1)
-      await run('complete empty', [], 2, 1, 1)
-      await run('unchanged empty', [], 0, 0, 0)
+      await run('acknowledged commit', responseOne, 3, 3, 'upsert')
+      await run('known precommit rollback', responseTwo, 3, 3, 'upsert', true)
+      await run('positive retry', responseTwo, 3, 3, 'upsert')
+      await run('complete empty', [], 2, 1, 'upsert')
+      await run('unchanged empty', [], 0, 0, 'observation')
+      // AND PRECOMMIT, where the observer throws before the observation itself
+      // runs: the branch is still named, no baseline operation completes, and
+      // the retry that follows proves the path recovers rather than having been
+      // left in a state only a full write could leave.
+      await run('unchanged empty precommit rollback', [], 0, 0, 'observation', true)
+      await run('unchanged empty positive retry', [], 0, 0, 'observation')
     }
   } finally {
     beforeFinal = undefined
