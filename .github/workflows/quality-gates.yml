@@ -388,6 +388,89 @@ jobs:
       - run: npm run build
       - name: Backend standalone script tests
         run: node --test scripts/*.test.mjs
+      # -----------------------------------------------------------------------
+      # HAW-70 MIXED-VERSION WITNESS, under kernel-enforced egress restriction.
+      #
+      # Process-level transport substitution cannot be the boundary, and that is
+      # measured rather than assumed: an ESM named import of a builtin function
+      # is a snapshot binding, so reassigning the module object never reaches it,
+      # and a grandchild process is outside the process entirely. So the witness
+      # runs as its OWN uid and the kernel refuses that uid's non-loopback
+      # egress. Restricting by owner, rather than the whole job, is deliberate:
+      # the runner keeps its control-plane and artifact-upload access, which a
+      # job-wide rule would break.
+      #
+      # The marker the witness guard requires is set ONLY after enforcement is
+      # verified from inside that uid, so it can never be a bare claim.
+      # -----------------------------------------------------------------------
+      - name: Restrict the HAW-70 witness process tree to its fixture database
+        id: haw70-egress
+        if: github.event_name == 'workflow_dispatch' && inputs.migration_profile != 'haw70-upgrade'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo useradd --system --no-create-home --shell /usr/sbin/nologin haw70witness
+          witness_uid="$(id -u haw70witness)"
+          echo "witness uid: ${witness_uid}"
+          for command in iptables ip6tables; do
+            sudo "${command}" -A OUTPUT -m owner --uid-owner "${witness_uid}" -o lo -j ACCEPT
+            sudo "${command}" -A OUTPUT -m owner --uid-owner "${witness_uid}" -j REJECT
+          done
+          # VERIFY, from inside the restricted uid, that the kernel really
+          # refuses. A rule that failed to install must fail the step here
+          # rather than let the witness run unprotected.
+          outbound_denied=0
+          sudo -u haw70witness timeout 10 bash -c \
+            'exec 3<>/dev/tcp/93.184.216.34/443' 2>/dev/null || outbound_denied=1
+          test "${outbound_denied}" -eq 1
+          loopback_allowed=0
+          sudo -u haw70witness timeout 10 bash -c \
+            'exec 3<>/dev/tcp/127.0.0.1/5432' 2>/dev/null && loopback_allowed=1
+          test "${loopback_allowed}" -eq 1
+          echo 'enforcement verified: non-loopback refused, fixture database reachable'
+          echo "witness_uid=${witness_uid}" >> "$GITHUB_OUTPUT"
+          echo 'enforced=1' >> "$GITHUB_OUTPUT"
+      - name: HAW-70 mixed-version witness, old and new applications on one schema
+        if: github.event_name == 'workflow_dispatch' && inputs.migration_profile != 'haw70-upgrade'
+        env:
+          HAWKVIEW_HAW70_MIXED_VERSION_WITNESS: '1'
+          HAWKVIEW_HAW70_EGRESS_ENFORCED: ${{ steps.haw70-egress.outputs.enforced }}
+          HAWKVIEW_HAW70_RELEASED_COMMIT: 8acedbf42fffa9e9933d454280a7567589c33507
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${HAWKVIEW_HAW70_EGRESS_ENFORCED}" = '1'
+          scratch="$(mktemp -d /tmp/haw70-witness-XXXXXX)"
+          chmod 0777 "${scratch}"
+          sudo -u haw70witness git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          sudo --preserve-env=GITHUB_WORKSPACE,GITHUB_SHA,GITHUB_WORKFLOW_SHA,GITHUB_REPOSITORY \
+            --preserve-env=GITHUB_SERVER_URL,GITHUB_API_URL,GITHUB_WORKFLOW,GITHUB_JOB,GITHUB_REF \
+            --preserve-env=GITHUB_REF_TYPE,GITHUB_WORKFLOW_REF,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT \
+            --preserve-env=GITHUB_EVENT_NAME,CI,GITHUB_ACTIONS,RUNNER_ENVIRONMENT,RUNNER_OS \
+            --preserve-env=DATABASE_URL,HAWKVIEW_CI_MIGRATION_PROFILE,HAWKVIEW_CI_DISPOSABLE_POSTGRES \
+            --preserve-env=HAWKVIEW_RUN_DATABASE_INTEGRATION_TESTS,HAWKVIEW_HAW70_MIXED_VERSION_WITNESS \
+            --preserve-env=HAWKVIEW_HAW70_EGRESS_ENFORCED,HAWKVIEW_HAW70_RELEASED_COMMIT,TZ \
+            -u haw70witness \
+            env HAW70_WITNESS_SCRATCH="${scratch}" JITI_FS_CACHE=false TSX_DISABLE_CACHE=1 \
+            "$(command -v node)" --import tsx --test --test-concurrency=1 \
+            src/tenants/tenant-health-mixed-version.database-integration.test.ts
+      - name: Remove the HAW-70 witness egress restriction
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.migration_profile != 'haw70-upgrade'
+        shell: bash
+        run: |
+          set -uo pipefail
+          # Bounded teardown: every rule is removed even if the witness failed,
+          # and the uid is retired so no later step inherits its restriction.
+          witness_uid="$(id -u haw70witness 2>/dev/null || true)"
+          if [ -n "${witness_uid}" ]; then
+            for command in iptables ip6tables; do
+              sudo "${command}" -D OUTPUT -m owner --uid-owner "${witness_uid}" -j REJECT || true
+              sudo "${command}" -D OUTPUT -m owner --uid-owner "${witness_uid}" -o lo -j ACCEPT || true
+            done
+            sudo userdel haw70witness || true
+          fi
+          sudo rm -rf /tmp/haw70-witness-* || true
+          for command in iptables ip6tables; do sudo "${command}" -S OUTPUT || true; done
       - name: Build production runtime image for cron smoke
         run: docker build --tag hawkview-cron-smoke:ci .
       - name: Network-isolated production cron entrypoint smoke

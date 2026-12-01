@@ -89,10 +89,31 @@ test('the witness refuses to run without active kernel-level egress enforcement'
   }
 });
 
+test('the branch is not hardcoded: any real branch works if the workflow ref agrees', () => {
+  // Pinning one branch name would refuse every other dispatch, including on
+  // main. Self-consistency is required instead.
+  for (const ref of ['refs/heads/main', 'refs/heads/codex/haw70-serving-20261130',
+    'refs/heads/feature/a-b_c.1']) {
+    const environment = qualified();
+    environment.GITHUB_REF = ref;
+    environment.GITHUB_WORKFLOW_REF =
+      `dharmik0431/hawkview-app/.github/workflows/quality-gates.yml@${ref}`;
+    assert.equal(check(environment).qualified, true, ref);
+  }
+  // A tag ref, a bare name, and a workflow ref that disagrees are all refused.
+  for (const ref of ['refs/tags/v1', 'main', '']) {
+    const environment = qualified();
+    environment.GITHUB_REF = ref;
+    environment.GITHUB_WORKFLOW_REF =
+      `dharmik0431/hawkview-app/.github/workflows/quality-gates.yml@${ref}`;
+    refuses(() => check(environment), ref || '(empty)');
+  }
+});
+
 test('job, ref, workflow-ref and run identity are all pinned', () => {
   for (const [key, value] of [
     ['GITHUB_JOB', 'frontend-quality'],
-    ['GITHUB_REF', 'refs/heads/main'],
+    ['GITHUB_REF', 'not-a-ref'],
     ['GITHUB_RUN_ID', '12'],
     ['GITHUB_RUN_ATTEMPT', '0'],
     ['GITHUB_WORKFLOW_REF', 'dharmik0431/hawkview-app/.github/workflows/other.yml@' + REF],

@@ -47,9 +47,19 @@ test('the destination decision is pure, and every branch is named', () => {
 });
 
 /** Each case in its own process: installation mutates globals and is one-shot. */
-function run(body, { connection = CONNECTION, localHttpPorts = [38080] } = {}) {
+function run(body, { connection = CONNECTION, localHttpPorts = [38080], captureOriginals = false } = {}) {
   const source = `
     const net = await import('node:net')
+    ${captureOriginals ? `
+    const dnsBefore = await import('node:dns')
+    const dnsPromisesBefore = await import('node:dns/promises')
+    const httpBefore = await import('node:http')
+    const originals = {
+      promisesResolveTxt: dnsPromisesBefore.default.resolveTxt,
+      dnsLookup: dnsBefore.default.lookup,
+      httpRequest: httpBefore.default.request,
+      resolverResolveTxt: dnsPromisesBefore.Resolver.prototype.resolveTxt,
+    }` : 'const originals = {}'}
     const { installHaw70NetworkDenial, Haw70NetworkDenied, haw70NetworkDenialState } =
       await import(${JSON.stringify(denialModule)})
     const attempt = async (label, fn) => {
@@ -137,31 +147,52 @@ test('the real Resolver DNS surface the application uses is covered', () => {
 });
 
 test('MEASURED LIMIT: an ESM named import of a builtin function is not interceptable', () => {
-  // This is a real limitation of process-level substitution, recorded rather
-  // than hidden. An ESM namespace named export is a snapshot binding, so
-  // reassigning the module object does not reach a caller that wrote
-  // `import { resolveTxt } from 'node:dns/promises'`. Patching a CLASS still
-  // works, because the class identity is shared -- which is why the
-  // application's Resolver path above IS covered.
+  // PROVEN BY IDENTITY, NEVER BY INVOCATION.
   //
-  // It is also exactly why this module must not be presented as the universal
-  // boundary: the kernel-level egress restriction on the whole witness process
-  // tree in the registered CI step is what covers these paths.
+  // An earlier version of this control CALLED the unpatched
+  // `dnsPromises.resolveTxt('example.com')`, which really does perform external
+  // DNS resolution -- so the suite's own "nothing opens a socket" claim was
+  // false. Reference comparison establishes the same fact with no resolution at
+  // all: the namespace binding still points at the original function while the
+  // module object points at the replacement.
   const { status, output, stderr } = run(`
     const dnsPromises = await import('node:dns/promises')
+    const dns = await import('node:dns')
     const http = await import('node:http')
-    results.push(await attempt('namespace-named.resolveTxt', () => dnsPromises.resolveTxt('example.com')))
-    results.push(await attempt('namespace-named.http.request', () => {
-      const request = http.request({ host: '127.0.0.1', port: 6543, createConnection: () => { throw new Error('stop') } })
-      request.on('error', () => {}); request.destroy(); return undefined }))`);
+    // Captured BEFORE comparing, so "unchanged" is measured against the real
+    // pre-install function rather than against an assumption.
+    results.push({ label: 'promises-named-is-snapshot',
+      outcome: dnsPromises.resolveTxt === originals.promisesResolveTxt ? 'UNCHANGED' : 'REPLACED' })
+    results.push({ label: 'promises-module-object-is-patched',
+      outcome: dnsPromises.default.resolveTxt === originals.promisesResolveTxt ? 'UNCHANGED' : 'REPLACED' })
+    results.push({ label: 'dns-named-is-snapshot',
+      outcome: dns.lookup === originals.dnsLookup ? 'UNCHANGED' : 'REPLACED' })
+    results.push({ label: 'dns-module-object-is-patched',
+      outcome: dns.default.lookup === originals.dnsLookup ? 'UNCHANGED' : 'REPLACED' })
+    results.push({ label: 'http-named-is-snapshot',
+      outcome: http.request === originals.httpRequest ? 'UNCHANGED' : 'REPLACED' })
+    results.push({ label: 'http-module-object-is-patched',
+      outcome: http.default.request === originals.httpRequest ? 'UNCHANGED' : 'REPLACED' })
+    // A CLASS is shared, which is why the application's Resolver path IS
+    // covered while these module functions are not.
+    results.push({ label: 'resolver-prototype-is-patched',
+      outcome: dnsPromises.Resolver.prototype.resolveTxt === originals.resolverResolveTxt ? 'UNCHANGED' : 'REPLACED' })`,
+  { captureOriginals: true });
   assert.equal(status, 0, stderr?.slice(0, 700));
-  // NOT denied: the substitution genuinely does not reach these spellings.
-  assert.notEqual(output.results[0].outcome, 'DENIED',
-    'if this ever becomes DENIED the limitation has gone and this control should be revisited');
-  // And the escape is visible: nothing was recorded for it, so the evidence
-  // never claims coverage it does not have.
-  assert.equal(output.denied.some((attempt) => attempt.target === 'example.com'), false,
-    'an escaped call is absent from the record, not recorded as allowed');
+  const by = Object.fromEntries(output.results.map((r) => [r.label, r.outcome]));
+  // The escape, measured: the namespace bindings are untouched...
+  assert.equal(by['promises-named-is-snapshot'], 'UNCHANGED');
+  assert.equal(by['dns-named-is-snapshot'], 'UNCHANGED');
+  assert.equal(by['http-named-is-snapshot'], 'UNCHANGED');
+  // ...while the module objects and the shared class really were replaced, so
+  // this is a statement about ESM binding semantics, not a failed patch.
+  assert.equal(by['promises-module-object-is-patched'], 'REPLACED');
+  assert.equal(by['dns-module-object-is-patched'], 'REPLACED');
+  assert.equal(by['http-module-object-is-patched'], 'REPLACED');
+  assert.equal(by['resolver-prototype-is-patched'], 'REPLACED');
+  // Nothing was resolved, connected or recorded by this control.
+  assert.deepEqual(output.denied, []);
+  assert.deepEqual(output.allowed, []);
 });
 
 test('every DNS method name in the covered set is actually replaced', () => {

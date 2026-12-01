@@ -69,7 +69,6 @@ export function assertHaw70MixedVersionWitnessTarget(input) {
       GITHUB_JOB: 'backend-quality',
       GITHUB_EVENT_NAME: 'workflow_dispatch',
       GITHUB_REF_TYPE: 'branch',
-      GITHUB_REF: 'refs/heads/codex/haw70-serving-20261130',
       GITHUB_SHA: expectedCandidateCommit,
       GITHUB_WORKFLOW_SHA: expectedCandidateCommit,
       HAWKVIEW_CI_MIGRATION_PROFILE: 'fresh',
@@ -95,6 +94,15 @@ export function assertHaw70MixedVersionWitnessTarget(input) {
     // one actual run rather than to a replayable environment.
     requireMatch(typeof environment.GITHUB_RUN_ID === 'string' && /^[0-9]{6,}$/.test(environment.GITHUB_RUN_ID));
     requireMatch(typeof environment.GITHUB_RUN_ATTEMPT === 'string' && /^[1-9][0-9]*$/.test(environment.GITHUB_RUN_ATTEMPT));
+    // The BRANCH IS NOT HARDCODED -- pinning one branch name would make this
+    // guard refuse every other dispatch, including on main once the workflow
+    // lives there. What is required instead is self-consistency: a real branch
+    // ref, and a workflow ref that names THIS workflow file at exactly that
+    // ref. Combined with GITHUB_SHA and GITHUB_WORKFLOW_SHA both equalling the
+    // candidate, a workflow file from one commit still cannot drive a checkout
+    // of another.
+    requireMatch(typeof environment.GITHUB_REF === 'string'
+      && /^refs\/heads\/[A-Za-z0-9._\/-]+$/.test(environment.GITHUB_REF));
     requireMatch(typeof environment.GITHUB_WORKFLOW_REF === 'string'
       && environment.GITHUB_WORKFLOW_REF
         === `dharmik0431/hawkview-app/.github/workflows/quality-gates.yml@${environment.GITHUB_REF}`);
