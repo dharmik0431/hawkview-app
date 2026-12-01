@@ -2703,7 +2703,31 @@ async function licenseCollectorAuthorityWitness(
     }
     await probeOwnerLocks(false, auditReceipt)
 
-    const run = async (name: string, graphRows: unknown[], expectedNewEvents: number, abort = false,
+    /**
+     * `expectedLicenseAppends` is this SCENARIO'S OWN count of participating
+     * licence statements, not a constant.
+     *
+     * `tenant-sync.service.ts` upserts each returned SKU and then deletes the
+     * removed ones in one scoped statement, and 20261130190200 registers the
+     * licence scope plus `enabled_units` and `service_plans`. So the count
+     * follows from what the response actually changes:
+     *
+     *  - an upsert that INSERTS a SKU appends once;
+     *  - an upsert whose registered columns are identical appends nothing,
+     *    because the invalidator compares the registered projection;
+     *  - the removal delete appends once when it removes any row, and nothing
+     *    when it removes none, however many rows it takes with it, because one
+     *    statement in one tenant scope is one append.
+     *
+     * Hence three for a two-SKU response with one removal, two for two fresh
+     * inserts over an empty inventory, one for emptying a non-empty inventory,
+     * and zero for replaying an identical response or emptying an already
+     * empty one. The committed count is the same EXCEPT under an injected
+     * abort, where the collector's own statements roll back and only the
+     * sync-state transitions survive.
+     */
+    const run = async (name: string, graphRows: unknown[], expectedNewEvents: number,
+      expectedLicenseAppends: number, abort = false,
       audit?: { revision: bigint; count: 0 | 1 }) => {
       assert.equal(Boolean(audit), auditReceipt)
       const before = await readObserver()
@@ -2774,10 +2798,10 @@ async function licenseCollectorAuthorityWitness(
         // `>=` here would pass for any number of extra appends, including ones
         // from a writer that should not have participated at all.
         const insideDelta = ledgerDelta(outside.ledger, inside.ledger)
-        assert.deepEqual(insideDelta,
-          [{ source_table: 'tenant_licenses', appended: '3' }],
-          `${name}: the collector's own two SKU upserts and one removal delete, and `
-            + 'nothing else, are visible inside its transaction')
+        assert.deepEqual(insideDelta, expectedLicenseAppends === 0 ? []
+          : [{ source_table: 'tenant_licenses', appended: String(expectedLicenseAppends) }],
+        `${name}: exactly this scenario's ${expectedLicenseAppends} participating licence `
+          + 'statements, and nothing else, are visible inside its transaction')
         assert.equal(BigInt(inside.effective[0].source_revision),
           BigInt(outside.effective[0].source_revision) + ledgerTotal(insideDelta),
           `${name}: the effective revision inside the transaction advances by exactly those`)
@@ -2912,12 +2936,14 @@ async function licenseCollectorAuthorityWitness(
       const stepDelta = ledgerDelta(before.ledger, after.ledger)
       context.diagnostic(`${name}: per-run append delta ${JSON.stringify(stepDelta)}`
         + ` over baseline ${JSON.stringify(before.ledger)}`)
-      assert.deepEqual(stepDelta, abort
+      const committedLicenseAppends = abort ? 0 : expectedLicenseAppends
+      assert.deepEqual(stepDelta, committedLicenseAppends === 0
         ? [{ source_table: 'sync_states', appended: '2' }]
         : [{ source_table: 'sync_states', appended: '2' },
-          { source_table: 'tenant_licenses', appended: '3' }],
-      `${name}: two sync-state transitions always, plus the collector's two SKU `
-        + 'upserts and one removal delete only when its transaction commits')
+          { source_table: 'tenant_licenses', appended: String(committedLicenseAppends) }],
+      `${name}: two sync-state transitions always, because each commits in its own `
+        + `transaction, plus this scenario's ${committedLicenseAppends} committed licence `
+        + 'statements')
       assert.equal(BigInt(after.effective[0].source_revision),
         BigInt(before.effective[0].source_revision) + ledgerTotal(stepDelta),
       `${name}: the effective revision advanced by exactly this step's appends`)
@@ -2946,29 +2972,29 @@ async function licenseCollectorAuthorityWitness(
           WHERE organization_id = $1::uuid AND customer_tenant_id = $2::uuid AND resource_type = 'LICENSES'`,
         [scope.organizationId, scope.tenantId, revision.toString()])).rowCount, 1)
       // Fixture-only revision setup is not a competing real audit producer.
-      await run('matching audit receipt', responseOne, 3, false, { revision: 2n, count: 1 })
+      await run('matching audit receipt', responseOne, 3, 3, false, { revision: 2n, count: 1 })
       await request(3n)
-      await run('known post-receipt precommit rollback', responseTwo, 3, true, { revision: 3n, count: 1 })
-      await run('positive receipt retry', responseTwo, 3, false, { revision: 3n, count: 1 })
+      await run('known post-receipt precommit rollback', responseTwo, 3, 3, true, { revision: 3n, count: 1 })
+      await run('positive receipt retry', responseTwo, 3, 3, false, { revision: 3n, count: 1 })
       await request(4n)
-      await run('stale selected request', responseOne, 3, false, { revision: 3n, count: 0 })
+      await run('stale selected request', responseOne, 3, 3, false, { revision: 3n, count: 0 })
       assert.deepEqual((await readObserver()).receipt.map(row => [row.requested_revision, row.completed_revision]), [['4', '3']])
-      await run('current request after stale selection', responseOne, 0, false, { revision: 4n, count: 1 })
-      await run('already completed request', responseTwo, 3, false, { revision: 4n, count: 0 })
+      await run('current request after stale selection', responseOne, 0, 0, false, { revision: 4n, count: 1 })
+      await run('already completed request', responseTwo, 3, 3, false, { revision: 4n, count: 0 })
       await request(5n)
-      await run('complete empty receipt', [], 2, false, { revision: 5n, count: 1 })
+      await run('complete empty receipt', [], 2, 1, false, { revision: 5n, count: 1 })
       await request(6n)
-      await run('unchanged empty receipt', [], 0, false, { revision: 6n, count: 1 })
+      await run('unchanged empty receipt', [], 0, 0, false, { revision: 6n, count: 1 })
       assert.equal((await f.writer.query(`DELETE FROM tenant_audit_reconciliation_work
         WHERE organization_id = $1::uuid AND customer_tenant_id = $2::uuid AND resource_type = 'LICENSES'`,
       [scope.organizationId, scope.tenantId])).rowCount, 1)
-      await run('missing exact request', responseOne, 2, false, { revision: 6n, count: 0 })
+      await run('missing exact request', responseOne, 2, 2, false, { revision: 6n, count: 0 })
     } else {
-      await run('acknowledged commit', responseOne, 3)
-      await run('known precommit rollback', responseTwo, 3, true)
-      await run('positive retry', responseTwo, 3)
-      await run('complete empty', [], 2)
-      await run('unchanged empty', [], 0)
+      await run('acknowledged commit', responseOne, 3, 3)
+      await run('known precommit rollback', responseTwo, 3, 3, true)
+      await run('positive retry', responseTwo, 3, 3)
+      await run('complete empty', [], 2, 1)
+      await run('unchanged empty', [], 0, 0)
     }
   } finally {
     beforeFinal = undefined
@@ -3249,7 +3275,18 @@ test('HAW-70 actual audit producer before LICENSES publication leaves newer work
       [scope.organizationId, scope.tenantId])).rows, [{ exact_match: true }])
       assert.equal(completed.state[0].status, 'SUCCEEDED')
       assert.equal(resolved, 2)
-      assert.equal(BigInt(completed.authority.source_revision), BigInt(pending.authority.source_revision) + 2n)
+      // THE UNCHANGED REPLAY, NAMED. A total of plus two says nothing about
+      // which sources moved; this says the only appends are the replay's own
+      // sync-state RUNNING and terminal transitions, with NO licence append --
+      // the response is identical, so every upsert leaves the registered
+      // columns alone and the removal delete takes no rows -- and no audit
+      // append either, because the replay introduces no new raw audit row.
+      const replayDelta = ledgerDelta(replayLedger, await ledger(0))
+      context.diagnostic(`unchanged replay append delta ${JSON.stringify(replayDelta)}`)
+      assert.deepEqual(replayDelta, [{ source_table: 'sync_states', appended: '2' }],
+        'an unchanged replay appends its two sync-state transitions and nothing else')
+      assert.equal(BigInt(completed.authority.source_revision),
+        BigInt(pending.authority.source_revision) + ledgerTotal(replayDelta))
       assert.deepEqual(await read(1), sibling); assert.deepEqual(await read(2), otherOrganization)
     } finally {
       try { if (owner) assert.equal(await releaseTenantVisitLease(database, owner), true) }
@@ -3529,9 +3566,25 @@ test('HAW-70 actual LICENSES publication blocks its audit producer and leaves th
         if (providerCalls === 1) {
           gap = await readObserver()
           assert.equal(gap.state[0].status, 'RUNNING')
-          assert.deepEqual({ ...gap, state: initial.state, authority: initial.authority }, initial)
-          assert.equal(gap.state[0].last_successful_at, initial.state[0].last_successful_at)
+          // THE LEDGER CHANGED HERE, so it has to be asserted before it can be
+          // normalized away. Adding `ledger` to this view made the broad
+          // other-fields-unchanged comparison below include a member that the
+          // committed RUNNING transition necessarily moves, so it failed before
+          // the publication and the producer race even began. That is a
+          // regression I introduced by extending the view without auditing the
+          // whole-object comparisons that read it; the fix is to state the
+          // exact delta and the row invariance, and only then normalize the
+          // fields already asserted.
+          assert.deepEqual(ledgerDelta(initial.ledger, gap.ledger),
+            [{ source_table: 'sync_states', appended: '1' }],
+            'the committed RUNNING transition appended exactly one sync-state invalidation')
+          assert.deepEqual(gap.committedAuthority, initial.committedAuthority,
+            'and it did so without moving the authority row')
           assert.deepEqual(gap.authority, f.invalidated(initial.authority))
+          assert.deepEqual({ ...gap, state: initial.state, authority: initial.authority,
+            committedAuthority: initial.committedAuthority, ledger: initial.ledger }, initial,
+          'nothing else in the pre-collection state moved')
+          assert.equal(gap.state[0].last_successful_at, initial.state[0].last_successful_at)
         }
         return Response.json({ value: graphRows })
       }
@@ -3664,8 +3717,19 @@ test('HAW-70 actual LICENSES publication blocks its audit producer and leaves th
       assert.deepEqual(completed.evidence, pending.evidence)
       assert.equal(completed.state[0].status, 'SUCCEEDED')
       assert.equal(resolved, 2)
+      // THE SAME CLAIM IN THE OTHER PRODUCER ORDERING, named rather than
+      // totalled: two sync-state transitions, no licence append because the
+      // replayed response changes no registered column and removes no row, and
+      // no audit append because no new raw audit row arrives.
+      const replayDelta = ledgerDelta(pending.ledger, completed.ledger)
+      context.diagnostic(`unchanged replay append delta ${JSON.stringify(replayDelta)}`)
+      assert.deepEqual(replayDelta, [{ source_table: 'sync_states', appended: '2' }],
+        'an unchanged replay appends its two sync-state transitions and nothing else')
+      assert.deepEqual(completed.committedAuthority, pending.committedAuthority,
+        'and moves the authority row no more than any other source writer does')
       assert.deepEqual(completed.authority, { ...pending.authority,
-        source_revision: (BigInt(pending.authority.source_revision) + 2n).toString() })
+        source_revision: (BigInt(pending.authority.source_revision)
+          + ledgerTotal(replayDelta)).toString() })
       await assertReceiptTimestamp(observerQuery)
       assert.deepEqual(await readObserver(1), sibling); assert.deepEqual(await readObserver(2), otherOrganization)
     } finally {
