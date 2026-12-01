@@ -50,6 +50,7 @@ export const databaseTests = Object.freeze([
   'tenants/scheduled-sync-cursor.database-integration.test.ts',
   'tenants/tenant-health-audit-evidence.database-integration.test.ts',
   'tenants/tenant-health-input-writers.database-integration.test.ts',
+  'tenants/tenant-health-mixed-version.database-integration.test.ts',
   'tenants/tenant-health-publication.database-integration.test.ts',
   'tenants/tenant-health-source-authority.database-integration.test.ts',
   'tenants/tenant-directory.database-integration.test.ts',
@@ -96,7 +97,7 @@ export const syntheticExceptions = Object.freeze({
     reason: 'Pure disposable-boundary parsing assertions; no connection is opened.',
   },
   'src/prisma/native-alert-test-database.inventory.test.ts': {
-    blob: '32a99ac6640cd53e05a1549167f5d8767e494299',
+    blob: '9c7458a27478588c1d341b284a7b7bf6103b8385',
     reason: 'Source/token inventory of database guards, not execution of database fixtures.',
   },
 });
