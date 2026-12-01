@@ -134,14 +134,39 @@ type ServedHealthRow<Row> = Omit<Row, 'tenantHealth'> & ServedTenantHealth
 /** How long an unchanged evaluation suppresses a new history row. */
 const HEALTH_HISTORY_DEDUPE_WINDOW_MS = 15 * 60 * 1000
 
-/** Per-service freshness identity, unchanged from the previous contract. */
+/**
+ * Per-service freshness identity.
+ *
+ * ORDER-INDEPENDENT, which is the whole correction here. The previous form
+ * returned `Object.values(...)` in the evaluation's own key insertion order and
+ * the signature was then `JSON.stringify`d. A saved snapshot's payload is a
+ * `jsonb` column, and `jsonb` does not preserve object key order: it stores
+ * keys sorted by length and then bytewise. The six service keys
+ * (`office365, entraId, exchange, sharePointOneDrive, signInLogs, auditLogs`)
+ * come back as `entraId, exchange, auditLogs, office365, signInLogs,
+ * sharePointOneDrive`, so the signature recovered from a saved row could never
+ * equal the signature of an identical fresh evaluation.
+ *
+ * The consequence was measured, not theorised: every poll's dedupe comparison
+ * failed, so an unchanged tenant gained a history row and a new pointer on
+ * every list poll, and the bounded untrusted-evidence path wrote one untagged
+ * row per poll instead of one per change. No in-memory test could see it,
+ * because only a real `jsonb` round trip reorders the keys.
+ *
+ * Both the entries and each service's partial-failure collectors are sorted, so
+ * the identity depends on the SET of per-service states and not on the order
+ * any producer or storage layer happened to use.
+ */
 function freshnessSignature(syncFreshness: TenantSyncFreshness) {
-  return Object.values(syncFreshness.services).map((service) => ({
-    service: service.service,
-    status: service.status,
-    freshness: service.freshnessStatus,
-    failures: service.partialFailures.map((failure) => failure.collector),
-  }))
+  return Object.values(syncFreshness.services)
+    .map((service) => ({
+      service: service.service,
+      status: service.status,
+      freshness: service.freshnessStatus,
+      failures: [...service.partialFailures.map((failure) => failure.collector)].sort(),
+    }))
+    .sort((left, right) => (left.service < right.service ? -1
+      : left.service > right.service ? 1 : 0))
 }
 
 /**
@@ -186,7 +211,7 @@ function findingSignature(attention: unknown) {
  * every observed finding's identity and classification, so a changed meaning
  * behind an unchanged status is not swallowed.
  */
-function healthHistorySignature(input: {
+export function healthHistorySignature(input: {
   healthModelVersion: number
   auditEvidence: TenantAuditEvidenceSummary | undefined
   attention: unknown
@@ -203,7 +228,7 @@ function healthHistorySignature(input: {
 /** The same identity, recovered from a previously saved snapshot row. Returns
  *  null when the saved payload cannot supply one, which never compares equal to
  *  a current signature and therefore never suppresses a write. */
-function savedHealthHistorySignature(previous: {
+export function savedHealthHistorySignature(previous: {
   payload: unknown
   healthModelVersion?: number | null
 } | null): string | null {

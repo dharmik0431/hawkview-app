@@ -1033,14 +1033,80 @@ test('HAW-70 audit insert, update, and delete invalidate current health in the s
       otherTenant, otherMicrosoftTenant, movedAudit,
       sourceMoveSnapshot, destinationMoveSnapshot] =
       Array.from({ length: 14 }, () => randomUUID())
+    // SEMANTIC CURRENCY is the EFFECTIVE state, read from the folding view.
+    // 20261130190300 retrofitted the audit invalidator onto the append log, so
+    // an audit statement no longer mutates the authority row: it appends, and
+    // `tenant_health_source_authority_state` reports `source_revision +
+    // pending` and hides the pointer while anything is pending. That is exactly
+    // what the row-updating body used to COMMIT, which is why every expectation
+    // below is unchanged. Reading the raw row here would assert the old
+    // mechanism rather than the contract.
     const current = async (client: pg.Client) => {
       const result = await client.query<{
         source_revision: string; current_snapshot_id: string | null
       }>(`SELECT source_revision::text, current_snapshot_id::text
-            FROM tenant_health_source_authorities
+            FROM tenant_health_source_authority_state
            WHERE organization_id = $1 AND customer_tenant_id = $2`, [org, tenant])
       assert.equal(result.rowCount, 1)
       return result.rows[0]
+    }
+    // The MECHANISM, separately: the committed row and the pending count. This
+    // is what distinguishes "the row was updated" from "an append is pending",
+    // and the append-only property is the whole point of the retrofit.
+    const committed = async (client: pg.Client) => {
+      const result = await client.query<{
+        committed_source_revision: string; pending_invalidations: string
+        raw_snapshot_id: string | null
+      }>(`SELECT state.committed_source_revision::text,
+                 state.pending_invalidations::text,
+                 authority.current_snapshot_id::text AS raw_snapshot_id
+            FROM tenant_health_source_authority_state AS state
+            JOIN tenant_health_source_authorities AS authority
+              ON authority.organization_id = state.organization_id
+             AND authority.customer_tenant_id = state.customer_tenant_id
+           WHERE state.organization_id = $1 AND state.customer_tenant_id = $2`,
+      [org, tenant])
+      assert.equal(result.rowCount, 1)
+      return result.rows[0]
+    }
+    // Establishing current health now goes through the publisher's own entry
+    // points, because a raw pointer UPDATE cannot do it any more: a source
+    // statement leaves a PENDING append, and only a fold consumes it. Deleting
+    // the appends by hand would assert nothing about the fold.
+    const foldAndPoint = async (
+      client: pg.Client, scopeTenant: string, snapshotId: string,
+      sequence: number, revision: bigint,
+    ) => {
+      const begun = await client.query<{
+        authority_found: boolean; authority_live: boolean
+        revision: string; folded: string
+      }>(`SELECT authority_found, authority_live,
+                 authority_source_revision::text AS revision,
+                 folded_appends::text AS folded
+            FROM public.tenant_health_begin_publication($1::uuid, $2::uuid)`,
+      [org, scopeTenant])
+      assert.equal(begun.rowCount, 1)
+      assert.equal(begun.rows[0].authority_found, true)
+      assert.equal(begun.rows[0].authority_live, true)
+      assert.equal(begun.rows[0].revision, revision.toString(),
+        'the fold must land on exactly the revision the new pointer claims')
+      // Tagged from the FOLDED row itself, so the tag cannot drift from the
+      // authority the pointer is about to reference.
+      const tagged = await client.query(
+        `INSERT INTO tenant_health_snapshots
+           (id, organization_id, customer_tenant_id, health_model_version,
+            overall_status, payload, evaluated_at, source_incarnation,
+            source_revision, observation_sequence)
+         SELECT $1, organization_id, customer_tenant_id, 1, 'UNKNOWN', '{}'::jsonb,
+                now(), incarnation, source_revision, $4
+           FROM tenant_health_source_authorities
+          WHERE organization_id = $2 AND customer_tenant_id = $3`,
+        [snapshotId, org, scopeTenant, sequence])
+      assert.equal(tagged.rowCount, 1)
+      const published = await client.query<{ published: boolean }>(
+        `SELECT public.tenant_health_publish_pointer($1::uuid, $2::uuid, $3::uuid, $4::bigint)
+           AS published`, [org, scopeTenant, snapshotId, sequence])
+      assert.equal(published.rows[0].published, true)
     }
 
     await writer.connect()
@@ -1062,22 +1128,22 @@ test('HAW-70 audit insert, update, and delete invalidate current health in the s
         assert.equal(seeded.rowCount, 1)
         const { incarnation } = seeded.rows[0]
         const sourceRevision = BigInt(seeded.rows[0].source_revision)
-        await writer.query(
-          `INSERT INTO tenant_health_snapshots
-             (id, organization_id, customer_tenant_id, health_model_version,
-              overall_status, payload, evaluated_at, source_incarnation,
-              source_revision, observation_sequence)
-           VALUES ($1, $2, $3, 1, 'UNKNOWN', '{}'::jsonb, now(), $4, $5, 1)`,
-          [firstSnapshot, org, tenant, incarnation, sourceRevision.toString()])
-        await writer.query(
-          `UPDATE tenant_health_source_authorities
-              SET current_snapshot_id = $1, current_observation_sequence = 1
-            WHERE organization_id = $2 AND customer_tenant_id = $3`,
-          [firstSnapshot, org, tenant])
+        await foldAndPoint(writer, tenant, firstSnapshot, 1, sourceRevision)
         await writer.query('COMMIT')
         assert.deepEqual(await current(reader), {
           source_revision: sourceRevision.toString(), current_snapshot_id: firstSnapshot,
         })
+        assert.deepEqual(await committed(reader), {
+          committed_source_revision: sourceRevision.toString(),
+          pending_invalidations: '0', raw_snapshot_id: firstSnapshot,
+        }, 'a published pointer is on the row itself, with nothing pending')
+        assert.deepEqual((await reader.query<{
+          source_incarnation: string; source_revision: string; observation_sequence: string
+        }>(`SELECT source_incarnation::text, source_revision::text, observation_sequence::text
+              FROM tenant_health_snapshots WHERE id = $1`, [firstSnapshot])).rows, [{
+          source_incarnation: incarnation, source_revision: sourceRevision.toString(),
+          observation_sequence: '1',
+        }], 'and the pointed row carries the incarnation the tenant insert minted')
 
         await writer.query('BEGIN')
         await writer.query(
@@ -1090,13 +1156,30 @@ test('HAW-70 audit insert, update, and delete invalidate current health in the s
         assert.deepEqual(await current(writer), {
           source_revision: (sourceRevision + 1n).toString(), current_snapshot_id: null,
         }, 'The audit insert must invalidate the pointer before its transaction commits')
+        // THE MECHANISM, in the same uncommitted transaction: the authority ROW
+        // is untouched and still physically carries the old pointer, while one
+        // append is pending. That is what makes the invalidator append-only --
+        // it takes no authority row lock -- and it is the property that removes
+        // the multi-statement direct-writer cycle.
+        assert.deepEqual(await committed(writer), {
+          committed_source_revision: sourceRevision.toString(),
+          pending_invalidations: '1', raw_snapshot_id: firstSnapshot,
+        }, 'the invalidator appended; it did not update the authority row')
         assert.deepEqual(await current(reader), {
           source_revision: sourceRevision.toString(), current_snapshot_id: firstSnapshot,
         }, 'A second client must not see an uncommitted revision')
+        assert.deepEqual(await committed(reader), {
+          committed_source_revision: sourceRevision.toString(),
+          pending_invalidations: '0', raw_snapshot_id: firstSnapshot,
+        }, 'nor an uncommitted append')
         await writer.query('COMMIT')
         assert.deepEqual(await current(reader), {
           source_revision: (sourceRevision + 1n).toString(), current_snapshot_id: null,
         })
+        assert.deepEqual(await committed(reader), {
+          committed_source_revision: sourceRevision.toString(),
+          pending_invalidations: '1', raw_snapshot_id: firstSnapshot,
+        }, 'after commit the append is visible and the row is still unchanged')
 
         await writer.query('BEGIN')
         await writer.query(
@@ -1113,19 +1196,12 @@ test('HAW-70 audit insert, update, and delete invalidate current health in the s
         await writer.query('COMMIT')
 
         await writer.query('BEGIN')
-        await writer.query(
-          `INSERT INTO tenant_health_snapshots
-             (id, organization_id, customer_tenant_id, health_model_version,
-              overall_status, payload, evaluated_at, source_incarnation,
-              source_revision, observation_sequence)
-           VALUES ($1, $2, $3, 1, 'UNKNOWN', '{}'::jsonb, now(), $4, $5, 2)`,
-          [secondSnapshot, org, tenant, incarnation, (sourceRevision + 1n).toString()])
-        await writer.query(
-          `UPDATE tenant_health_source_authorities
-              SET current_snapshot_id = $1, current_observation_sequence = 2
-            WHERE organization_id = $2 AND customer_tenant_id = $3`,
-          [secondSnapshot, org, tenant])
+        await foldAndPoint(writer, tenant, secondSnapshot, 2, sourceRevision + 1n)
         await writer.query('COMMIT')
+        assert.deepEqual(await committed(reader), {
+          committed_source_revision: (sourceRevision + 1n).toString(),
+          pending_invalidations: '0', raw_snapshot_id: secondSnapshot,
+        }, 'the fold moved the audit append onto the row before pointing at it')
 
         await writer.query('BEGIN')
         await writer.query(
@@ -1152,18 +1228,7 @@ test('HAW-70 audit insert, update, and delete invalidate current health in the s
         })
 
         await writer.query('BEGIN')
-        await writer.query(
-          `INSERT INTO tenant_health_snapshots
-             (id, organization_id, customer_tenant_id, health_model_version,
-              overall_status, payload, evaluated_at, source_incarnation,
-              source_revision, observation_sequence)
-           VALUES ($1, $2, $3, 1, 'UNKNOWN', '{}'::jsonb, now(), $4, $5, 3)`,
-          [thirdSnapshot, org, tenant, incarnation, (sourceRevision + 2n).toString()])
-        await writer.query(
-          `UPDATE tenant_health_source_authorities
-              SET current_snapshot_id = $1, current_observation_sequence = 3
-            WHERE organization_id = $2 AND customer_tenant_id = $3`,
-          [thirdSnapshot, org, tenant])
+        await foldAndPoint(writer, tenant, thirdSnapshot, 3, sourceRevision + 2n)
         await writer.query('COMMIT')
 
         await writer.query('BEGIN')
@@ -1225,26 +1290,13 @@ test('HAW-70 audit insert, update, and delete invalidate current health in the s
           [movedAudit, org, tenant, `haw70-${movedAudit}`])
         assert.equal((await current(writer)).source_revision,
           (sourceRevision + 6n).toString())
-        await writer.query(
-          `INSERT INTO tenant_health_snapshots
-             (id, organization_id, customer_tenant_id, health_model_version,
-              overall_status, payload, evaluated_at, source_incarnation,
-              source_revision, observation_sequence)
-           VALUES ($1, $2, $3, 1, 'UNKNOWN', '{}'::jsonb, now(), $4, $5, 4),
-                  ($6, $2, $7, 1, 'UNKNOWN', '{}'::jsonb, now(), $8, 1, 5)`,
-          [sourceMoveSnapshot, org, tenant, incarnation,
-            (sourceRevision + 6n).toString(), destinationMoveSnapshot,
-            otherTenant, destination.rows[0].incarnation])
-        await writer.query(
-          `UPDATE tenant_health_source_authorities
-              SET current_snapshot_id = $1, current_observation_sequence = 4
-            WHERE organization_id = $2 AND customer_tenant_id = $3`,
-          [sourceMoveSnapshot, org, tenant])
-        await writer.query(
-          `UPDATE tenant_health_source_authorities
-              SET current_snapshot_id = $1, current_observation_sequence = 5
-            WHERE organization_id = $2 AND customer_tenant_id = $3`,
-          [destinationMoveSnapshot, org, otherTenant])
+        // BOTH scopes are pointed through the fold, in this transaction, so
+        // each pointer references the authority revision it actually claims.
+        // The old form wrote the pointer with raw DML at a revision the ROW had
+        // not reached, which the deferred exact-pointer key would have refused
+        // at COMMIT had this block ever committed.
+        await foldAndPoint(writer, tenant, sourceMoveSnapshot, 4, sourceRevision + 6n)
+        await foldAndPoint(writer, otherTenant, destinationMoveSnapshot, 5, 1n)
         await writer.query(
           `UPDATE directory_audit_logs SET customer_tenant_id = $1 WHERE id = $2`,
           [otherTenant, movedAudit])
@@ -1256,7 +1308,7 @@ test('HAW-70 audit insert, update, and delete invalidate current health in the s
           source_revision: string; current_snapshot_id: string | null
         }>(
           `SELECT source_revision::text, current_snapshot_id::text
-             FROM tenant_health_source_authorities
+             FROM tenant_health_source_authority_state
             WHERE organization_id = $1 AND customer_tenant_id = $2`,
           [org, otherTenant])
         assert.deepEqual(moved.rows, [{
@@ -1444,18 +1496,36 @@ test('HAW-70 tenant deletion and audit writes cannot invert source-authority loc
              WHERE organization_id = $1 AND customer_tenant_id = $2`, [org, tenant])
         assert.equal(authority.rowCount, 1, mode)
         const { incarnation, source_revision: seededRevision } = authority.rows[0]
+        // The seeding audit insert in this same transaction leaves a PENDING
+        // append after 20261130190300, so current health has to be established
+        // through the publisher's fold: a raw pointer UPDATE would be hidden by
+        // the folding view for as long as anything stays pending, and it would
+        // claim a revision the authority row has not reached.
+        const begun = await auditWriter.query<{
+          authority_found: boolean; authority_live: boolean
+          revision: string; folded: string
+        }>(`SELECT authority_found, authority_live,
+                   authority_source_revision::text AS revision,
+                   folded_appends::text AS folded
+              FROM public.tenant_health_begin_publication($1::uuid, $2::uuid)`,
+        [org, tenant])
+        assert.equal(begun.rows[0].authority_found, true, mode)
+        assert.equal(begun.rows[0].authority_live, true, mode)
+        assert.equal(begun.rows[0].folded, '1',
+          `${mode}: the seeding audit insert must be the one append this fold consumes`)
+        const pointedRevision = begun.rows[0].revision
+        assert.equal(pointedRevision, (BigInt(seededRevision) + 1n).toString(), mode)
         await auditWriter.query(
           `INSERT INTO tenant_health_snapshots
              (id, organization_id, customer_tenant_id, health_model_version,
               overall_status, payload, evaluated_at, source_incarnation,
               source_revision, observation_sequence)
            VALUES ($1, $2, $3, 1, 'HEALTHY', '{}'::jsonb, now(), $4, $5, 1)`,
-          [snapshot, org, tenant, incarnation, seededRevision])
-        await auditWriter.query(
-          `UPDATE tenant_health_source_authorities
-              SET current_snapshot_id = $1, current_observation_sequence = 1
-            WHERE organization_id = $2 AND customer_tenant_id = $3`,
-          [snapshot, org, tenant])
+          [snapshot, org, tenant, incarnation, pointedRevision])
+        const published = await auditWriter.query<{ published: boolean }>(
+          `SELECT public.tenant_health_publish_pointer($1::uuid, $2::uuid, $3::uuid, 1::bigint)
+             AS published`, [org, tenant, snapshot])
+        assert.equal(published.rows[0].published, true, mode)
         await auditWriter.query('COMMIT')
         seeded = true
 
@@ -1513,15 +1583,26 @@ test('HAW-70 tenant deletion and audit writes cannot invert source-authority loc
                 SET activity_display_name = 'HAW-70 corrected audit witness'
               WHERE id = $1`, [auditLog])
         }
+        // EFFECTIVE state: the audit write appends rather than updating the
+        // row, and the folding view reports exactly what the row-updating body
+        // used to commit. The raw row and the pending count are checked
+        // separately below, because "the row did not move" is the property that
+        // keeps the authority out of this transaction's lock set at all.
         const writerAuthority = await auditWriter.query<{
           live: boolean; source_revision: string; current_snapshot_id: string | null
-        }>(`SELECT live, source_revision::text, current_snapshot_id::text
-              FROM tenant_health_source_authorities
+          committed_source_revision: string; pending_invalidations: string
+        }>(`SELECT live, source_revision::text, current_snapshot_id::text,
+                   committed_source_revision::text, pending_invalidations::text
+              FROM tenant_health_source_authority_state
              WHERE organization_id = $1 AND customer_tenant_id = $2`, [org, tenant])
         assert.equal(writerAuthority.rows[0].live, true, mode)
         assert.equal(writerAuthority.rows[0].current_snapshot_id, null, mode)
-        assert.ok(BigInt(writerAuthority.rows[0].source_revision) > BigInt(seededRevision),
+        assert.ok(BigInt(writerAuthority.rows[0].source_revision) > BigInt(pointedRevision),
           `${mode}: audit write must advance source authority`)
+        assert.equal(writerAuthority.rows[0].committed_source_revision, pointedRevision,
+          `${mode}: the authority row itself is untouched by the audit write`)
+        assert.equal(writerAuthority.rows[0].pending_invalidations, '1',
+          `${mode}: exactly one append carries that invalidation`)
         await auditWriter.query('COMMIT')
 
         const deletion = await deleteOutcome
@@ -1531,14 +1612,29 @@ test('HAW-70 tenant deletion and audit writes cannot invert source-authority loc
 
         const finalAuthority = await auditWriter.query<{
           live: boolean; source_revision: string; current_snapshot_id: string | null
-        }>(`SELECT live, source_revision::text, current_snapshot_id::text
-              FROM tenant_health_source_authorities
+          committed_source_revision: string; pending_invalidations: string
+        }>(`SELECT live, source_revision::text, current_snapshot_id::text,
+                   committed_source_revision::text, pending_invalidations::text
+              FROM tenant_health_source_authority_state
              WHERE organization_id = $1 AND customer_tenant_id = $2`, [org, tenant])
         assert.equal(finalAuthority.rowCount, 1, mode)
         assert.equal(finalAuthority.rows[0].live, mode === 'tenant-rollback', mode)
         assert.equal(finalAuthority.rows[0].current_snapshot_id, null, mode)
         assert.ok(BigInt(finalAuthority.rows[0].source_revision) > BigInt(seededRevision),
           `${mode}: final source revision must advance`)
+        // THE EXACT committed shape, per outcome, derived from the two
+        // committed triggers rather than bounded. A rolled-back tenant delete
+        // leaves the audit write's append pending against a live authority; a
+        // committed delete folds nothing and DISCARDS that scope's appends
+        // while writing the tombstone, which is why pending reaches zero
+        // without the revision double-counting.
+        assert.deepEqual({
+          committed: finalAuthority.rows[0].committed_source_revision,
+          pending: finalAuthority.rows[0].pending_invalidations,
+        }, mode === 'tenant-rollback'
+          ? { committed: pointedRevision, pending: '1' }
+          : { committed: (BigInt(pointedRevision) + 1n).toString(), pending: '0' },
+        `${mode}: exact committed revision and pending count`)
         const retainedTenant = await auditWriter.query(
           'SELECT id FROM customer_tenants WHERE id = $1', [tenant])
         assert.equal(retainedTenant.rowCount, mode === 'tenant-rollback' ? 1 : 0, mode)
@@ -1616,21 +1712,107 @@ async function syncStateAuthorityFixture(context: import('node:test').TestContex
         WHERE organization_id = $1 AND customer_tenant_id = $2`, [scope.organizationId, scope.tenantId])
     return result.rows[0]
   }
+  // The committed row and its pending-append count, read from the same view so
+  // the mechanism can be checked separately from the semantics. `authority()`
+  // above answers "what is current"; this answers "what moved".
+  const committed = async (client: pg.Client, index: number) => {
+    const scope = scopes[index]
+    const result = await client.query<{
+      committed_source_revision: string; pending_invalidations: string
+    }>(`SELECT committed_source_revision::text, pending_invalidations::text
+          FROM tenant_health_source_authority_state
+         WHERE organization_id = $1 AND customer_tenant_id = $2`,
+    [scope.organizationId, scope.tenantId])
+    return result.rows[0]
+  }
+  // THE RESTRICTED READER'S REFUSAL, stated explicitly rather than inferred
+  // from an empty result.
+  //
+  // `tenant_health_source_authority_state` is granted to NOBODY but the owner,
+  // so a restricted role is refused outright: it never reads a filtered fold.
+  // The authority TABLE is granted to these fixtures' role on purpose, and row
+  // level security hides the row instead. Both halves are asserted, because
+  // "no privilege" and "no visible row" fail closed for different reasons and a
+  // widened view grant would silently replace one with the other.
+  //
+  // Privileged state verification stays with the observer; this only ever says
+  // what the restricted client itself can see.
+  const restrictedAuthorityHidden = async (client: pg.Client, index: number) => {
+    const scope = scopes[index]
+    const keys = [scope.organizationId, scope.tenantId]
+    await client.query('SAVEPOINT restricted_authority_probe')
+    try {
+      await assert.rejects(client.query(
+        `SELECT 1 FROM tenant_health_source_authority_state
+          WHERE organization_id = $1 AND customer_tenant_id = $2`, keys), (error: unknown) => {
+        assert.ok(sqlState('42501')(error) && error instanceof Error)
+        assert.match(error.message,
+          /permission denied for view tenant_health_source_authority_state/)
+        return true
+      })
+    } finally {
+      await client.query('ROLLBACK TO SAVEPOINT restricted_authority_probe')
+      await client.query('RELEASE SAVEPOINT restricted_authority_probe')
+    }
+    assert.equal((await client.query(
+      `SELECT 1 FROM tenant_health_source_authorities
+        WHERE organization_id = $1 AND customer_tenant_id = $2`, keys)).rowCount, 0,
+    'the authority row is granted to this role and hidden by RLS, not absent')
+  }
+  // ESTABLISHING CURRENT HEALTH GOES THROUGH THE PUBLISHER'S OWN FOLD.
+  //
+  // Before 20261130190300 the three integrated invalidators updated the
+  // authority row, so an invalidation and a raw pointer UPDATE in sequence left
+  // a pointed row. They now APPEND, and an append is only consumed by
+  // `tenant_health_begin_publication`. A raw pointer UPDATE therefore cannot
+  // make an evaluation current any more: the folding view hides the pointer for
+  // as long as anything is pending, and the pointer would also claim a revision
+  // the authority row has not reached, which the deferred exact-pointer key
+  // refuses at COMMIT.
+  //
+  // So this tags the way the publisher does -- fold, record against the folded
+  // row, point -- and then REQUIRES pending to be zero and the pointer to be
+  // visible. Hand-deleting the appends instead would establish the same visible
+  // state while asserting nothing about the fold, which is the one thing every
+  // witness below depends on.
   const tag = async (index: number) => {
     const scope = scopes[index], snapshot = randomUUID()
+    const keys = [scope.organizationId, scope.tenantId]
+    // Read from the WRITER, not the observer: the fold below runs in the
+    // writer's session, so this is exactly the set it will consume. An
+    // observer's count would exclude appends this session has not committed.
+    const pendingBefore = (await committed(writer, index)).pending_invalidations
     await writer.query('BEGIN')
-    await writer.query(`INSERT INTO tenant_health_snapshots
+    const begun = await writer.query<{
+      authority_found: boolean; authority_live: boolean
+      revision: string; folded: string
+    }>(`SELECT authority_found, authority_live,
+               authority_source_revision::text AS revision,
+               folded_appends::text AS folded
+          FROM public.tenant_health_begin_publication($1::uuid, $2::uuid)`, keys)
+    assert.equal(begun.rowCount, 1)
+    assert.equal(begun.rows[0].authority_found, true)
+    assert.equal(begun.rows[0].authority_live, true)
+    assert.equal(begun.rows[0].folded, pendingBefore,
+      'the fold must consume exactly the appends that were pending')
+    const tagged = await writer.query(`INSERT INTO tenant_health_snapshots
       (id, organization_id, customer_tenant_id, health_model_version, overall_status,
        payload, evaluated_at, source_incarnation, source_revision, observation_sequence)
       SELECT $1, organization_id, customer_tenant_id, 1, 'UNKNOWN', '{}'::jsonb,
         now(), incarnation, source_revision, 1 FROM tenant_health_source_authorities
-        WHERE organization_id = $2 AND customer_tenant_id = $3`, [snapshot, scope.organizationId, scope.tenantId])
-    await writer.query(`UPDATE tenant_health_source_authorities
-      SET current_snapshot_id = $1, current_observation_sequence = 1
-      WHERE organization_id = $2 AND customer_tenant_id = $3`, [snapshot, scope.organizationId, scope.tenantId])
+        WHERE organization_id = $2 AND customer_tenant_id = $3`, [snapshot, ...keys])
+    assert.equal(tagged.rowCount, 1)
+    const published = await writer.query<{ published: boolean }>(
+      `SELECT public.tenant_health_publish_pointer($1::uuid, $2::uuid, $3::uuid, 1::bigint)
+         AS published`, [...keys, snapshot])
+    assert.equal(published.rows[0].published, true)
     await writer.query('COMMIT')
     const result = await authority(observer, index)
     assert.equal(result.current_snapshot_id, snapshot)
+    assert.equal(result.current_observation_sequence, '1')
+    assert.deepEqual(await committed(observer, index), {
+      committed_source_revision: begun.rows[0].revision, pending_invalidations: '0',
+    }, 'a tagged scope has its revision on the row and nothing pending')
     return result
   }
   await writer.query('BEGIN')
@@ -1651,7 +1833,8 @@ async function syncStateAuthorityFixture(context: import('node:test').TestContex
   const invalidated = (before: Awaited<ReturnType<typeof authority>>) => ({ ...before,
     source_revision: (BigInt(before.source_revision) + 1n).toString(),
     current_snapshot_id: null, current_observation_sequence: '0' })
-  return { writer, observer, scopes, authority, tag, insert, invalidated }
+  return { writer, observer, scopes, authority, committed, restrictedAuthorityHidden,
+    tag, insert, invalidated }
 }
 
 test('HAW-70 sync-state create, claim, terminal outcomes and deletion invalidate only at their source commit',
@@ -1670,14 +1853,31 @@ test('HAW-70 sync-state create, claim, terminal outcomes and deletion invalidate
     ]
     for (let step = 0; step < changes.length; step++) {
       const before = await f.authority(f.observer, 0)
+      const committedBefore = await f.committed(f.observer, 0)
+      assert.equal(committedBefore.pending_invalidations, '0',
+        'each step starts from a tagged scope with nothing pending')
       const sourceBefore = (await f.observer.query('SELECT * FROM sync_states WHERE id = $1', [id])).rows
       await f.writer.query('BEGIN')
       assert.equal((await changes[step]()).rowCount, 1)
       assert.deepEqual(await f.authority(f.writer, 0), f.invalidated(before))
+      // THE MECHANISM: the sync-state statement APPENDED. It did not update the
+      // authority row, so it never held authority(organization, tenant) and
+      // cannot take part in the multi-statement direct-writer cycle. The
+      // effective state above is what the row-updating body used to commit.
+      assert.deepEqual(await f.committed(f.writer, 0), {
+        committed_source_revision: committedBefore.committed_source_revision,
+        pending_invalidations: '1',
+      }, 'one append, authority row untouched')
       assert.deepEqual(await f.authority(f.observer, 0), before, 'an independent session still sees the old current pointer')
+      assert.deepEqual(await f.committed(f.observer, 0), committedBefore,
+        'nor the uncommitted append')
       assert.deepEqual((await f.observer.query('SELECT * FROM sync_states WHERE id = $1', [id])).rows, sourceBefore)
       await f.writer.query('COMMIT')
       assert.deepEqual(await f.authority(f.observer, 0), f.invalidated(before))
+      assert.deepEqual(await f.committed(f.observer, 0), {
+        committed_source_revision: committedBefore.committed_source_revision,
+        pending_invalidations: '1',
+      }, 'and after commit the append is what carries the invalidation')
       assert.deepEqual(await f.authority(f.observer, 1), untouched)
       const sourceAfter = (await f.observer.query('SELECT * FROM sync_states WHERE id = $1', [id])).rows
       if (step === 5) assert.deepEqual(sourceAfter, [])
@@ -1874,10 +2074,20 @@ test('HAW-70 snapshot authority overflow rolls back source changes without resur
     const f = await syncStateAuthorityFixture(context)
     const id = randomUUID(), first = f.scopes[0]
     await insertHealthInputSnapshot(f, 0, 'AUTH_REGISTRATIONS', id)
+    // FOLD FIRST, THEN SEED THE BOUNDARY. The seeding input write leaves a
+    // pending append, and the effective revision is `row + pending`: setting
+    // the ROW to bigint maximum while an append is still pending makes the
+    // view's own addition overflow, so the fixture would raise 22003 on a READ
+    // before the source refusal under test ever ran. Tagging consumes the
+    // append, and the boundary is then seeded with pending at exactly zero.
+    await f.tag(0)
+    assert.equal((await f.committed(f.observer, 0)).pending_invalidations, '0')
     await f.writer.query(`UPDATE tenant_health_source_authorities SET source_revision = 9223372036854775807,
       current_snapshot_id = NULL, current_observation_sequence = 0 WHERE organization_id = $1 AND customer_tenant_id = $2`,
     [first.organizationId, first.tenantId])
     const before = await f.authority(f.observer, 0)
+    assert.equal(before.source_revision, '9223372036854775807',
+      'the effective revision is exactly exhausted, with nothing pending to add')
     const readSource = async () => (await f.observer.query(`SELECT * FROM tenant_entra_snapshots
       WHERE customer_tenant_id = $1 ORDER BY id`, [first.tenantId])).rows
     const sourceBefore = await readSource()
@@ -3150,6 +3360,17 @@ test('HAW-70 modeled license invalidation placement exposes the multi-row direct
     const invalidate = (client: pg.Client) => client.query(`UPDATE tenant_health_source_authorities
       SET source_revision = source_revision + 1, current_snapshot_id = NULL, current_observation_sequence = 0
       WHERE organization_id = $1 AND customer_tenant_id = $2 AND live`, [scope.organizationId, scope.tenantId])
+    // EACH MODELLED STATEMENT PAIR ADVANCES THE EFFECTIVE REVISION TWICE, and
+    // saying so is the point rather than an inconvenience: the INSTALLED
+    // invalidator appends one invalidation for the license UPDATE, and this
+    // model's own client-side authority UPDATE adds a second, row-locking one
+    // on top. Collapsing them to a single expected step would hide exactly the
+    // extra row-updating invalidation whose lock this witness exists to expose.
+    const modelled = (state: Awaited<ReturnType<typeof f.authority>>, pairs: number) => {
+      let projected = state
+      for (let step = 0; step < pairs * 2; step++) projected = f.invalidated(projected)
+      return projected
+    }
     const begin = async (client: pg.Client) => {
       await client.query('BEGIN')
       // Cover both 4s observation windows plus the <=5s detector and margin.
@@ -3196,16 +3417,26 @@ test('HAW-70 modeled license invalidation placement exposes the multi-row direct
           VALUES ($1, $2, $3, $4, 'HAW70_MODELED_CYCLE', '[{"witness":"baseline"}]'::jsonb, now())`,
         [rowIds[i], rowScope.organizationId, rowScope.tenantId, randomUUID()])
       }
+      // RE-TAG AFTER SEEDING. Each baseline license INSERT is itself a
+      // participating input write, so it appends and the folding view hides the
+      // pointer. The precondition this witness needs is a POINTED scope, so the
+      // seeded appends are folded through the publisher first -- the same
+      // boundary production uses -- rather than the precondition being relaxed.
+      for (let index = 0; index < f.scopes.length; index++) await f.tag(index)
       const before = await read()
       assert.equal(before.licenses.length, 4)
       assert.ok(before.authorities.every(a => a.live && a.current_snapshot_id !== null))
+      for (let index = 0; index < f.scopes.length; index++) {
+        assert.equal((await f.committed(f.observer, index)).pending_invalidations, '0',
+          'the modeled cycle starts from a fully folded scope')
+      }
       const { writerPid: collectorPid, deleterPid: directPid } = await snapshotRacePids(f.writer, f.observer, direct)
 
       await begin(f.writer)
       await f.writer.query('SELECT pg_advisory_xact_lock(hashtext($1))', [advisoryKey])
       assert.equal((await updateLicense(f.writer, rowIds[0], 'collector-first')).rowCount, 1)
       assert.equal((await invalidate(f.writer)).rowCount, 1)
-      assert.deepEqual(await f.authority(f.writer, 0), f.invalidated(before.authorities[0]))
+      assert.deepEqual(await f.authority(f.writer, 0), modelled(before.authorities[0], 1))
       assert.deepEqual(await read(), before, 'The first source and authority changes are not committed')
 
       await begin(direct)
@@ -3257,7 +3488,7 @@ test('HAW-70 modeled license invalidation placement exposes the multi-row direct
         assert.equal((await updateLicense(f.writer, id, 'serialized-control')).rowCount, 1)
         assert.equal((await invalidate(f.writer)).rowCount, 1)
       }
-      assert.deepEqual(await f.authority(f.writer, 0), f.invalidated(f.invalidated(before.authorities[0])))
+      assert.deepEqual(await f.authority(f.writer, 0), modelled(before.authorities[0], 2))
       assert.deepEqual(await read(), before)
       await f.writer.query('ROLLBACK')
       assert.deepEqual(await read(), before)
@@ -3450,6 +3681,24 @@ async function withRestrictedHealthWriter(
     await f.writer.query(`GRANT USAGE ON SCHEMA public TO "${role}"`)
     await f.writer.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON public.${table} TO "${role}"`)
     await f.writer.query(`GRANT SELECT, INSERT, UPDATE ON public.tenant_health_source_authorities TO "${role}"`)
+    // THE APPEND LOG IS GRANTED FOR THE SAME REASON THE AUTHORITY TABLE IS.
+    //
+    // After 20261130190300 the participating invalidators append, so an
+    // unguarded body reaches `tenant_health_source_invalidations` as well.
+    // Without these grants the negative control below would stop on a plain
+    // table ACL error, and the thing it exists to demonstrate -- that an
+    // RLS-subject writer commits a source change while SILENTLY invalidating
+    // nothing, because row level security hides the authority its append is
+    // filtered on -- would never be reached. Granting them is what makes the
+    // control discriminating: if RLS did not hide the authority, the append
+    // would succeed and the witness would see the invalidation.
+    //
+    // This is a role created and dropped inside this fixture. No production
+    // grant is widened, and the folding view stays granted to nobody.
+    await f.writer.query(`GRANT SELECT, INSERT, UPDATE, DELETE
+      ON public.tenant_health_source_invalidations TO "${role}"`)
+    await f.writer.query(`GRANT USAGE
+      ON SEQUENCE public.tenant_health_source_invalidations_id_seq TO "${role}"`)
     // UUID and identifiers are generated in this fixture, never caller input.
     await f.writer.query(`CREATE POLICY "${policy}" ON public.${table} FOR ALL TO "${role}"
       USING (organization_id IN (${policyOrganizations}))
@@ -3461,7 +3710,10 @@ async function withRestrictedHealthWriter(
     await f.writer.query('RESET ROLE')
     if ((await f.writer.query('SELECT 1 FROM pg_roles WHERE rolname = $1', [role])).rowCount) {
       await f.writer.query(`DROP POLICY IF EXISTS "${policy}" ON public.${table}`)
-      await f.writer.query(`REVOKE ALL ON public.${table}, public.tenant_health_source_authorities FROM "${role}"`)
+      await f.writer.query(`REVOKE ALL ON public.${table}, public.tenant_health_source_authorities,
+        public.tenant_health_source_invalidations FROM "${role}"`)
+      await f.writer.query(`REVOKE ALL
+        ON SEQUENCE public.tenant_health_source_invalidations_id_seq FROM "${role}"`)
       await f.writer.query(`REVOKE ALL ON SCHEMA public FROM "${role}"`)
       await f.writer.query(`DROP ROLE "${role}"`)
     }
@@ -3474,7 +3726,15 @@ function authorityRlsError(functionName: typeof healthGuardFunctions[number]) {
   return (error: unknown): boolean => {
     assert.ok(sqlState('42501')(error))
     assert.ok(error instanceof Error)
-    assert.match(error.message, /row-level security.*tenant_health_source_authorities/)
+    // EITHER PROTOCOL TABLE IS CORRECT, and which one appears is not this
+    // control's business. An appending invalidator reaches the append log and
+    // the authority table in ONE statement, and `row_security = off` raises
+    // during rewrite on whichever RLS-dependent relation the rewriter resolves
+    // first. Both relations are private to this protocol and carry RLS with no
+    // policies, so binding the error CLASS plus the ORIGIN function is the
+    // precise claim; binding a relation name would bind the rewrite order.
+    assert.match(error.message,
+      /row-level security.*tenant_health_source_(authorities|invalidations)/)
     assert.ok('where' in error && String(error.where).includes(`${functionName}()`),
       'The intended authority-writing trigger must reject, not an unrelated source ACL/policy')
     return true
@@ -3523,7 +3783,7 @@ for (const source of ['audit', 'sync-state'] as const) {
         await f.writer.query('SET LOCAL row_security = on')
         await f.writer.query(`SET LOCAL ROLE "${role}"`)
         assert.equal((await readSource(f.writer)).length, 1)
-        assert.equal(await f.authority(f.writer, 0), undefined, 'Live authority is hidden, not absent')
+        await f.restrictedAuthorityHidden(f.writer, 0)
         assert.equal((await update('unguarded-committed')).rowCount, 1)
         await f.writer.query('RESET ROLE')
         assert.deepEqual(await f.authority(f.writer, 0), before)
@@ -3541,7 +3801,7 @@ for (const source of ['audit', 'sync-state'] as const) {
           () => f.writer.query(`DELETE FROM public.${table} WHERE id = $1`, [id])]) {
           await beginRestricted()
           assert.equal((await readSource(f.writer)).length, 1)
-          assert.equal(await f.authority(f.writer, 0), undefined)
+          await f.restrictedAuthorityHidden(f.writer, 0)
           await assert.rejects(mutation(), authorityRlsError(fn))
           await f.writer.query('ROLLBACK')
           assert.deepEqual(await readSource(), staleSource)
@@ -3622,8 +3882,8 @@ for (const source of ['audit', 'sync-state'] as const) {
                 await f.writer.query(`ALTER FUNCTION public.${fn}() RESET row_security`)
                 await f.writer.query(`SET LOCAL ROLE "${role}"`)
                 assert.deepEqual(await readSource(f.writer), sourceBefore)
-                assert.equal(await f.authority(f.writer, 0), undefined)
-                assert.equal(await f.authority(f.writer, destination), undefined)
+                await f.restrictedAuthorityHidden(f.writer, 0)
+                await f.restrictedAuthorityHidden(f.writer, destination)
                 assert.equal((await move(0, destination)).rowCount, 1)
                 assert.deepEqual(await readSource(f.writer), movedSource)
                 await f.writer.query('RESET ROLE')
@@ -3641,8 +3901,8 @@ for (const source of ['audit', 'sync-state'] as const) {
               await beginRestricted()
               try {
                 assert.deepEqual(await readSource(f.writer), movedSource)
-                assert.equal(await f.authority(f.writer, 0), undefined)
-                assert.equal(await f.authority(f.writer, destination), undefined)
+                await f.restrictedAuthorityHidden(f.writer, 0)
+                await f.restrictedAuthorityHidden(f.writer, destination)
                 await assert.rejects(move(destination, 0), authorityRlsError(fn))
               } finally { await f.writer.query('ROLLBACK') }
               assert.deepEqual(await readSource(f.observer), movedSource)
@@ -3687,7 +3947,7 @@ test('HAW-70 tenant lifecycle authority writes reject an RLS-dependent source wr
       ] as const) {
         await beginRestricted()
         assert.equal((await f.writer.query('SELECT id FROM customer_tenants WHERE id = $1', [scope.tenantId])).rowCount, 1)
-        assert.equal(await f.authority(f.writer, 0), undefined)
+        await f.restrictedAuthorityHidden(f.writer, 0)
         await assert.rejects(mutation(), authorityRlsError(fn))
         await f.writer.query('ROLLBACK')
         assert.deepEqual(await readTenants(), tenantsBefore)
@@ -3718,7 +3978,7 @@ test('HAW-70 snapshot RLS and authority permissions fail closed while unrelated 
       for (const mutate of mutations) {
         await beginRestricted()
         assert.equal((await f.writer.query('SELECT id FROM tenant_entra_snapshots WHERE id = $1', [id])).rowCount, 1)
-        assert.equal(await f.authority(f.writer, 0), undefined, 'Authority is hidden, not absent')
+        await f.restrictedAuthorityHidden(f.writer, 0)
         await assert.rejects(mutate(), authorityRlsError('tenant_health_invalidate_on_input_snapshot_change'))
         await f.writer.query('ROLLBACK')
         assert.deepEqual(await readSource(), sourceBefore)

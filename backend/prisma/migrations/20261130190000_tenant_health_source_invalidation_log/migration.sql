@@ -23,11 +23,20 @@
 -- other, with the publisher, or with tenant lifecycle, so for these five the
 -- cycle class does not exist rather than being narrowed.
 --
--- WHAT IS NOT CHANGED. The three integrated invalidators keep their reviewed
--- row-updating placement, their exact revision deltas and their documented
--- residual limitation. This log does not retrofit them. The effective state
--- below therefore folds BOTH mechanisms: the row's own revision, which those
--- three advance, plus pending appends from the five.
+-- WHAT THIS MIGRATION DOES NOT YET CHANGE. As committed here, the three
+-- integrated invalidators keep their row-updating placement and their
+-- documented residual limitation, so the effective state below folds BOTH
+-- mechanisms: the row's own revision, which those three advance, plus pending
+-- appends from the five.
+--
+-- SUPERSEDED BY 20261130190300, which retrofits those three onto this log as
+-- well. From that migration onward NO participating source updates the
+-- authority row, and the fold's two inputs become the row revision -- which
+-- only the publisher, the tenant insert and the tombstone move -- plus pending
+-- appends from all eight sources. The observable contract stated below is
+-- unchanged by that retrofit, which is what made it safe; this paragraph
+-- exists so the committed record is not read as still describing the live
+-- placement.
 --
 -- OBSERVABLE CONTRACT. `tenant_health_source_authority_state` reports exactly
 -- what a row-updating invalidator would have committed for the same statements:

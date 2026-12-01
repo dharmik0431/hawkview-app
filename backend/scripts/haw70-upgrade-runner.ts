@@ -11,11 +11,12 @@ import { inspectSelectedNamespaceAgainstBaseline } from './haw70-upgrade-git-sou
 import {
   HAW70_WITNESS_QUERIES, Haw70WitnessMismatch, assertAuthorityBackfill,
   assertBaselineHistoryRetained, assertExactHistory, assertHistoryAdditions,
-  assertCleanupPostconditions, assertLegacyTagsNull, assertNoOp, assertRowsUnchanged,
+  assertCleanupIntermediate, assertCleanupPostconditions,
+  assertLegacyTagsNull, assertNoOp, assertRowsUnchanged,
   assertUpgradedCatalog,
   buildHaw70LegacyFixture,
 } from './haw70-upgrade-witness.js'
-import type { Haw70AuthorityRow, Haw70FixtureIdentifiers, Haw70HistoryRow, Haw70SnapshotTagRow } from './haw70-upgrade-witness.js'
+import type { Haw70AuthorityRow, Haw70AuthorityStateRow, Haw70FixtureIdentifiers, Haw70HistoryRow, Haw70SnapshotTagRow } from './haw70-upgrade-witness.js'
 
 /**
  * HAW-70 STAGED UPGRADE DRIVER — real, and deliberately UNREGISTERED.
@@ -600,45 +601,77 @@ export async function executeHaw70UpgradeStages(
     // retention strings, so a delete that removed nothing -- or one that left
     // the wrong tombstone -- still reported success.
     phase = 'cleanup'
+    // The incarnation is the one the backfill minted and must be unchanged
+    // through both stages: a row carrying a different incarnation is a
+    // different authority, not a preserved one.
+    const mintedIncarnation = (tenant: string): string => {
+      const row = authorities.find(entry => entry.customer_tenant_id === tenant)
+      if (row === undefined) throw new Haw70WitnessMismatch('authority backfill missing tenant')
+      return row.incarnation
+    }
     const deletedSnapshots = await rows<{ id: string }>('cleanup:snapshots',
       'DELETE FROM "tenant_health_snapshots" WHERE "customer_tenant_id" = ANY($1::uuid[]) RETURNING "id"',
       [fixtureTenants])
     const deletedSyncStates = await rows<{ id: string }>('cleanup:syncStates',
       'DELETE FROM "sync_states" WHERE "id" = ANY($1::uuid[]) RETURNING "id"',
       [[identifiers.syncState]])
+
+    // ---- THE INTERMEDIATE WITNESS, before any tenant is deleted -----------
+    //
+    // This is the only point at which the sibling's sync-state invalidation is
+    // distinguishable. After 20261130190300 that invalidator APPENDS, so the
+    // sibling is committed revision 1 with one pending append -- effective 2 --
+    // while still live, and the other two scopes are untouched at 1 with
+    // nothing pending. The tenant deletion then discards every scope's pending
+    // appends while advancing each row once, so AFTER it all three tombstones
+    // read committed 2 / pending 0 and a missing or doubled sibling
+    // invalidation would be invisible in the final state.
+    //
+    // phase stays 'cleanup': this runs inside cleanup and a failure here is a
+    // cleanup failure, named precisely by its own check.
+    assertCleanupIntermediate(
+      await rows<Haw70AuthorityStateRow>('authorityState',
+        HAW70_WITNESS_QUERIES.authorityState, [fixtureTenants]),
+      [
+        { organization: identifiers.organizations.primary,
+          tenant: identifiers.tenants.withSnapshots,
+          incarnation: mintedIncarnation(identifiers.tenants.withSnapshots),
+          committedRevision: '1', pending: '0', effectiveRevision: '1' },
+        // The sibling owns the deleted sync-state row: one append, still live.
+        { organization: identifiers.organizations.primary,
+          tenant: identifiers.tenants.sibling,
+          incarnation: mintedIncarnation(identifiers.tenants.sibling),
+          committedRevision: '1', pending: '1', effectiveRevision: '2' },
+        { organization: identifiers.organizations.secondary,
+          tenant: identifiers.tenants.otherOrganization,
+          incarnation: mintedIncarnation(identifiers.tenants.otherOrganization),
+          committedRevision: '1', pending: '0', effectiveRevision: '1' },
+      ])
+
     const deletedTenants = await rows<{ id: string }>('cleanup:tenants',
       'DELETE FROM "customer_tenants" WHERE "id" = ANY($1::uuid[]) RETURNING "id"',
       [fixtureTenants])
 
     // THE EXPECTED FINAL LIFECYCLE STATE, derived from the committed triggers
-    // rather than assumed to be uniform.
+    // rather than assumed.
     //
-    // Backfill wrote revision 1 for all three. Cleanup then deletes, in order:
-    // snapshots (no non-TRUNCATE trigger on that relation, so no effect),
-    // the sibling's sync-state row, and the three tenants.
-    //
-    // `tenant_health_sync_state_delete_invalidate`
-    // (20261114191500) advances `source_revision + 1` for the matching
-    // authority WHERE `authority.live`, so the SIBLING alone goes 1 -> 2 while
-    // still live. `tenant_health_tombstone_on_tenant_delete` (20261113021500)
-    // then advances every deleted tenant's authority and marks it dead, so the
-    // sibling reaches 3 and the other two reach 2.
-    //
-    // The incarnation is the one the backfill minted and must be unchanged: a
-    // tombstone carrying a different incarnation is a different authority.
-    const mintedIncarnation = (tenant: string): string => {
-      const row = authorities.find(entry => entry.customer_tenant_id === tenant)
-      if (row === undefined) throw new Haw70WitnessMismatch('authority backfill missing tenant')
-      return row.incarnation
-    }
+    // Backfill wrote revision 1 for all three. Cleanup deleted the snapshots
+    // (no non-TRUNCATE trigger on that relation, so nothing moved), then the
+    // sibling's sync-state row, which APPENDED one invalidation, and then the
+    // three tenants. `tenant_health_tombstone_on_tenant_delete`, as replaced by
+    // 20261130190100, advances each deleted scope's authority row by exactly
+    // one, marks it dead, clears the exact pointer, zeroes the sequence and
+    // DELETES that scope's pending appends. So every tombstone is committed
+    // revision 2 with zero pending -- UNIFORM, because the sibling's append was
+    // discarded rather than folded, and that is what the intermediate witness
+    // above exists to prove rather than assume.
     const expectedTombstones = [
       { organization: identifiers.organizations.primary,
         tenant: identifiers.tenants.withSnapshots,
         incarnation: mintedIncarnation(identifiers.tenants.withSnapshots), revision: '2' },
-      // The sibling owns the deleted sync-state row, so it invalidates first.
       { organization: identifiers.organizations.primary,
         tenant: identifiers.tenants.sibling,
-        incarnation: mintedIncarnation(identifiers.tenants.sibling), revision: '3' },
+        incarnation: mintedIncarnation(identifiers.tenants.sibling), revision: '2' },
       { organization: identifiers.organizations.secondary,
         tenant: identifiers.tenants.otherOrganization,
         incarnation: mintedIncarnation(identifiers.tenants.otherOrganization), revision: '2' },
@@ -664,18 +697,20 @@ export async function executeHaw70UpgradeStages(
         HAW70_WITNESS_QUERIES.fixtureSyncStates, [[identifiers.syncState]])).length,
       remainingTenants: (await rows<Record<string, unknown>>('fixtureTenants',
         HAW70_WITNESS_QUERIES.fixtureTenants, [fixtureTenants])).length,
-      authorities: await rows<Haw70AuthorityRow>('authorities',
-        HAW70_WITNESS_QUERIES.authorities, [fixtureTenants]),
+      authorities: await rows<Haw70AuthorityStateRow>('authorityState',
+        HAW70_WITNESS_QUERIES.authorityState, [fixtureTenants]),
       organizations: await rows<Record<string, unknown>>('fixtureOrganizations',
         HAW70_WITNESS_QUERIES.fixtureOrganizations,
         [[identifiers.organizations.primary, identifiers.organizations.secondary]]),
     }, { snapshots: identifiers.snapshots.length, syncStates: 1,
       tenants: fixtureTenants.length, organizations: 2, tombstones: expectedTombstones })
     retained.push('tenant_health_source_authorities: three verified tombstones, live=false, '
-      + 'pointer null, sequence 0, revisions 2/3/2 for with-snapshots/sibling/other-organization')
+      + 'pointer null, sequence 0, committed revision 2 and zero pending appends for '
+      + 'with-snapshots/sibling/other-organization')
     retained.push('organizations: the two fixture organizations, kept so the tombstones are not cascaded away')
-    retained.push('sync-state deletion advanced the sibling authority 1->2 before tenant deletion '
-      + 'advanced all three, which is why the sibling tombstone is at revision 3')
+    retained.push('sync-state deletion appended one invalidation for the sibling, verified while it was '
+      + 'still live as committed 1 / pending 1 / effective 2; tenant deletion then advanced every '
+      + 'authority row once and discarded its scope pending appends, so all three tombstones are at 2')
 
     phase = 'completed'
     counts.deployments = deployments

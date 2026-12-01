@@ -154,6 +154,26 @@ export const HAW70_WITNESS_QUERIES = Object.freeze({
       "live", "current_snapshot_id", "current_observation_sequence"::text AS current_observation_sequence
     FROM "tenant_health_source_authorities" WHERE "customer_tenant_id" = ANY($1::uuid[])
     ORDER BY "customer_tenant_id"`,
+  /**
+   * THE EFFECTIVE AUTHORITY STATE, which is what the candidate's own readers
+   * use. Only valid after the candidate set, because the view arrives with
+   * 20261130190000.
+   *
+   * It carries BOTH halves deliberately: the folded `source_revision` and
+   * pointer that a reader sees, and the `committed_source_revision` /
+   * `pending_invalidations` pair that says whether a source statement moved the
+   * authority row or appended. After 20261130190300 the participating writers
+   * append, so a witness that reads only the row cannot see an invalidation at
+   * all, and one that reads only the fold cannot tell which mechanism produced
+   * it.
+   */
+  authorityState: `SELECT "organization_id", "customer_tenant_id", "incarnation",
+      "source_revision"::text AS source_revision, "live", "current_snapshot_id",
+      "current_observation_sequence"::text AS current_observation_sequence,
+      "committed_source_revision"::text AS committed_source_revision,
+      "pending_invalidations"::text AS pending_invalidations
+    FROM "tenant_health_source_authority_state" WHERE "customer_tenant_id" = ANY($1::uuid[])
+    ORDER BY "customer_tenant_id"`,
   /** Key COLUMNS bound, not merely the flags: a unique index over the wrong
    * columns is still unique, valid and ready. */
   exactIndex: `SELECT i."indisunique", i."indisvalid", i."indisready",
@@ -420,6 +440,12 @@ export interface Haw70AuthorityRow {
   readonly live: boolean
   readonly current_snapshot_id: string | null
   readonly current_observation_sequence: string
+}
+
+/** One scope's effective state, with the mechanism that produced it. */
+export interface Haw70AuthorityStateRow extends Haw70AuthorityRow {
+  readonly committed_source_revision: string
+  readonly pending_invalidations: string
 }
 
 /**
@@ -728,36 +754,89 @@ export function assertUpgradedCatalog(observed: {
 
 /** The second deployment must change nothing that was verified. */
 /**
- * WHAT CLEANUP ACTUALLY LEFT BEHIND, observed rather than declared, and bound
- * to the OWNED IDENTITIES with their own expected revision.
+ * CLEANUP IS OBSERVED IN TWO STAGES, because the two committed triggers it
+ * fires do different things and only one of them touches the sibling.
  *
- * The previous form required revision 2 for every retained authority. That is
- * wrong, and it would have failed a CORRECT physical upgrade, because two
- * committed triggers fire during cleanup and one of them touches only the
- * sibling:
+ * 1. INTERMEDIATE, while every tenant is still live. Cleanup deletes the
+ *    snapshots (no non-TRUNCATE trigger on that relation, so nothing moves),
+ *    then the SIBLING's sync-state row. After 20261130190300 the sync-state
+ *    invalidator APPENDS instead of updating the authority row, so the sibling
+ *    is observed as `committed_source_revision` 1 with `pending_invalidations`
+ *    1 -- an EFFECTIVE revision of 2 -- while the other two scopes stay at 1
+ *    with nothing pending. This is the stage the old expectation encoded as a
+ *    final revision of 3, which it no longer is.
  *
- *  - `20261114191500_tenant_health_sync_state_source_revision` installs
- *    `tenant_health_sync_state_delete_invalidate`, which on a sync-state
- *    DELETE advances `source_revision + 1` for the matching authority WHERE
- *    `authority.live`, clearing the pointer and zeroing the sequence. Cleanup
- *    deletes the sibling's sync-state row, so the sibling's authority goes
- *    1 -> 2 while it is still live.
- *  - `20261113021500_tenant_health_tenant_deletion_tombstone` then advances
- *    every deleted tenant's authority again and marks it dead, so the sibling
- *    reaches 3 and the other two reach 2.
+ * 2. FINAL, after the tenants are deleted.
+ *    `20261130190100_tenant_health_lifecycle_discards_pending` advances each
+ *    deleted scope's authority row by exactly one, marks it dead, clears the
+ *    exact pointer, zeroes the sequence AND DISCARDS that scope's pending
+ *    appends. So all three tombstones land on committed revision 2 with zero
+ *    pending: the sibling's invalidation is not counted twice, because the
+ *    tombstone consumed its scope's appends rather than folding them.
  *
- * `tenant_health_snapshots` carries no non-TRUNCATE trigger, so deleting the
- * snapshots first advances nothing.
- *
- * The expectation is therefore PER IDENTITY, and the incarnation must be the
- * one the backfill minted: a tombstone for a different incarnation is a
- * different authority, not a preserved one.
+ * The expectation is PER IDENTITY, and the incarnation must be the one the
+ * backfill minted: a tombstone for a different incarnation is a different
+ * authority, not a preserved one.
  */
 export interface Haw70ExpectedTombstone {
   readonly organization: string
   readonly tenant: string
   readonly incarnation: string
+  /** The committed row revision, which is also the effective one at pending 0. */
   readonly revision: string
+}
+
+/** One scope's expected state while cleanup is still mid-flight. */
+export interface Haw70ExpectedPendingScope {
+  readonly organization: string
+  readonly tenant: string
+  readonly incarnation: string
+  readonly committedRevision: string
+  readonly pending: string
+  readonly effectiveRevision: string
+}
+
+/**
+ * THE INTERMEDIATE WITNESS: the sibling's sync-state deletion is observed while
+ * its authority is STILL LIVE, before any tenant is deleted.
+ *
+ * This is where a missing or doubled invalidation is now detectable. Once the
+ * tombstone has run, every scope sits on committed revision 2 with zero
+ * pending, so the final state can no longer distinguish "the sibling was never
+ * invalidated" from "it was": that distinction lives here, in the pending count
+ * and the effective revision, and nowhere else.
+ */
+export function assertCleanupIntermediate(
+  observed: readonly Haw70AuthorityStateRow[],
+  expected: readonly Haw70ExpectedPendingScope[],
+): void {
+  if (observed.length !== expected.length) fail('cleanup intermediate inventory')
+  const byScope = new Map(observed
+    .map(row => [`${row.organization_id}:${row.customer_tenant_id}`, row]))
+  if (byScope.size !== observed.length) fail('cleanup intermediate duplication')
+  for (const scope of expected) {
+    const row = byScope.get(`${scope.organization}:${scope.tenant}`)
+    if (row === undefined) fail('cleanup intermediate scope')
+    if (row.live !== true) fail('cleanup intermediate liveness')
+    if (row.incarnation !== scope.incarnation) fail('cleanup intermediate incarnation')
+    // EXACT on all three. The committed revision proves the invalidator did
+    // not take the authority row; the pending count proves how many appends
+    // it produced; the effective revision proves the fold reports what a
+    // row-updating invalidator would have committed. A bound such as `>= 1`
+    // on pending would accept a double invalidation.
+    if (row.committed_source_revision !== scope.committedRevision) {
+      fail('cleanup intermediate committed revision')
+    }
+    if (row.pending_invalidations !== scope.pending) {
+      fail('cleanup intermediate pending count')
+    }
+    if (row.source_revision !== scope.effectiveRevision) {
+      fail('cleanup intermediate effective revision')
+    }
+    // A pending append hides current health; an unpointed scope stays unpointed.
+    if (row.current_snapshot_id !== null) fail('cleanup intermediate pointer')
+    if (row.current_observation_sequence !== '0') fail('cleanup intermediate sequence')
+  }
 }
 
 export function assertCleanupPostconditions(observed: {
@@ -767,7 +846,7 @@ export function assertCleanupPostconditions(observed: {
   readonly remainingSnapshots: number
   readonly remainingSyncStates: number
   readonly remainingTenants: number
-  readonly authorities: readonly Haw70AuthorityRow[]
+  readonly authorities: readonly Haw70AuthorityStateRow[]
   readonly organizations: readonly Record<string, unknown>[]
 }, expected: {
   readonly snapshots: number; readonly syncStates: number; readonly tenants: number
@@ -793,8 +872,15 @@ export function assertCleanupPostconditions(observed: {
     const row = byScope.get(`${tombstone.organization}:${tombstone.tenant}`)
     if (row === undefined) fail('retained tombstone scope')
     if (row.incarnation !== tombstone.incarnation) fail('retained tombstone incarnation')
-    // EXACT, per identity. A lower bound such as `>= 2` would accept a
-    // sibling that never invalidated, which is the whole point of the check.
+    // EXACT, per identity, on BOTH the committed row and the fold. The
+    // tombstone discards its scope's pending appends rather than folding them,
+    // so a correct final state has the two equal with nothing pending. A lower
+    // bound such as `>= 2` would accept a double increment, and reading only
+    // the fold would accept an append the tombstone failed to discard.
+    if (row.committed_source_revision !== tombstone.revision) {
+      fail('retained tombstone committed revision')
+    }
+    if (row.pending_invalidations !== '0') fail('retained tombstone pending discard')
     if (row.source_revision !== tombstone.revision) fail('retained tombstone revision')
     if (row.live !== false) fail('retained tombstone liveness')
     if (row.current_snapshot_id !== null) fail('retained tombstone pointer')

@@ -592,15 +592,49 @@ test('HAW-70 folding against an existing pointer commits instead of violating th
     assert.deepEqual(await f.state(tenantId), repointed,
       'a zero-consumption dedupe exit leaves the pointer exactly as it was')
 
-    // And the dedupe exit AFTER a consuming fold also commits. The review named
-    // this as the second non-repointing exit with the same consequence.
+    // AND A DEDUPE EXIT AFTER A CONSUMING FOLD ALSO COMMITS -- the second
+    // non-repointing exit the review named, with the same deferred-key
+    // consequence before the correction.
+    //
+    // It has to be reached with a capture taken BEFORE the append. A capture
+    // taken AFTER one belongs to the new effective revision, so it is
+    // publishable and the fold repoints; the dedupe exit it would take is the
+    // CURRENT one, which requires a pointer the fold just cleared. Capturing
+    // first makes the capture stale by exactly one, which is what sends the
+    // evaluation down the non-current branch.
+    const staleCapture = await f.observe(tenantId)
+    assert.ok(staleCapture !== null)
     await f.oldSourceWrite(tenantId)
-    const afterAppend = await f.observe(tenantId)
-    const deduped = await f.publish(tenantId, afterAppend, candidate(), () => false)
+    const deduped = await f.publish(tenantId, staleCapture, candidate(), () => false)
     assert.equal(deduped.foldedAppends, 1n, 'this exit folded')
-    assert.equal((await f.state(tenantId)).current_snapshot_id, null)
-    assert.equal((await f.state(tenantId)).pending_invalidations, '0')
-    void deduped
+    assert.equal(deduped.action, 'deduplicated', 'and it exited without repointing')
+    assert.ok(!deduped.currency.current)
+    assert.equal(deduped.currency.reason, 'SOURCE_SUPERSEDED')
+    const afterStale = await f.state(tenantId)
+    assert.equal(afterStale.current_snapshot_id, null)
+    assert.equal(afterStale.current_observation_sequence, '0')
+    assert.equal(afterStale.pending_invalidations, '0')
+    assert.equal(afterStale.source_revision,
+      String(BigInt(repointed.source_revision) + 1n))
+
+    // THE CONTROL FOR THE OTHER DIRECTION, kept explicitly: a capture taken
+    // AFTER an append is the FIRST valid observation of the new revision, so
+    // the same callback that answers "unchanged" must NOT suppress it -- the
+    // only admissible dedupe predecessor is the snapshot the authority
+    // currently points at, and a consuming fold leaves none. It must publish
+    // and leave a new current pointer.
+    await f.oldSourceWrite(tenantId)
+    const freshAfterAppend = await f.publish(
+      tenantId, await f.observe(tenantId), candidate(), () => false)
+    assert.equal(freshAfterAppend.action, 'published',
+      'a fresh capture after an append is the first valid observation of its revision')
+    assert.equal(freshAfterAppend.foldedAppends, 1n)
+    assert.ok(freshAfterAppend.currency.current)
+    const afterFresh = await f.state(tenantId)
+    assert.ok(afterFresh.current_snapshot_id !== null)
+    assert.equal(afterFresh.pending_invalidations, '0')
+    assert.equal(afterFresh.source_revision,
+      String(BigInt(repointed.source_revision) + 2n))
   })
 
 test('HAW-70 dedupe cannot suppress the first valid observation of a new source revision',

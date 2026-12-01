@@ -128,7 +128,8 @@ const TRUNCATE_GUARDS = [
  * transcribed from the migration SQL. The earlier list held two, because the
  * scope held three relations and omitted exactly the ones the HAW-70
  * invalidators live on -- `sync_states` above all, whose delete invalidator is
- * what advances the sibling authority during cleanup. It then held eleven on
+ * what APPENDS the sibling authority's invalidation during cleanup, observed by
+ * the intermediate witness while that authority is still live. It then held eleven on
  * six relations; 20261130190200 added the tenant row's missing UPDATE and the
  * four child sources, each with all three operations; and 20261130190300 added
  * the overflow headroom guard on the append log, which is a non-TRUNCATE
@@ -165,8 +166,10 @@ const WRITER_TRIGGERS = [
     'tenant_health_invalidate_on_tenant_input_change', 'AFTER', 'STATEMENT', { on_insert: true }),
   writer('m365_activity_subscriptions', 'tenant_health_subscription_update_invalidate',
     'tenant_health_invalidate_on_tenant_input_change', 'AFTER', 'STATEMENT', { on_update: true }),
-  // THE TRIGGER THAT DETERMINES CLEANUP: deleting the sibling's sync-state
-  // row advances that live authority 1 -> 2 before the tenant delete.
+  // THE TRIGGER THE INTERMEDIATE WITNESS OBSERVES: deleting the sibling's
+  // sync-state row appends one invalidation against that still-live authority,
+  // so its effective revision reads 2 over a committed 1 before the tenant
+  // delete discards the append and writes the tombstone at 2.
   writer('sync_states', 'tenant_health_sync_state_delete_invalidate',
     'tenant_health_invalidate_on_sync_state_change', 'AFTER', 'STATEMENT', { on_delete: true }),
   writer('sync_states', 'tenant_health_sync_state_insert_invalidate',
@@ -383,6 +386,10 @@ interface Store {
   snapshotIds: string[]
   syncState: string
   contentMatchedTranscription: boolean
+  /** Set once the sibling's sync-state row is deleted, which is the stage the
+   *  intermediate witness observes: its invalidation is an APPEND, visible as
+   *  pending, and the tenant deletion later discards it. */
+  syncStateDeleted: boolean
   cleaned: boolean
 }
 interface Ctx { call: number; parameters: readonly unknown[]; store: Store; base: Rows }
@@ -400,7 +407,8 @@ function fakeBoundary(overrides: Record<string, Override> = {}, options: {
   const deploys: Haw70DeployRequest[] = []
   const counts = new Map<string, number>()
   const store: Store = { orgs: { primary: '', secondary: '' }, tenants: [], snapshotIds: [],
-    syncState: '', contentMatchedTranscription: false, cleaned: false }
+    syncState: '', contentMatchedTranscription: false, syncStateDeleted: false,
+    cleaned: false }
   const qualified: Haw70QualifyRequest[] = []
   let closed = 0
   let connected = 0
@@ -445,21 +453,39 @@ function fakeBoundary(overrides: Record<string, Override> = {}, options: {
           status: 'ACTIVE' }))
       case 'snapshotTags': return store.snapshotIds.map(id => ({ id,
         source_incarnation: null, source_revision: null, observation_sequence: null }))
-      // After cleanup these are the TOMBSTONES the committed delete trigger
-      // writes: live false, pointer cleared, sequence zero, revision 1 -> 2.
-      // After cleanup these are the TOMBSTONES the committed triggers write.
-      // The revisions are NOT uniform: cleanup deletes the sibling's
-      // sync-state row first, and
-      // `tenant_health_sync_state_delete_invalidate` advances that live
-      // authority 1 -> 2; the tenant delete then advances all three and marks
-      // them dead, so the sibling (index 1) reaches 3 and the others reach 2.
+      // The RAW authority rows. Backfill writes revision 1, live, unpointed.
+      // After the tenant deletion each row is a TOMBSTONE: the committed
+      // replacement in 20261130190100 advances the row by exactly one, marks it
+      // dead, clears the pointer, zeroes the sequence and DISCARDS that scope's
+      // pending appends -- so all three land on 2, uniformly. The sibling's
+      // sync-state invalidation is NOT a second increment here, because after
+      // 20261130190300 that invalidator appends instead of touching the row,
+      // and the tombstone discards the append rather than folding it. The
+      // sibling's invalidation is therefore observable only at the intermediate
+      // stage, which is what `authorityState` below serves.
       case 'authorities': return store.tenants.map((tenant, index) => ({
         organization_id: index === 2 ? store.orgs.secondary : store.orgs.primary,
         customer_tenant_id: tenant,
         incarnation: `0000000${index}-0000-4000-8000-00000000000${index}`,
-        source_revision: store.cleaned ? (index === 1 ? '3' : '2') : '1',
+        source_revision: store.cleaned ? '2' : '1',
         live: !store.cleaned,
         current_snapshot_id: null, current_observation_sequence: '0' }))
+      // The EFFECTIVE state, read twice: once mid-cleanup with the sibling's
+      // append still pending against a live authority, and once after the
+      // tenant deletion with every scope tombstoned and nothing pending.
+      case 'authorityState': return store.tenants.map((tenant, index) => {
+        const committed = store.cleaned ? 1n : 0n
+        const pending = !store.cleaned && store.syncStateDeleted && index === 1 ? 1n : 0n
+        return {
+          organization_id: index === 2 ? store.orgs.secondary : store.orgs.primary,
+          customer_tenant_id: tenant,
+          incarnation: `0000000${index}-0000-4000-8000-00000000000${index}`,
+          source_revision: (1n + committed + pending).toString(),
+          live: !store.cleaned,
+          current_snapshot_id: null, current_observation_sequence: '0',
+          committed_source_revision: (1n + committed).toString(),
+          pending_invalidations: pending.toString() }
+      })
       case 'exactIndex': return copy(CATALOG.exactIndex)
       case 'constraints': return copy(CATALOG.constraints)
       case 'authorityRelation': return copy(CATALOG.authorityRelation)
@@ -469,7 +495,10 @@ function fakeBoundary(overrides: Record<string, Override> = {}, options: {
       case 'writerTriggers': return copy(WRITER_TRIGGERS)
       // DELETE ... RETURNING "id": the rows the driver now counts.
       case 'cleanup:snapshots': return store.snapshotIds.map(id => ({ id }))
-      case 'cleanup:syncStates': return [{ id: store.syncState }]
+      case 'cleanup:syncStates': {
+        store.syncStateDeleted = true
+        return [{ id: store.syncState }]
+      }
       case 'cleanup:tenants': {
         const deleted = store.tenants.map(id => ({ id }))
         store.cleaned = true
@@ -1149,35 +1178,93 @@ test('each independently authored defect fails at its own check and stops the ru
       'cleanup deleted tenant count'],
     ['residual snapshots after cleanup', { fixtureSnapshots: ctx => ctx.call <= 4 ? ctx.base
       : [{ id: 'left-behind' }] }, 'cleanup residual snapshots'],
-    ['tombstone still live', { authorities: ctx => ctx.store.cleaned
+    // ---- THE INTERMEDIATE WITNESS, where the sibling invalidation lives ---
+    //
+    // THIS IS WHERE THE MISSING AND DOUBLED INVALIDATION CASES NOW BELONG.
+    // After 20261130190300 the sync-state invalidator appends, and the
+    // 20261130190100 tombstone DISCARDS a deleted scope's pending appends
+    // instead of folding them, so every correct tombstone sits on committed
+    // revision 2 with zero pending. A uniform final state is therefore the
+    // VALID one, and it can no longer tell a sibling that was invalidated from
+    // one that never was. The mid-cleanup pending count and effective revision
+    // can, so the mutants move here rather than being dropped.
+    ['sibling never invalidated', { authorityState: ctx => ctx.store.cleaned ? ctx.base
+      : ctx.base.map((row, i) => i === 1
+        ? { ...row, source_revision: '1', pending_invalidations: '0' } : row) },
+    'cleanup intermediate pending count'],
+    ['sibling invalidated twice', { authorityState: ctx => ctx.store.cleaned ? ctx.base
+      : ctx.base.map((row, i) => i === 1
+        ? { ...row, source_revision: '3', pending_invalidations: '2' } : row) },
+    'cleanup intermediate pending count'],
+    ['a non-sibling also invalidated mid-cleanup', { authorityState: ctx => ctx.store.cleaned
+      ? ctx.base
+      : ctx.base.map((row, i) => i === 0
+        ? { ...row, source_revision: '2', pending_invalidations: '1' } : row) },
+    'cleanup intermediate pending count'],
+    // The append must not have moved the authority ROW. A sibling whose
+    // committed revision advanced took the authority row lock, which is the
+    // mechanism the retrofit removed.
+    ['sibling invalidation updated the authority row', { authorityState: ctx => ctx.store.cleaned
+      ? ctx.base
+      : ctx.base.map((row, i) => i === 1
+        ? { ...row, committed_source_revision: '2', pending_invalidations: '0' } : row) },
+    'cleanup intermediate committed revision'],
+    // And the fold must report `committed + pending`. A view that reported the
+    // row alone would hide every append from every reader.
+    ['effective revision does not include the pending append', { authorityState: ctx =>
+      ctx.store.cleaned ? ctx.base
+        : ctx.base.map((row, i) => i === 1 ? { ...row, source_revision: '1' } : row) },
+    'cleanup intermediate effective revision'],
+    ['authority already dead mid-cleanup', { authorityState: ctx => ctx.store.cleaned ? ctx.base
+      : ctx.base.map(row => ({ ...row, live: false })) },
+    'cleanup intermediate liveness'],
+    ['pending append left a pointer standing', { authorityState: ctx => ctx.store.cleaned
+      ? ctx.base
+      : ctx.base.map((row, i) => i === 1
+        ? { ...row, current_snapshot_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' } : row) },
+    'cleanup intermediate pointer'],
+    ['intermediate incarnation replaced', { authorityState: ctx => ctx.store.cleaned ? ctx.base
+      : ctx.base.map((row, i) => i === 1
+        ? { ...row, incarnation: 'ffffffff-ffff-4fff-8fff-ffffffffffff' } : row) },
+    'cleanup intermediate incarnation'],
+    ['intermediate scope missing', { authorityState: ctx => ctx.store.cleaned ? ctx.base
+      : ctx.base.map((row, i) => i === 1
+        ? { ...row, organization_id: '77777777-7777-4777-8777-777777777777' } : row) },
+    'cleanup intermediate scope'],
+    // ---- the FINAL tombstones ---------------------------------------------
+    ['tombstone still live', { authorityState: ctx => ctx.store.cleaned
       ? ctx.base.map(row => ({ ...row, live: true })) : ctx.base }, 'retained tombstone liveness'],
-    ['tombstone revision not incremented', { authorities: ctx => ctx.store.cleaned
-      ? ctx.base.map(row => ({ ...row, source_revision: '1' })) : ctx.base },
+    ['tombstone revision not incremented', { authorityState: ctx => ctx.store.cleaned
+      ? ctx.base.map(row => ({ ...row, source_revision: '1', committed_source_revision: '1' }))
+      : ctx.base }, 'retained tombstone committed revision'],
+    ['tombstone revision incremented twice', { authorityState: ctx => ctx.store.cleaned
+      ? ctx.base.map((row, i) => i === 1
+        ? { ...row, source_revision: '3', committed_source_revision: '3' } : row) : ctx.base },
+    'retained tombstone committed revision'],
+    // THE DISCARD IS PART OF THE TOMBSTONE. An append the tombstone failed to
+    // discard would leave a dead scope whose effective revision keeps moving,
+    // and the uniform committed revision alone would not notice.
+    ['tombstone left a pending append behind', { authorityState: ctx => ctx.store.cleaned
+      ? ctx.base.map((row, i) => i === 1
+        ? { ...row, source_revision: '3', pending_invalidations: '1' } : row) : ctx.base },
+    'retained tombstone pending discard'],
+    ['tombstone fold disagrees with its own row', { authorityState: ctx => ctx.store.cleaned
+      ? ctx.base.map((row, i) => i === 1 ? { ...row, source_revision: '3' } : row) : ctx.base },
     'retained tombstone revision'],
-    // THE NEGATIVE CASE FOR THE SIBLING INVALIDATION. If the sync-state
-    // delete had not advanced the sibling, every tombstone would sit at 2 --
-    // which is exactly what the previous uniform expectation required, so
-    // this case would have PASSED under it while the correct state failed.
-    ['sibling never invalidated', { authorities: ctx => ctx.store.cleaned
-      ? ctx.base.map(row => ({ ...row, source_revision: '2' })) : ctx.base },
-    'retained tombstone revision'],
-    ['sibling invalidated twice', { authorities: ctx => ctx.store.cleaned
-      ? ctx.base.map((row, i) => i === 1 ? { ...row, source_revision: '4' } : row) : ctx.base },
-    'retained tombstone revision'],
-    ['a non-sibling also invalidated', { authorities: ctx => ctx.store.cleaned
-      ? ctx.base.map((row, i) => i === 0 ? { ...row, source_revision: '3' } : row) : ctx.base },
-    'retained tombstone revision'],
-    ['tombstone incarnation replaced', { authorities: ctx => ctx.store.cleaned
+    ['tombstone incarnation replaced', { authorityState: ctx => ctx.store.cleaned
       ? ctx.base.map((row, i) => i === 1
         ? { ...row, incarnation: 'ffffffff-ffff-4fff-8fff-ffffffffffff' } : row) : ctx.base },
     'retained tombstone incarnation'],
-    ['tombstone for an unrelated scope', { authorities: ctx => ctx.store.cleaned
+    ['tombstone for an unrelated scope', { authorityState: ctx => ctx.store.cleaned
       ? ctx.base.map((row, i) => i === 1
         ? { ...row, organization_id: '77777777-7777-4777-8777-777777777777' } : row) : ctx.base },
     'retained tombstone scope'],
-    ['tombstone pointer still set', { authorities: ctx => ctx.store.cleaned
+    ['tombstone pointer still set', { authorityState: ctx => ctx.store.cleaned
       ? ctx.base.map(row => ({ ...row, current_snapshot_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' }))
       : ctx.base }, 'retained tombstone pointer'],
+    ['tombstone sequence not zeroed', { authorityState: ctx => ctx.store.cleaned
+      ? ctx.base.map(row => ({ ...row, current_observation_sequence: '4' })) : ctx.base },
+    'retained tombstone sequence'],
     ['organizations cascaded away', { fixtureOrganizations: () => [] },
       'retained organization inventory'],
   ]
