@@ -2753,8 +2753,10 @@ async function licenseCollectorAuthorityWitness(
           `${name}: RUNNING changed the effective authority separately`)
         assert.equal(outside.authority[0].source_revision, before.authority[0].source_revision,
           `${name}: and it did so without taking the authority row`)
-        assert.deepEqual(outside.ledger, [{ source_table: 'sync_states', appended: '1' }],
-          `${name}: exactly one committed append, from the sync-state transition`)
+        assert.deepEqual(ledgerDelta(before.ledger, outside.ledger),
+          [{ source_table: 'sync_states', appended: '1' }],
+          `${name}: exactly one committed append since this step began, from the `
+            + 'sync-state RUNNING transition')
         assert.equal(outside.effective[0].current_snapshot_id, null)
         // THE RAW ROW IS IDENTICAL INSIDE AND OUTSIDE the open collector
         // transaction, which is the actual claim the old "no installed license
@@ -2765,9 +2767,20 @@ async function licenseCollectorAuthorityWitness(
           `${name}: no participating source writer moves the authority row`)
         assert.equal(inside.effective[0].committed_source_revision,
           outside.effective[0].committed_source_revision, `${name}: nor the committed revision`)
-        assert.ok(BigInt(inside.effective[0].pending_invalidations)
-          >= BigInt(outside.effective[0].pending_invalidations),
-        `${name}: the writer sees at least its own appends`)
+        // THE TRANSACTION-LOCAL DELTA, exactly. The open collector has already
+        // written its licence statements at this boundary, so its own view
+        // CANNOT equal the observer's: it sees its uncommitted appends and the
+        // observer does not. The difference is named rather than bounded -- a
+        // `>=` here would pass for any number of extra appends, including ones
+        // from a writer that should not have participated at all.
+        const insideDelta = ledgerDelta(outside.ledger, inside.ledger)
+        assert.deepEqual(insideDelta,
+          [{ source_table: 'tenant_licenses', appended: '3' }],
+          `${name}: the collector's own two SKU upserts and one removal delete, and `
+            + 'nothing else, are visible inside its transaction')
+        assert.equal(BigInt(inside.effective[0].source_revision),
+          BigInt(outside.effective[0].source_revision) + ledgerTotal(insideDelta),
+          `${name}: the effective revision inside the transaction advances by exactly those`)
         // THE LEDGER IS REPORTED, not yet pinned to an exact multiset. The
         // registered run is what establishes which statements of this collector
         // append and how many times each does; pinning a number here before
@@ -2861,26 +2874,32 @@ async function licenseCollectorAuthorityWitness(
       // commits.
       assert.equal(after.authority[0].source_revision, before.authority[0].source_revision,
         `${name}: no participating source writer moves the authority row`)
-      context.diagnostic(`${name}: append ledger ${JSON.stringify(after.ledger)}`)
-      // THE LICENCE COUNT IS READ BACK FROM THE REGISTERED RUN, not derived from
-      // what the collector looks like it should do. I derived two -- an upsert
-      // and a delete -- and the run measured THREE, so three is what this
-      // collector issues against this registered input and three is what is
-      // pinned. The abort variants measured none, which is the property that
-      // matters either way: a collection that does not commit appends nothing
-      // from its own statements, while the sync-state transitions always do
-      // because they commit in their own transactions.
-      assert.deepEqual(after.ledger, abort
+      // THE PER-RUN DELTA, named from the service's own statements rather than
+      // copied from a measurement.
+      //
+      // `tenant-sync.service.ts` upserts each returned SKU and deletes the
+      // removed one, so a first collection of two returned SKUs over an
+      // inventory holding one of them plus one removed SKU issues three
+      // participating licence statements: two upserts and one non-empty delete.
+      // The sync-state RUNNING and terminal transitions always append, because
+      // each commits in its own transaction whatever the collection does. A
+      // collection that does not commit contributes none of its own.
+      //
+      // Stated as a DELTA because the ledger is cumulative: an absolute tally
+      // is only right for a fixture's first collection, and adding one to an
+      // earlier effective revision double-counts every append before it.
+      const stepDelta = ledgerDelta(before.ledger, after.ledger)
+      context.diagnostic(`${name}: per-run append delta ${JSON.stringify(stepDelta)}`
+        + ` over baseline ${JSON.stringify(before.ledger)}`)
+      assert.deepEqual(stepDelta, abort
         ? [{ source_table: 'sync_states', appended: '2' }]
         : [{ source_table: 'sync_states', appended: '2' },
           { source_table: 'tenant_licenses', appended: '3' }],
-      `${name}: RUNNING and terminal state always append; the licence statements `
-        + 'append only when the collection commits')
+      `${name}: two sync-state transitions always, plus the collector's two SKU `
+        + 'upserts and one removal delete only when its transaction commits')
       assert.equal(BigInt(after.effective[0].source_revision),
-        BigInt(before.effective[0].source_revision)
-          + after.ledger.reduce((total: bigint, row: { appended: string }) =>
-            total + BigInt(row.appended), 0n),
-      `${name}: the effective revision advanced by exactly those appends`)
+        BigInt(before.effective[0].source_revision) + ledgerTotal(stepDelta),
+      `${name}: the effective revision advanced by exactly this step's appends`)
       assert.equal(after.effective[0].current_snapshot_id, null)
       if (abort) {
         assert.deepEqual(after.inventory, before.inventory)
@@ -3295,7 +3314,15 @@ test('HAW-70 actual LICENSES publication blocks its audit producer and leaves th
           current_snapshot_id::text
           FROM tenant_health_source_authorities
           WHERE organization_id = $1::uuid AND customer_tenant_id = $2::uuid`, values))[0]
-        return { inventory, snapshots, work, state, raw, evidence, authority, committedAuthority }
+        // And the per-source ledger, read through the SAME client, so an open
+        // transaction's own appends are counted in its own view and nobody
+        // else's.
+        const ledger = (await query(`SELECT source_table, count(*)::text AS appended
+          FROM tenant_health_source_invalidations
+          WHERE organization_id = $1::uuid AND customer_tenant_id = $2::uuid
+          GROUP BY source_table ORDER BY source_table`, values)) as AppendLedger
+        return { inventory, snapshots, work, state, raw, evidence, authority,
+          committedAuthority, ledger }
       }
       const readObserver = (index = 0) => read(observerQuery, index)
       const initial = await readObserver(), sibling = await readObserver(1), otherOrganization = await readObserver(2)
@@ -3349,12 +3376,34 @@ test('HAW-70 actual LICENSES publication blocks its audit producer and leaves th
       let expectedRevision = 2n
       let afterReceipt: ((transaction: any) => Promise<void>) | undefined
       const receiptAttempts: Array<{ revision: bigint; count: number; pid: number }> = []
+      // THE ORIGINAL THROW, RECORDED AT THE TRANSACTION BOUNDARY.
+      //
+      // The service translates a precommit failure into a sanitized incident
+      // and a structured `microsoft_collection_failed` warning, so neither the
+      // log nor the incident payload is guaranteed to carry what actually went
+      // wrong -- the registered run could only say HAWKVIEW_INTERNAL with a
+      // null provider status. This is the last point at which the exception is
+      // still itself: whatever the collector's work function rejects with,
+      // including an assertion thrown by one of the hooks below, is recorded
+      // with its stack and then RETHROWN UNCHANGED, so nothing is swallowed and
+      // no control is affected. Redacted for URL-shaped text first.
+      const transactionThrows: string[] = []
       const publicationDb = new Proxy(database, {
         get(target, property) {
           if (property === '$transaction') return (work: (transaction: any) => Promise<unknown>, options?: any) =>
             target.$transaction(transaction => {
               let baselineWrites = 0, receiptCalls = 0
-              return work(new Proxy(transaction, {
+              const record = (error: unknown): never => {
+                const chain: string[] = []
+                for (let current: unknown = error, depth = 0; current !== undefined
+                  && current !== null && depth < 4; depth += 1) {
+                  chain.push(redact(current))
+                  current = (current as { cause?: unknown }).cause
+                }
+                transactionThrows.push(chain.join(' <- ').slice(0, 900))
+                throw error
+              }
+              return Promise.resolve(work(new Proxy(transaction, {
                 get(client, field) {
                   if (field === 'tenantEntraSnapshot') return new Proxy(client.tenantEntraSnapshot, {
                     get(delegate, operation) {
@@ -3392,7 +3441,7 @@ test('HAW-70 actual LICENSES publication blocks its audit producer and leaves th
                   const value = Reflect.get(client, field, client)
                   return typeof value === 'function' ? value.bind(client) : value
                 },
-              }))
+              }))).catch(record)
             }, options)
           const value = Reflect.get(target, property, target)
           return typeof value === 'function' ? value.bind(target) : value
@@ -3409,7 +3458,8 @@ test('HAW-70 actual LICENSES publication blocks its audit producer and leaves th
         // datasource string can reach a diagnostic.
         publishIncident: async (...args: unknown[]) => assert.fail(
           'The complete synthetic source must not publish a failure. '
-          + `incident=${redact(JSON.stringify(args)).slice(0, 900)} `
+          + `threw=${JSON.stringify(transactionThrows.slice(-2))} `
+          + `incident=${redact(JSON.stringify(args)).slice(0, 700)} `
           + `logged=${JSON.stringify(logged.slice(-8))}`),
         publishIncidentIfMissingInTransaction: async () => assert.fail('The exact license event is not a security notice') }
       const builder = new ChangeEvidenceService(database)
@@ -3477,13 +3527,28 @@ test('HAW-70 actual LICENSES publication blocks its audit producer and leaves th
         assert.ok(inside.evidence.every(row => row.source === 'SNAPSHOT_DIFFERENCE'))
         assert.deepEqual(inside.state, gap.state)
         // THERE IS AN INSTALLED LICENCE INVALIDATOR -- 20261130190200 added it --
-        // and the claim this assertion is actually making is the stronger one:
-        // it APPENDS, so it never touches the authority ROW this projection
-        // reads, inside the publishing transaction or outside it.
-        assert.deepEqual(inside.authority, gap.authority,
-          'the publishing transaction sees the same effective state as the observer')
+        // and it APPENDS, which splits this into two different claims.
+        //
+        // The authority ROW is untouched, inside the publishing transaction and
+        // outside it, because no participating source writer takes it.
         assert.deepEqual(inside.committedAuthority, gap.committedAuthority,
           'the installed licence invalidator appends; it never moves the authority row')
+        // The EFFECTIVE state cannot match, and asserting that it did was
+        // wrong: this transaction has already written its licence changes, so
+        // it sees its own uncommitted appends and the observer does not. The
+        // difference is named -- `tenant-sync.service.ts` upserts each returned
+        // SKU and deletes the removed one, and this fixture returns one new SKU
+        // over an inventory holding one old one, so two participating licence
+        // statements -- and the outside state is required to be unmoved.
+        const publishedDelta = ledgerDelta(gap.ledger, inside.ledger)
+        assert.deepEqual(publishedDelta,
+          [{ source_table: 'tenant_licenses', appended: '2' }],
+          'one SKU upsert and one removal delete, and nothing else, inside the publication')
+        assert.equal(BigInt(inside.authority.source_revision),
+          BigInt(gap.authority.source_revision) + ledgerTotal(publishedDelta),
+          'the effective revision inside the publication advances by exactly those')
+        assert.deepEqual({ ...inside.authority, source_revision: gap.authority.source_revision },
+          gap.authority, 'and nothing else about the effective state moved')
         await assertReceiptTimestamp(query)
         assert.deepEqual(await readObserver(), gap, 'Publication and receipt are still uncommitted')
 
@@ -3540,9 +3605,26 @@ test('HAW-70 actual LICENSES publication blocks its audit producer and leaves th
       assert.equal(pending.state[0].consecutive_failures, 0)
       assert.ok(pending.state[0].last_successful_at)
       assert.equal(resolved, 1)
+      // THE LICENCE PUBLICATION DOES ADVANCE THE EFFECTIVE REVISION. It appends,
+      // so the old claim that it "does not" was true only of the authority ROW.
+      // The advance is the per-run delta from this step's baseline: the
+      // sync-state RUNNING and terminal transitions, the raw audit insert, and
+      // the publication's own SKU upsert and removal delete.
+      const publishedRun = ledgerDelta(initial.ledger, pending.ledger)
+      context.diagnostic(`license publication per-run append delta ${JSON.stringify(publishedRun)}`
+        + ` over baseline ${JSON.stringify(initial.ledger)}`)
+      assert.deepEqual(publishedRun, [
+        { source_table: 'directory_audit_logs', appended: '1' },
+        { source_table: 'sync_states', appended: '2' },
+        { source_table: 'tenant_licenses', appended: '2' },
+      ], 'RUNNING, the raw audit insert, the terminal state and the publication\'s two '
+        + 'licence statements each append exactly once')
       assert.deepEqual(pending.authority, { ...f.invalidated(initial.authority),
-        source_revision: (BigInt(initial.authority.source_revision) + 3n).toString() },
-      'RUNNING, raw audit and terminal state each advance authority; license publication does not')
+        source_revision: (BigInt(initial.authority.source_revision)
+          + ledgerTotal(publishedRun)).toString() },
+      'and the effective revision advanced by exactly those appends, with the row untouched')
+      assert.deepEqual(pending.committedAuthority, initial.committedAuthority,
+        'no participating source writer moved the authority row')
       assert.deepEqual(await readObserver(1), sibling); assert.deepEqual(await readObserver(2), otherOrganization)
       assert.equal((await f.observer.query<{ blocked: boolean }>(
         'SELECT $1::int = ANY(pg_blocking_pids($2::int)) AS blocked', [receiptAttempts[0].pid, blockedProducerPid])).rows[0].blocked, false)
@@ -4390,6 +4472,38 @@ const HAW70_REGISTERED_INPUT_RELATIONS: readonly string[] = [
   'sync_states', 'tenant_collection_field_states', 'tenant_connections',
   'tenant_entra_snapshots', 'tenant_licenses',
 ]
+
+/**
+ * THE APPEND LEDGER IS CUMULATIVE, so only DIFFERENCES mean anything.
+ *
+ * Nothing folds these fixtures' pending rows, so every append a case makes
+ * stays in `tenant_health_source_invalidations` for the rest of that fixture's
+ * life. An ABSOLUTE per-source tally is therefore only correct for the FIRST
+ * collection of a run, and adding a whole absolute tally to an earlier
+ * effective revision double-counts everything that came before it. Repeated
+ * collections, retries and replays are exactly the cases this fixture exists
+ * to cover, so the expectations below are stated as per-run deltas against the
+ * state captured at the start of that step.
+ */
+type AppendLedger = readonly { source_table: string; appended: string }[]
+const ledgerDelta = (before: AppendLedger, after: AppendLedger): AppendLedger => {
+  const baseline = new Map(before.map(row => [row.source_table, BigInt(row.appended)]))
+  const delta: { source_table: string; appended: string }[] = []
+  for (const row of after) {
+    const moved = BigInt(row.appended) - (baseline.get(row.source_table) ?? 0n)
+    assert.ok(moved >= 0n,
+      `${row.source_table}: an append ledger can only grow between folds, saw ${moved}`)
+    if (moved > 0n) delta.push({ source_table: row.source_table, appended: moved.toString() })
+  }
+  for (const [table, count] of baseline) {
+    assert.ok(after.some(row => row.source_table === table) || count === 0n,
+      `${table}: appends disappeared without a fold`)
+  }
+  return delta.sort((left, right) => (left.source_table < right.source_table ? -1
+    : left.source_table > right.source_table ? 1 : 0))
+}
+const ledgerTotal = (ledger: AppendLedger): bigint =>
+  ledger.reduce((total, row) => total + BigInt(row.appended), 0n)
 
 const healthGuardFunctions = [
   'tenant_health_assert_fold_headroom',

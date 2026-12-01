@@ -1161,6 +1161,31 @@ test('each independently authored defect fails at its own check and stops the ru
     'writer trigger inventory'],
     ['writer trigger disabled', { writerTriggers: ctx => ctx.base.map((row, i) =>
       i === 0 ? { ...row, tgenabled: 'D' } : row) }, 'writer trigger enabled'],
+    // THE APPEND LOG'S ORGANIZATION CLEANUP, SELECTED BY NAME. The index-based
+    // mutants above happen to land on whichever trigger sorts first; these name
+    // the one trigger that replaced a foreign-key cascade, so losing it would
+    // leave a deleted organization's pending rows behind with every other
+    // writer still present and the inventory still the right size.
+    ['organization cleanup absent', { writerTriggers: ctx => ctx.base.filter(row =>
+      row.tgname !== 'tenant_health_discard_organization_invalidations') },
+    'writer trigger inventory'],
+    ['organization cleanup re-pointed at another function', { writerTriggers: ctx =>
+      ctx.base.map(row => row.tgname === 'tenant_health_discard_organization_invalidations'
+        ? { ...row, function_name: 'tenant_health_tombstone_on_tenant_delete' } : row) },
+    'writer trigger inventory'],
+    ['organization cleanup fires on the wrong event', { writerTriggers: ctx =>
+      ctx.base.map(row => row.tgname === 'tenant_health_discard_organization_invalidations'
+        ? { ...row, on_delete: false, on_insert: true } : row) },
+    'writer trigger inventory'],
+    ['organization cleanup disabled', { writerTriggers: ctx =>
+      ctx.base.map(row => row.tgname === 'tenant_health_discard_organization_invalidations'
+        ? { ...row, tgenabled: 'D' } : row) }, 'writer trigger enabled'],
+    // REPLICA-ONLY is the quiet one: the trigger exists, is enabled and has the
+    // right definition, but fires only on a replica, so an ordinary
+    // organization deletion on the primary runs it never.
+    ['organization cleanup replica-only', { writerTriggers: ctx =>
+      ctx.base.map(row => row.tgname === 'tenant_health_discard_organization_invalidations'
+        ? { ...row, tgenabled: 'R' } : row) }, 'writer trigger origin'],
     // ---- the second deployment, now compared over ALL observed state -----
     ['authority drift on the second read', { authorities: ctx => ctx.call === 1 ? ctx.base
       : ctx.base.map(row => ({ ...row, source_revision: '2' })) }, 'second deployment no-op'],
