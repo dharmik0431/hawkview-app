@@ -87,10 +87,10 @@ const REVIEWED_ANCHOR = '53e2df6b7371e4479f747aaac3365c9c7bf9dc2b'
  */
 const REVIEWED_PINS = Object.freeze({
   baselineCommit: '8acedbf42fffa9e9933d454280a7567589c33507',
-  reviewedCandidateCommit: '14ac8657282776b9b87c3f3e2443ab76adcd21a1',
+  reviewedCandidateCommit: '9c464669449a52c5c3b2b987ad38e09152256cdf',
   baselineSelectedFiles: 86,
   candidateSelectedFiles: 105,
-  manifestDigest: 'a58a98a6475668bdf54530ef405ad13a1cb912c683b31130649d99d0503511eb',
+  manifestDigest: '9328650d7dfbc7c26859e29d4ca4ce34bbbd763aff951724572b8cd5893c5cd8',
 })
 
 test('the reviewed policy oracle is itself well formed', () => {

@@ -1,8 +1,8 @@
 {
   "baselineCommit": "8acedbf42fffa9e9933d454280a7567589c33507",
-  "reviewedCandidateCommit": "14ac8657282776b9b87c3f3e2443ab76adcd21a1",
+  "reviewedCandidateCommit": "9c464669449a52c5c3b2b987ad38e09152256cdf",
   "baselineDigest": "8b78626ed93ca6e10c6f3a636603541b7eec77357b6207bad3bfddace6582fa0",
-  "candidateDigest": "cf1edcddfb0663f421de8ed4211cbe3d7e4414e087dbd33ef4a997f45a2b06f2",
+  "candidateDigest": "dfaceb75caed7a2c463f5f9bfe6fb1f0f73890c4b1a4f4102f2935803ff44b36",
   "baselineFiles": [
     {
       "path": "backend/package-lock.json",
@@ -939,12 +939,12 @@
     {
       "path": "backend/prisma/migrations/20261130190200_tenant_health_remaining_input_writers/migration.sql",
       "mode": "100644",
-      "sha256": "57bf1cb5b333607cf565b41f2ac92401dce40e8e333762cfe9b2300459d6e5f2"
+      "sha256": "e91fc418fe614d6a5bcc60e13aeaa07104507e74d0333d869cf2a0d620dd73e4"
     },
     {
       "path": "backend/prisma/migrations/20261130190300_tenant_health_fold_coherence_and_retrofit/migration.sql",
       "mode": "100644",
-      "sha256": "7a5ec085aef6f4d7a13b6d9701540a7bf8d873d1a3b86197c01cbee7c36e1170"
+      "sha256": "fb86b79384a5dd61960528edbf0b48710a0498eec9f11ee8859525fb2db0c651"
     },
     {
       "path": "backend/prisma/migrations/20261130190400_tenant_health_fold_headroom_reserve/migration.sql",
