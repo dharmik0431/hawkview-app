@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, normalize, relative, resolve } from 'node:path';
 
 /**
@@ -17,14 +17,21 @@ import { dirname, isAbsolute, join, normalize, relative, resolve } from 'node:pa
  * of released source. Every file is the exact blob at the pinned commit, and
  * the receipt records its sha256 so a reviewer can verify that independently.
  *
- * The one deliberate binding. `src/generated/prisma/*` does not exist at any
- * commit -- it is a build output of `prisma generate` -- so the closure cannot
- * resolve it from Git. The materializer therefore writes two re-export files
- * that bind those specifiers to the repository's REAL generated client. That
- * is not a stub and not type-only scaffolding: it is the actual client, which
- * is also exactly what the witness needs, because the released application is
- * being run against the MIGRATED candidate schema. Both bindings are recorded
- * in the receipt with their reason and their own hashes.
+ * The generated client is the OLD one, generated here. `src/generated/prisma/*`
+ * exists at no commit -- it is a `prisma generate` output -- so the closure
+ * cannot resolve it from Git. Re-exporting the candidate checkout's client
+ * would have been wrong: a deployed old process does not acquire a
+ * candidate-generated client when the database migrates, and the two schemas
+ * differ in snapshot source tags, relations and authority models, so query,
+ * selection and serialization behaviour can differ. The materializer therefore
+ * generates the client from the OLD schema blob under the OLD config, with the
+ * repository's installed generator, and records every output hash.
+ *
+ * The dependency tree is shared deliberately, not assumed. `package.json`,
+ * `package-lock.json`, `prisma.config.ts` and `tsconfig.json` are verified
+ * byte-identical at the released and candidate commits before anything is
+ * generated, so reusing the installed packages invents no version drift. Only
+ * `schema.prisma` differs, which is the whole point.
  */
 
 const HEX40 = /^[0-9a-f]{40}$/;
@@ -56,8 +63,12 @@ export function resolveRelative(fromPath, specifier) {
 export function materializeHaw70ReleasedApp(input) {
   require_(Boolean(input) && typeof input === 'object' && !Array.isArray(input), 'input must be an object');
   const { repositoryRoot, releasedCommit, entryPoints, scratchParent } = input;
-  require_(Object.keys(input).sort().join(',') === 'entryPoints,releasedCommit,repositoryRoot,scratchParent',
-    'exact input keys are required');
+  require_(Object.keys(input).sort().join(',')
+    === 'candidateCommit,entryPoints,releasedCommit,repositoryRoot,scratchParent',
+  'exact input keys are required');
+  require_(typeof input.candidateCommit === 'string' && HEX40.test(input.candidateCommit),
+    'candidateCommit must be a raw 40-hex commit');
+  require_(input.candidateCommit !== input.releasedCommit, 'the two identities must differ');
   require_(typeof repositoryRoot === 'string' && isAbsolute(repositoryRoot), 'repositoryRoot must be absolute');
   require_(typeof releasedCommit === 'string' && HEX40.test(releasedCommit), 'releasedCommit must be a raw 40-hex commit');
   require_(typeof scratchParent === 'string' && isAbsolute(scratchParent), 'scratchParent must be absolute');
@@ -125,24 +136,68 @@ export function materializeHaw70ReleasedApp(input) {
   const buildConfiguration = Object.freeze({ path: 'tsconfig.json', sourcePath: 'backend/tsconfig.json',
     bytes: tsconfig.length, sha256: sha256(tsconfig) });
 
-  // THE ONE BINDING, written last so it cannot shadow a real released file.
-  const bindings = [];
-  const generatedDirectory = join(repositoryRoot, 'backend', 'src', 'generated', 'prisma');
-  for (const name of ['client', 'enums']) {
-    const servedPath = `${GENERATED_PREFIX}${name}.ts`;
-    require_(!written.some((file) => file.path === servedPath), 'a generated binding must not replace a released file');
-    const body = `// Bound by haw70-released-app-materializer: the released commit has no\n`
-      + `// generated client, because it is a build output. This re-exports the\n`
-      + `// REAL generated client for the migrated candidate schema, which is the\n`
-      + `// schema the released application is deliberately being run against.\n`
-      + `export * from ${JSON.stringify(join(generatedDirectory, `${name}.js`))}\n`;
-    const absolute = join(appRoot, servedPath);
-    mkdirSync(dirname(absolute), { recursive: true });
-    writeFileSync(absolute, body, { mode: 0o644 });
-    bindings.push({ path: servedPath, bytes: Buffer.byteLength(body), sha256: sha256(body),
-      bound_to: join(generatedDirectory, `${name}.js`),
-      reason: 'generated build output, absent from every commit; bound to the real client for the migrated schema' });
+  // DEPENDENCY AND TOOL IDENTITY, verified before anything is generated. These
+  // four are byte-identical at both commits, which is what makes reusing the
+  // installed packages correct rather than an invented drift.
+  const sharedPaths = ['backend/package.json', 'backend/package-lock.json',
+    'backend/prisma.config.ts', 'backend/tsconfig.json'];
+  const sharedBlobs = {};
+  for (const path of sharedPaths) {
+    const released = blobAt(repositoryRoot, releasedCommit, path);
+    const candidate = blobAt(repositoryRoot, input.candidateCommit, path);
+    require_(released !== null && candidate !== null, `missing dependency manifest: ${path}`);
+    require_(released.equals(candidate),
+      `${path} differs between the released and candidate commits; dependency identity is not established`);
+    sharedBlobs[path] = sha256(released);
   }
+  const schemaBlob = blobAt(repositoryRoot, releasedCommit, 'backend/prisma/schema.prisma');
+  const configBlob = blobAt(repositoryRoot, releasedCommit, 'backend/prisma.config.ts');
+  require_(schemaBlob !== null && configBlob !== null, 'the released commit must carry its schema and prisma config');
+  const candidateSchema = blobAt(repositoryRoot, input.candidateCommit, 'backend/prisma/schema.prisma');
+  require_(candidateSchema !== null && !schemaBlob.equals(candidateSchema),
+    'the released and candidate schemas must differ, or there is no mixed-version case to witness');
+  mkdirSync(join(appRoot, 'prisma'), { recursive: true });
+  writeFileSync(join(appRoot, 'prisma', 'schema.prisma'), schemaBlob, { mode: 0o644 });
+  writeFileSync(join(appRoot, 'prisma.config.ts'), configBlob, { mode: 0o644 });
+
+  // GENERATE THE OLD CLIENT. Closed environment: no ambient routing, no dotenv
+  // (the config imports `dotenv/config`), and a URL that is a generator input
+  // rather than a database -- `prisma generate` never connects.
+  const cliEntry = join(repositoryRoot, 'backend', 'node_modules', 'prisma', 'build', 'index.js');
+  const toolVersion = JSON.parse(readFileSync(
+    join(repositoryRoot, 'backend', 'node_modules', 'prisma', 'package.json'), 'utf8')).version;
+  const generated = spawnSync(process.execPath, [cliEntry, 'generate', '--config', join(appRoot, 'prisma.config.ts')], {
+    cwd: appRoot, encoding: 'utf8', timeout: 300_000,
+    env: { PATH: '/usr/bin:/bin', HOME: process.env.HOME ?? '/tmp', TZ: 'UTC', LANG: 'C', LC_ALL: 'C',
+      DOTENV_CONFIG_PATH: '/dev/null',
+      DATABASE_URL: 'postgresql://generate-only:generate-only@127.0.0.1:1/generate_only?schema=public' },
+  });
+  require_(generated.status === 0,
+    `old client generation failed: ${(generated.stderr || generated.stdout || '').slice(0, 900)}`);
+  const generatedRoot = join(appRoot, GENERATED_PREFIX.replace(/\/$/, ''));
+  const walkGenerated = (directory, prefix = '') => readdirSync(directory, { withFileTypes: true })
+    .flatMap((entry) => entry.isDirectory()
+      ? walkGenerated(join(directory, entry.name), `${prefix}${entry.name}/`)
+      : [`${prefix}${entry.name}`]);
+  const clientFiles = walkGenerated(generatedRoot).sort().map((relativePath) => {
+    const bytes = readFileSync(join(generatedRoot, relativePath));
+    return { path: `${GENERATED_PREFIX}${relativePath}`, bytes: bytes.length, sha256: sha256(bytes) };
+  });
+  require_(clientFiles.some((file) => file.path === `${GENERATED_PREFIX}client.ts`),
+    'the generated old client must provide client.ts, which is what the closure imports');
+
+  // IT MUST BE THE OLD CLIENT. The candidate schema adds these; a client that
+  // knows them was generated from the wrong schema, so refuse rather than run a
+  // mixed-version witness against the wrong identity.
+  const candidateOnly = ['TenantHealthSourceAuthority', 'TenantHealthSourceInvalidation',
+    'sourceIncarnation', 'observationSequence'];
+  const generatedText = clientFiles.map((file) => readFileSync(join(appRoot, file.path), 'utf8')).join('\n');
+  for (const name of candidateOnly) {
+    require_(!generatedText.includes(name),
+      `the generated client names ${name}, so it is not the released-schema client`);
+  }
+  require_(generatedText.includes('TenantHealthSnapshot'),
+    'the generated client must still carry the shared TenantHealthSnapshot model');
 
   const receipt = Object.freeze({
     kind: 'haw70-released-app-materialization-v1',
@@ -154,8 +209,28 @@ export function materializeHaw70ReleasedApp(input) {
     fileCount: written.length,
     byteTotal: written.reduce((total, file) => total + file.bytes, 0),
     files: Object.freeze(written.map((file) => Object.freeze({ ...file }))),
-    bindings: Object.freeze(bindings.map((binding) => Object.freeze({ ...binding }))),
     buildConfiguration,
+    candidateCommit: input.candidateCommit,
+    dependencyIdentity: Object.freeze({
+      verifiedIdenticalAtBothCommits: Object.freeze(sharedPaths),
+      sha256: Object.freeze({ ...sharedBlobs }),
+      note: 'byte-identical at the released and candidate commits, so the installed '
+        + 'dependency tree is legitimately shared and no version drift is invented',
+    }),
+    generatedClient: Object.freeze({
+      generator: 'prisma-client',
+      tool: Object.freeze({ package: 'prisma', version: toolVersion, entry: cliEntry }),
+      schema: Object.freeze({ path: 'prisma/schema.prisma', sourcePath: 'backend/prisma/schema.prisma',
+        bytes: schemaBlob.length, sha256: sha256(schemaBlob) }),
+      config: Object.freeze({ path: 'prisma.config.ts', sourcePath: 'backend/prisma.config.ts',
+        bytes: configBlob.length, sha256: sha256(configBlob) }),
+      outputPath: GENERATED_PREFIX.replace(/\/$/, ''),
+      fileCount: clientFiles.length,
+      byteTotal: clientFiles.reduce((total, file) => total + file.bytes, 0),
+      files: Object.freeze(clientFiles.map((file) => Object.freeze({ ...file }))),
+      absentCandidateNames: Object.freeze(candidateOnly),
+      connected: false,
+    }),
     externalPackages: Object.freeze([...externals].sort()),
     nodeModules: realNodeModules,
   });
