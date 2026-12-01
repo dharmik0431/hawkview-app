@@ -694,3 +694,42 @@ test('a replayed licence inventory keeps the full write, and only an empty one i
   assert.deepEqual(documentKeys(request), [])
   assert.equal(empty.committed(), true)
 })
+
+test('one issued instant reaches every write of a full-write collection', async () => {
+  // THE FOUNDATION OF THE DISPOSABLE-DATABASE TIMESTAMP ORACLE.
+  //
+  // That oracle compares the stored `observed_at` to the timestamp the scoped
+  // operation ISSUED, rather than requiring it to increase: `saveSnapshot`
+  // reads one plain `new Date()` and guarantees the write, not a monotonic
+  // clock or a distinct millisecond, so a strictly-increasing oracle asserts a
+  // contract the writer does not offer and fails whenever two collections land
+  // in one millisecond or the clock steps back.
+  //
+  // That comparison is only well founded if the collection issues ONE instant
+  // and every write of it carries exactly that instant. Two readings of the
+  // clock would make "the requested time" ambiguous and the oracle unsound.
+  //
+  // The observation path's receipt half is already covered above, by "the exact
+  // audit revision is acknowledged inside the omitting transaction". The full
+  // write's halves are not covered anywhere: its create and update sides, and
+  // its own receipt.
+  const fake = harness({ stored: storedRow(document()) })
+  // A reordered document is a change, so this takes the full write.
+  await fake.save(tenant, 'GROUPS', supported([...document()].reverse()),
+    undefined, false, undefined, undefined, owner, 5n)
+  const writes = fake.of('tenantEntraSnapshot.upsert')
+  assert.equal(writes.length, 1)
+  assert.deepEqual(fake.of('tenantEntraSnapshot.updateMany'), [])
+  const write = writes[0]!.args[0] as { create: { observedAt: unknown }; update: { observedAt: unknown } }
+  assert.ok(write.create.observedAt instanceof Date)
+  assert.ok(write.update.observedAt instanceof Date)
+  assert.equal(write.create.observedAt.getTime(), write.update.observedAt.getTime(),
+    'the full write names one instant on its create and its update side')
+  const receipts = fake.of('tenantAuditReconciliationWork.updateMany')
+  assert.equal(receipts.length, 1)
+  const receipt = receipts[0]!.args[0] as { data: Record<string, unknown> }
+  assert.ok(receipt.data.lastCompletedAt instanceof Date)
+  assert.equal(receipt.data.lastCompletedAt.getTime(), write.update.observedAt.getTime(),
+    'and the receipt shares that same instant, so "the requested time" is unambiguous')
+  assert.equal(fake.committed(), true)
+})

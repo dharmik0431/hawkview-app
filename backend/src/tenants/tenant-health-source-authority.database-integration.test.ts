@@ -2531,6 +2531,25 @@ async function licenseCollectorAuthorityWitness(
       return { inventory, snapshot, events, state, authority, effective, ledger, receipt }
     }
     const readObserver = (tenantId = scope.tenantId) => read(observerQuery, tenantId)
+    /**
+     * The stored baseline row, with its observation compared to a timestamp
+     * IN SQL.
+     *
+     * `observed_at` is `timestamptz(6)`, and a JavaScript `Date` carries
+     * milliseconds, so a comparison performed in JavaScript silently truncates
+     * the stored value before testing it. The database compares the two at the
+     * column's own precision instead, so an exact match really is exact and a
+     * stored value that carried sub-millisecond detail would be reported rather
+     * than rounded into agreement.
+     */
+    const storedObservation = async (query: Query, expected: Date) => (await query(
+      `SELECT snapshot.id::text AS id,
+        (snapshot.observed_at AT TIME ZONE 'UTC')::text AS observed_at,
+        snapshot.observed_at IS NOT DISTINCT FROM $3::timestamptz AS matches_request
+        FROM tenant_entra_snapshots snapshot
+        WHERE snapshot.organization_id = $1::uuid AND snapshot.customer_tenant_id = $2::uuid
+          AND snapshot.resource_type = 'LICENSES'`,
+      [scope.organizationId, scope.tenantId, expected.toISOString()]))[0]
     const businessRows = (inventory: any[]) => inventory.map(row => ({
       skuId: row.sku, skuPartNumber: row.part, consumedUnits: row.consumed_units,
       capabilityStatus: row.capability_status,
@@ -2552,6 +2571,23 @@ async function licenseCollectorAuthorityWitness(
     // The snapshot row this scenario read before the collection, so the
     // observation path can be pinned to that exact row rather than to any id.
     let expectedSnapshotRowId: string | undefined
+    // The timestamp THIS collection issued for its scoped baseline operation,
+    // taken from the actual request rather than read off a wall clock.
+    //
+    // `saveSnapshot` takes one plain `new Date()` at entry. That promises
+    // neither a monotonic reading nor a distinct millisecond per call, so
+    // "later than it was" is not a contract this suite may assert; "exactly
+    // what the operation asked for" is. Recorded before the pre-final observer
+    // runs, so an aborting scenario also names the timestamp it would have
+    // written.
+    let requestedObservedAt: Date | undefined
+    /** Clear every per-scenario recorder, so nothing a previous scenario left
+     *  behind can satisfy this one's oracles. */
+    const resetScenarioRecorders = () => {
+      attemptedBaselineOperations = []
+      observedBaselineOperations = undefined
+      requestedObservedAt = undefined
+    }
     const serviceDb = new Proxy(prisma, {
       get(target, property) {
         if (property === '$transaction') return (work: (transaction: any) => Promise<unknown>, options?: unknown) => {
@@ -2610,6 +2646,12 @@ async function licenseCollectorAuthorityWitness(
                         assert.ok(args.update.observedAt instanceof Date)
                         assert.equal(args.create.organizationId, scope.organizationId)
                         assert.equal(args.create.customerTenantId, scope.tenantId)
+                        // One issued instant, named on both sides of the
+                        // full write.
+                        assert.ok(args.create.observedAt instanceof Date)
+                        assert.equal(args.create.observedAt.getTime(), args.update.observedAt.getTime(),
+                          'the full write names one issued observation on its create and update side')
+                        requestedObservedAt = args.update.observedAt
                         attemptedBaselineOperations.push('upsert')
                         if (beforeFinal) await beforeFinal(client)
                       }
@@ -2641,6 +2683,7 @@ async function licenseCollectorAuthorityWitness(
                         assert.ok(args.data.observedAt instanceof Date)
                         assert.equal('payload' in args.data, false)
                         assert.equal('payload' in args.where, false)
+                        requestedObservedAt = args.data.observedAt
                         attemptedBaselineOperations.push('observation')
                         if (beforeFinal) await beforeFinal(client)
                       }
@@ -2858,8 +2901,7 @@ async function licenseCollectorAuthorityWitness(
       abort = false, audit?: { revision: bigint; count: 0 | 1 }) => {
       assert.equal(Boolean(audit), auditReceipt)
       // Nothing a previous scenario recorded may satisfy this one's oracle.
-      attemptedBaselineOperations = []
-      observedBaselineOperations = undefined
+      resetScenarioRecorders()
       const before = await readObserver()
       assert.equal(before.snapshot.length, 1, `${name}: the fixture holds exactly one baseline row`)
       expectedSnapshotRowId = before.snapshot[0].id
@@ -2950,16 +2992,33 @@ async function licenseCollectorAuthorityWitness(
         if (audit) {
           assert.deepEqual(JSON.parse(inside.snapshot[0].payload), normalized,
             `${name}: the real baseline is already written at this later boundary`)
-          // AND IT IS THE SAME ROW, FRESHLY OBSERVED. On the observation path
-          // the payload is unchanged by construction, so the only evidence that
-          // the completion operation ran at all is that it moved `observed_at`
-          // on exactly the row this transaction read.
+          // AND IT IS THE SAME ROW, HOLDING EXACTLY THE REQUESTED OBSERVATION.
+          //
+          // On the observation path the payload is unchanged by construction,
+          // so what the operation wrote is visible only in `observed_at`. The
+          // supported claim is NOT that the stored value is later than it was:
+          // `saveSnapshot` reads a plain `new Date()` and guarantees the write,
+          // not a monotonic or distinct millisecond, so a strictly increasing
+          // oracle would make this a timing-dependent test of a contract the
+          // writer does not offer.
+          //
+          // That the operation RAN is established without any clock, by the
+          // entered and completed kind lists and by the real `count` of one on
+          // the observation path. What it WROTE is established here: the row
+          // this transaction read now holds exactly the timestamp this
+          // collection issued, compared by the database at the column's own
+          // precision.
+          const requestedInside = requestedObservedAt
+          assert.ok(requestedInside instanceof Date,
+            `${name}: the scoped baseline operation must have issued a timestamp`)
           assert.equal(inside.snapshot[0].id, before.snapshot[0].id,
             `${name}: the baseline row is observed, never replaced`)
-          assert.ok(new Date(inside.snapshot[0].observed_at).getTime()
-            > new Date(before.snapshot[0].observed_at).getTime(),
-          `${name}: the completion operation advanced observed_at from `
-            + `${before.snapshot[0].observed_at} to ${inside.snapshot[0].observed_at}`)
+          const insideObservation = await storedObservation(
+            (sql, values) => transaction.$queryRawUnsafe(sql, ...values), requestedInside)
+          assert.equal(insideObservation.id, before.snapshot[0].id)
+          assert.equal(insideObservation.matches_request, true,
+            `${name}: the stored observation must be exactly the issued `
+              + `${requestedInside.toISOString()}, and is ${insideObservation.observed_at}`)
           if (audit.count === 1) {
             assert.equal(inside.receipt.length, 1)
             assert.equal(inside.receipt[0].completed_revision, audit.revision.toString())
@@ -3062,6 +3121,12 @@ async function licenseCollectorAuthorityWitness(
           + `[${attemptedBaselineOperations.join(',')}]`)
       assert.deepEqual(observedBaselineOperations, abort ? undefined : [expectedBaselineOperation],
         `${name}: the completed baseline operation survives exactly when its transaction commits`)
+      // Clock-free, and it holds on a rolled-back run too: the operation was
+      // entered, so it issued a timestamp. An absent one would mean the
+      // fixture recognised no scoped operation at all.
+      const issuedObservation: Date | undefined = requestedObservedAt
+      assert.ok(issuedObservation instanceof Date,
+        `${name}: the scoped baseline operation issued a timestamp, whatever its outcome`)
       assert.equal(injected, abort, `${name}: only the intended precommit boundary caused failure`)
       assert.equal(inventoryTransactionError, abort ? injectedError : undefined,
         `${name}: Prisma must preserve the known precommit cause before the wrapper translates it`)
@@ -3133,13 +3198,20 @@ async function licenseCollectorAuthorityWitness(
         assert.deepEqual(JSON.parse(after.snapshot[0].payload), normalized)
         assert.equal(after.snapshot[0].id, before.snapshot[0].id,
           `${name}: the committed baseline is the same row, not a replacement`)
-        const observedBefore = new Date(before.snapshot[0].observed_at).getTime()
-        const observedAfter = new Date(after.snapshot[0].observed_at).getTime()
-        assert.ok(Number.isFinite(observedBefore) && Number.isFinite(observedAfter),
-          `${name}: both baseline observation timestamps must be readable`)
-        assert.ok(observedAfter > observedBefore,
-          `${name}: the committed baseline operation advanced observed_at from `
-            + `${before.snapshot[0].observed_at} to ${after.snapshot[0].observed_at}`)
+        // AND THE COMMITTED OBSERVATION IS THE ISSUED ONE, exactly, compared at
+        // the column's precision -- for the same reason as at the boundary: the
+        // writer guarantees the requested write, not a clock that moved.
+        const requestedCommitted = requestedObservedAt
+        assert.ok(requestedCommitted instanceof Date,
+          `${name}: a committed collection must have issued a baseline timestamp`)
+        const committedObservation = await storedObservation(observerQuery, requestedCommitted)
+        assert.equal(committedObservation.id, before.snapshot[0].id)
+        assert.equal(committedObservation.matches_request, true,
+          `${name}: the committed observation must be exactly the issued `
+            + `${requestedCommitted.toISOString()}, and is ${committedObservation.observed_at}`)
+        context.diagnostic(`${name}: baseline observation `
+          + `${before.snapshot[0].observed_at} -> ${committedObservation.observed_at}`
+          + `, issued ${requestedCommitted.toISOString()}`)
         assert.deepEqual(after.events.map((row: any) => row.source_event_id), expectedEventIds)
         assert.equal(after.state[0].status, 'SUCCEEDED')
         assert.ok(after.state[0].last_successful_at)
