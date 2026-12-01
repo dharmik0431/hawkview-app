@@ -124,7 +124,7 @@ const TRUNCATE_GUARDS = [
 ]
 
 /**
- * ALL TWENTY-FIVE source-writer triggers on the nine scoped relations,
+ * ALL TWENTY-SIX source-writer triggers on the ten scoped relations,
  * transcribed from the migration SQL. The earlier list held two, because the
  * scope held three relations and omitted exactly the ones the HAW-70
  * invalidators live on -- `sync_states` above all, whose delete invalidator is
@@ -137,6 +137,13 @@ const TRUNCATE_GUARDS = [
  * guard that keeps revision overflow failing at the SOURCE rather than moving
  * to the fold and to every read of the folding view.
  *
+ * The twenty-sixth is the append log's cleanup on `organizations`, which
+ * replaced that table's ON DELETE CASCADE. The cascade's referencing INSERT
+ * took a FOR KEY SHARE lock on the parent organization row, so once every
+ * participating source appended, a source writer and a concurrent organization
+ * deletion could each hold what the other wanted. Its arrival was caught by
+ * this inventory's own scope cross-check rather than by review.
+ *
  * The driver derives this set from the STAGED SQL and sorts it by
  * `relation:trigger`, so this transcription is ordered the same way and a
  * missing or extra declaration is a failure rather than a reordering.
@@ -148,6 +155,8 @@ const writer = (relname: string, tgname: string, function_name: string, timing: 
     on_delete: events.on_delete === true })
 
 const WRITER_TRIGGERS = [
+  writer('organizations', 'tenant_health_discard_organization_invalidations',
+    'tenant_health_discard_on_organization_delete', 'AFTER', 'STATEMENT', { on_delete: true }),
   writer('customer_tenants', 'tenant_health_authorize_on_tenant_insert',
     'tenant_health_authorize_on_tenant_insert', 'AFTER', 'ROW', { on_insert: true }),
   writer('customer_tenants', 'tenant_health_tenant_update_invalidate',
@@ -2473,7 +2482,7 @@ test('nothing in this suite started a database, a CLI or a migration', () => {
   // participating. The named set and its agreement with the catalog query are
   // asserted by the control below; this records only that the constant is in
   // scope for this nonconnecting suite.
-  assert.equal(HAW70_WRITER_TRIGGER_RELATIONS.length, 11)
+  assert.equal(HAW70_WRITER_TRIGGER_RELATIONS.length, 12)
 })
 
 test('the writer inventory observes exactly the relations its expectation filters', () => {
@@ -2497,6 +2506,10 @@ test('the writer inventory observes exactly the relations its expectation filter
     'customer_tenants',
     'directory_audit_logs',
     'm365_activity_subscriptions',
+    // The append log's own cleanup lives on this relation, because the
+    // ON DELETE CASCADE it replaced made every appending source writer take a
+    // key-share lock on the parent organization row.
+    'organizations',
     'sync_states',
     'tenant_collection_field_states',
     'tenant_connections',

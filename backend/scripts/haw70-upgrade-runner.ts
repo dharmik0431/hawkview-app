@@ -807,6 +807,13 @@ export const HAW70_WRITER_TRIGGER_RELATIONS: readonly string[] = Object.freeze([
   'tenant_health_snapshots', 'tenant_health_source_authorities',
   'tenant_connections', 'tenant_licenses', 'tenant_collection_field_states',
   'm365_activity_subscriptions', 'tenant_health_source_invalidations',
+  // `organizations` carries the append log's own cleanup trigger, which
+  // replaced the ON DELETE CASCADE whose key-share lock on the parent row put
+  // an appending source writer and a concurrent organization deletion into a
+  // cycle. It is a non-TRUNCATE `tenant_health_` trigger like every other
+  // entry here, so the gate's own cross-check refuses it outside this scope --
+  // which is exactly how it was caught.
+  'organizations',
 ])
 
 export const HAW70_REVIEWED_MAIN_ANCHOR = '53e2df6b7371e4479f747aaac3365c9c7bf9dc2b'
