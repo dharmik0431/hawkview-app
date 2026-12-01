@@ -1,21 +1,30 @@
 /**
- * Deny outbound network, and OBSERVE the denial.
+ * Supporting observation for the witness's outbound boundary.
  *
- * Replacing one provider callsite only intercepts that callsite. A mixed-version
- * witness runs two whole applications, and either of them may reach for a
- * provider, an authentication service or a metadata endpoint from a path nobody
- * enumerated. So denial is installed at the transports instead: every refusal is
- * recorded with its target, which is what makes it observed rather than
- * asserted. A literal `connected: false` field proves nothing; a recorded,
- * thrown attempt does.
+ * WHAT THIS IS NOT. This is not the universal isolation claim, and must not be
+ * described as one. It runs inside one process and patches that process's
+ * transports; a grandchild process, a native addon, or any path that does not
+ * go through these builtins is outside it. The universal claim is the
+ * kernel-level egress restriction applied to the whole witness process tree in
+ * the registered disposable CI step, which is enforced by the operating system
+ * rather than by substitution. This module exists to OBSERVE and REFUSE at the
+ * application's real transports, so the evidence names what was attempted.
  *
- * Exactly one destination is permitted: loopback, on the port of the approved
- * disposable database. Everything else throws `Haw70NetworkDenied`, including
- * loopback on any other port, so a stray local service cannot stand in for the
- * registered target either.
+ * WHAT IT COVERS. The transports the two applications actually use: `fetch`,
+ * raw and unix sockets, TLS, `http`/`https` request and get, and the DNS
+ * surface the real `domain-dns-health.ts` uses -- `new Resolver()` from
+ * `node:dns/promises` with `resolveTxt` and `resolveCname` -- which a
+ * module-level `lookup` replacement does not reach at all.
+ *
+ * WHAT IT PERMITS. Loopback, on the exact fixture database port, and on the
+ * declared local HTTP port the authenticated endpoint is served on. An allowed
+ * HTTP call is DELEGATED to the real implementation, so the caller receives a
+ * real `ClientRequest` and the request actually happens; returning a boolean
+ * there would have broken the very endpoint the witness has to drive.
  */
 
 import dns from 'node:dns';
+import dnsPromises from 'node:dns/promises';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
@@ -29,100 +38,156 @@ export class Haw70NetworkDenied extends Error {
   }
 }
 
-const LOOPBACK = new Set(['127.0.0.1', '::1', 'localhost', '0:0:0:0:0:0:0:1']);
-const attempts = [];
-let allowedPort = null;
-let installed = false;
+const LOOPBACK = new Set(['127.0.0.1', '::1', 'localhost', '0:0:0:0:0:0:0:1', '[::1]']);
 
-const record = (transport, target, allowed) => {
-  attempts.push({ transport, target, allowed });
-  if (!allowed) throw new Haw70NetworkDenied(target);
-  return true;
-};
+/** Every DNS method that can reach a resolver, on the module and on Resolver. */
+export const DNS_METHODS = Object.freeze(['lookup', 'lookupService', 'resolve', 'resolve4',
+  'resolve6', 'resolveAny', 'resolveCaa', 'resolveCname', 'resolveMx', 'resolveNaptr',
+  'resolveNs', 'resolvePtr', 'resolveSoa', 'resolveSrv', 'resolveTxt', 'reverse']);
 
-/** Loopback on the one approved port, and nothing else. */
-const permit = (transport, host, port) => {
+/**
+ * The decision, as a pure function, so it can be tested exhaustively without
+ * opening a single socket. The enforcement below is only this decision plus a
+ * delegation.
+ */
+export function decideHaw70Destination(input) {
+  const { transport, host, port, policy } = input;
   const hostname = typeof host === 'string' && host.length > 0 ? host : '127.0.0.1';
   const numeric = Number(port);
-  const allowed = LOOPBACK.has(hostname) && Number.isInteger(numeric) && numeric === allowedPort;
-  return record(transport, `${hostname}:${port}`, allowed);
+  const target = `${hostname}:${port ?? ''}`;
+  // A unix socket is never the fixture TCP target.
+  if (transport === 'unix') return { allowed: false, target: String(host ?? ''), reason: 'unix-socket' };
+  // TLS is never needed: the fixture database and the local endpoint are plain.
+  if (transport === 'tls') return { allowed: false, target, reason: 'tls-not-permitted' };
+  if (transport === 'dns') return { allowed: LOOPBACK.has(hostname), target: hostname, reason: 'dns' };
+  if (!LOOPBACK.has(hostname)) return { allowed: false, target, reason: 'not-loopback' };
+  if (!Number.isInteger(numeric)) return { allowed: false, target, reason: 'no-port' };
+  if (numeric === policy.databasePort) return { allowed: true, target, reason: 'fixture-database' };
+  if (policy.localHttpPorts.includes(numeric)) return { allowed: true, target, reason: 'local-http' };
+  return { allowed: false, target, reason: 'loopback-wrong-port' };
+}
+
+const attempts = [];
+let policy = null;
+let installed = false;
+
+const judge = (transport, host, port) => {
+  const decision = decideHaw70Destination({ transport, host, port, policy });
+  attempts.push({ transport, target: decision.target, allowed: decision.allowed, reason: decision.reason });
+  if (!decision.allowed) throw new Haw70NetworkDenied(decision.target);
+  return decision;
 };
 
 /**
- * @param {{ databaseUrl: string }} input the approved disposable database, whose
- *   port is the only one any transport may reach. The URL is parsed, never used
- *   to connect from here.
+ * @param {{ connection: string, localHttpPorts: readonly number[] }} input the
+ *   EXACT registered fixture connection and the declared local HTTP ports. The
+ *   connection is parsed for its port and never used to connect from here.
  */
 export function installHaw70NetworkDenial(input) {
   if (installed) throw new Error('network denial is one-shot');
-  const url = new URL(input.databaseUrl);
+  if (Object.keys(input).sort().join(',') !== 'connection,localHttpPorts') {
+    throw new Error('exact input keys are required');
+  }
+  const url = new URL(input.connection);
   if (!LOOPBACK.has(url.hostname)) throw new Error('the approved database must be on loopback');
-  allowedPort = Number(url.port || 5432);
-  if (!Number.isInteger(allowedPort)) throw new Error('the approved database needs a numeric port');
+  if (url.search !== '' || url.hash !== '') throw new Error('the approved connection carries no query or fragment');
+  const databasePort = Number(url.port || 5432);
+  if (!Number.isInteger(databasePort)) throw new Error('the approved database needs a numeric port');
+  const localHttpPorts = [...input.localHttpPorts];
+  for (const port of localHttpPorts) {
+    if (!Number.isInteger(port) || port <= 0 || port > 65535) throw new Error('a local HTTP port must be a port');
+    if (port === databasePort) throw new Error('the local HTTP port must not be the database port');
+  }
+  policy = Object.freeze({ databasePort, localHttpPorts: Object.freeze(localHttpPorts) });
   installed = true;
 
-  // fetch: the application's own provider path, and anything else using it.
-  globalThis.fetch = async (resource) => {
-    const target = typeof resource === 'string' ? resource
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (resource, init) => {
+    const raw = typeof resource === 'string' ? resource
       : resource instanceof URL ? resource.toString()
         : typeof resource?.url === 'string' ? resource.url : String(resource);
-    record('fetch', target, false);
+    let parsed = null;
+    try { parsed = new URL(raw); } catch { /* unparsable is simply not loopback */ }
+    const transport = parsed?.protocol === 'https:' ? 'tls' : 'http';
+    const port = parsed ? Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80)) : NaN;
+    judge(transport, parsed?.hostname ?? raw, port);
+    // Permitted: the real request happens.
+    return realFetch(resource, init);
   };
 
-  // Raw sockets: pg, undici and every library underneath them.
   const realConnect = net.Socket.prototype.connect;
   net.Socket.prototype.connect = function connect(...args) {
     const options = typeof args[0] === 'object' && args[0] !== null ? args[0] : null;
-    if (options && typeof options.path === 'string') {
-      // A unix socket is not the approved TCP target.
-      record('net.unix', options.path, false);
-    }
+    if (options && typeof options.path === 'string') judge('unix', options.path, null);
     const port = options ? options.port : args[0];
-    const host = options ? (options.host ?? '127.0.0.1') : (typeof args[1] === 'string' ? args[1] : '127.0.0.1');
-    permit('net', host, port);
+    const host = options ? (options.host ?? '127.0.0.1')
+      : (typeof args[1] === 'string' ? args[1] : '127.0.0.1');
+    judge('net', host, port);
     return realConnect.apply(this, args);
   };
 
+  const realTlsConnect = tls.connect;
   tls.connect = (...args) => {
     const options = typeof args[0] === 'object' && args[0] !== null ? args[0] : { port: args[0], host: args[1] };
-    record('tls', `${options?.host ?? options?.servername ?? 'unknown'}:${options?.port ?? ''}`, false);
+    judge('tls', options?.host ?? options?.servername ?? 'unknown', options?.port);
+    return realTlsConnect.apply(tls, args);
   };
 
-  for (const [name, module] of [['http', http], ['https', https]]) {
-    const deny = (...args) => {
-      const options = typeof args[0] === 'string' || args[0] instanceof URL ? new URL(String(args[0])) : args[0];
-      const host = options?.hostname ?? options?.host ?? 'unknown';
-      const port = options?.port ?? (name === 'https' ? 443 : 80);
-      return permit(name, host, port);
-    };
-    module.request = deny;
-    module.get = deny;
+  // http and https: DELEGATE when permitted, so a real ClientRequest is
+  // returned and the request is actually performed.
+  for (const [name, module, fallbackPort] of [['http', http, 80], ['https', https, 443]]) {
+    for (const method of ['request', 'get']) {
+      const real = module[method].bind(module);
+      module[method] = (...args) => {
+        const first = args[0];
+        const options = typeof first === 'string' || first instanceof URL ? new URL(String(first)) : (first ?? {});
+        const host = options.hostname ?? options.host ?? '127.0.0.1';
+        const port = Number(options.port ?? fallbackPort);
+        judge(name === 'https' ? 'tls' : 'http', host, port);
+        return real(...args);
+      };
+    }
   }
 
-  // Name resolution: a denied lookup stops a connection before it is attempted.
-  const denyLookup = (hostname, ...rest) => {
+  // THE DNS SURFACE THE APPLICATION ACTUALLY USES, including Resolver
+  // instances. `node:dns/promises` and `dns.promises` are the same object, so
+  // patching the prototype once covers both import spellings.
+  const denyCallback = (hostname, rest) => {
     const callback = rest.find((argument) => typeof argument === 'function');
-    if (LOOPBACK.has(hostname)) return callback?.(null, '127.0.0.1', 4);
-    const error = new Haw70NetworkDenied(hostname);
-    attempts.push({ transport: 'dns', target: hostname, allowed: false });
-    if (callback) return callback(error);
-    throw error;
+    try {
+      judge('dns', hostname, null);
+    } catch (error) {
+      if (callback) { callback(error); return undefined; }
+      throw error;
+    }
+    return undefined;
   };
-  dns.lookup = denyLookup;
-  dns.promises.lookup = async (hostname) => {
-    if (LOOPBACK.has(hostname)) return { address: '127.0.0.1', family: 4 };
-    attempts.push({ transport: 'dns', target: hostname, allowed: false });
-    throw new Haw70NetworkDenied(hostname);
-  };
+  for (const method of DNS_METHODS) {
+    if (typeof dns[method] === 'function') {
+      dns[method] = (hostname, ...rest) => denyCallback(hostname, rest);
+    }
+    if (typeof dnsPromises[method] === 'function') {
+      dnsPromises[method] = async (hostname) => { judge('dns', hostname, null); };
+    }
+    for (const holder of [dns.Resolver, dnsPromises.Resolver]) {
+      if (holder && typeof holder.prototype?.[method] === 'function') {
+        holder.prototype[method] = method in dnsPromises && holder === dnsPromises.Resolver
+          ? async function denied(hostname) { judge('dns', hostname, null); }
+          : function denied(hostname, ...rest) { return denyCallback(hostname, rest); };
+      }
+    }
+  }
 
   return Object.freeze({
-    allowedPort,
-    /** Every attempt the process made, allowed or denied. */
+    policy,
+    scope: 'single-process transport observation; the universal boundary is the '
+      + 'kernel-level egress restriction on the witness process tree',
     attempts: () => attempts.map((attempt) => ({ ...attempt })),
     denied: () => attempts.filter((attempt) => !attempt.allowed).map((attempt) => ({ ...attempt })),
+    allowed: () => attempts.filter((attempt) => attempt.allowed).map((attempt) => ({ ...attempt })),
   });
 }
 
 export const haw70NetworkDenialState = () => ({
-  installed, allowedPort, attempts: attempts.map((attempt) => ({ ...attempt })),
+  installed, policy, attempts: attempts.map((attempt) => ({ ...attempt })),
 });

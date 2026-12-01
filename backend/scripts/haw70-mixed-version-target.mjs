@@ -17,7 +17,19 @@
 
 const HEX40 = /^[0-9a-f]{40}$/;
 const FAILURE = 'HAW-70 mixed-version witness target is not qualified';
-const LOOPBACK = new Set(['127.0.0.1', '::1', 'localhost']);
+/**
+ * THE EXACT REGISTERED FIXTURE, by string equality, exactly as
+ * `haw70-upgrade-target.ts` pins it.
+ *
+ * Parsing and then checking the hostname is NOT a guard: the installed
+ * `pg-connection-string` copies every query parameter into the config first and
+ * only falls back to the URL authority `if (!config.host)` / `if (!config.port)`,
+ * so `…@127.0.0.1:5432/hawkview_ci?host=elsewhere&port=1` resolves to
+ * `elsewhere:1` while looking like loopback. A `socket:` protocol and a
+ * `%2f`-encoded host are further routes to the same place. One exact string
+ * admits none of them.
+ */
+const REGISTERED_CONNECTION = 'postgresql://hawkview_ci:hawkview_ci@127.0.0.1:5432/hawkview_ci';
 const requireMatch = (condition) => { if (!condition) throw new Error(FAILURE); };
 
 /** Ambient routing, preload and alternate datasource families, refused outright. */
@@ -28,7 +40,7 @@ export function assertHaw70MixedVersionWitnessTarget(input) {
   try {
     requireMatch(Boolean(input) && typeof input === 'object' && !Array.isArray(input));
     requireMatch(Object.keys(input).sort().join(',')
-      === 'environment,expectedCandidateCommit,expectedReleasedCommit');
+      === 'actualCheckout,environment,expectedCandidateCommit,expectedReleasedCommit,materializedOldBuild');
     const { environment, expectedCandidateCommit, expectedReleasedCommit } = input;
     requireMatch(Boolean(environment) && typeof environment === 'object' && !Array.isArray(environment));
     requireMatch(typeof expectedCandidateCommit === 'string' && HEX40.test(expectedCandidateCommit));
@@ -54,36 +66,72 @@ export function assertHaw70MixedVersionWitnessTarget(input) {
       GITHUB_SERVER_URL: 'https://github.com',
       GITHUB_API_URL: 'https://api.github.com',
       GITHUB_WORKFLOW: 'Required quality gates',
+      GITHUB_JOB: 'backend-quality',
       GITHUB_EVENT_NAME: 'workflow_dispatch',
       GITHUB_REF_TYPE: 'branch',
+      GITHUB_REF: 'refs/heads/codex/haw70-serving-20261130',
       GITHUB_SHA: expectedCandidateCommit,
       GITHUB_WORKFLOW_SHA: expectedCandidateCommit,
       HAWKVIEW_CI_MIGRATION_PROFILE: 'fresh',
       HAWKVIEW_RUN_DATABASE_INTEGRATION_TESTS: '1',
       HAWKVIEW_CI_DISPOSABLE_POSTGRES: '1',
       HAWKVIEW_HAW70_MIXED_VERSION_WITNESS: '1',
+      // KERNEL-LEVEL EGRESS ENFORCEMENT MUST ALREADY BE ACTIVE.
+      //
+      // Process-level transport substitution provably cannot be the boundary:
+      // an ESM named import of a builtin function is a snapshot binding, so
+      // reassigning the module object never reaches it, and a grandchild
+      // process is outside the process entirely. That is measured, not
+      // supposed. So the universal claim is the egress restriction applied to
+      // the whole witness process tree, and this guard refuses to run without
+      // it -- otherwise a runner where the restriction failed to install would
+      // silently degrade to no isolation at all.
+      HAWKVIEW_HAW70_EGRESS_ENFORCED: '1',
       HAWKVIEW_HAW70_RELEASED_COMMIT: expectedReleasedCommit,
       TZ: 'UTC',
     };
     for (const [key, value] of Object.entries(required)) requireMatch(environment[key] === value);
+    // Run identity must be present and well formed, so evidence can be bound to
+    // one actual run rather than to a replayable environment.
+    requireMatch(typeof environment.GITHUB_RUN_ID === 'string' && /^[0-9]{6,}$/.test(environment.GITHUB_RUN_ID));
+    requireMatch(typeof environment.GITHUB_RUN_ATTEMPT === 'string' && /^[1-9][0-9]*$/.test(environment.GITHUB_RUN_ATTEMPT));
+    requireMatch(typeof environment.GITHUB_WORKFLOW_REF === 'string'
+      && environment.GITHUB_WORKFLOW_REF
+        === `dharmik0431/hawkview-app/.github/workflows/quality-gates.yml@${environment.GITHUB_REF}`);
 
-    // The disposable target, on loopback, with a database name that cannot be
-    // mistaken for anything long-lived.
-    const raw = environment.DATABASE_URL;
-    requireMatch(typeof raw === 'string' && raw.length > 0);
-    let url;
-    try { url = new URL(raw); } catch { requireMatch(false); }
-    requireMatch(url.protocol === 'postgresql:' || url.protocol === 'postgres:');
-    requireMatch(LOOPBACK.has(url.hostname));
-    requireMatch(/^\/hawkview_ci(_[a-z0-9_]+)?$/.test(url.pathname));
+    // The one registered fixture, by exact equality. No query, no fragment, no
+    // alternate routing, no widened physical target.
+    requireMatch(environment.DATABASE_URL === REGISTERED_CONNECTION);
+
+    // THE SUPPLIED STRINGS ARE CLAIMS. The caller must also bind the ACTUAL
+    // checkout and the ACTUAL materialized old build, so an environment that
+    // merely says the right thing cannot qualify a different checkout.
+    const { actualCheckout, materializedOldBuild } = input;
+    requireMatch(Boolean(actualCheckout) && typeof actualCheckout === 'object');
+    requireMatch(Object.keys(actualCheckout).sort().join(',') === 'head,tree');
+    requireMatch(actualCheckout.head === expectedCandidateCommit);
+    requireMatch(typeof actualCheckout.tree === 'string' && HEX40.test(actualCheckout.tree));
+    requireMatch(Boolean(materializedOldBuild) && typeof materializedOldBuild === 'object');
+    requireMatch(Object.keys(materializedOldBuild).sort().join(',')
+      === 'generatedClientByteTotal,generatedClientFileCount,releasedCommit,schemaSha256');
+    requireMatch(materializedOldBuild.releasedCommit === expectedReleasedCommit);
+    requireMatch(typeof materializedOldBuild.schemaSha256 === 'string'
+      && /^[0-9a-f]{64}$/.test(materializedOldBuild.schemaSha256));
+    requireMatch(Number.isInteger(materializedOldBuild.generatedClientFileCount)
+      && materializedOldBuild.generatedClientFileCount > 0);
+    requireMatch(Number.isInteger(materializedOldBuild.generatedClientByteTotal)
+      && materializedOldBuild.generatedClientByteTotal > 0);
 
     return Object.freeze({
       kind: 'haw70-mixed-version-witness-target-v1',
       qualified: true,
       candidateCommit: expectedCandidateCommit,
       releasedCommit: expectedReleasedCommit,
-      databaseHost: url.hostname,
-      databasePort: Number(url.port || 5432),
+      checkoutTree: actualCheckout.tree,
+      oldSchemaSha256: materializedOldBuild.schemaSha256,
+      connection: REGISTERED_CONNECTION,
+      databaseHost: '127.0.0.1',
+      databasePort: 5432,
       profile: 'fresh',
     });
   } catch {
@@ -93,3 +141,4 @@ export function assertHaw70MixedVersionWitnessTarget(input) {
 }
 
 export const HAW70_MIXED_VERSION_TARGET_FAILURE = FAILURE;
+export const HAW70_REGISTERED_CONNECTION = REGISTERED_CONNECTION;

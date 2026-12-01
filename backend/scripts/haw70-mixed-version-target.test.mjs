@@ -1,98 +1,152 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { assertHaw70MixedVersionWitnessTarget, HAW70_MIXED_VERSION_TARGET_FAILURE }
-  from './haw70-mixed-version-target.mjs';
+import { assertHaw70MixedVersionWitnessTarget, HAW70_MIXED_VERSION_TARGET_FAILURE,
+  HAW70_REGISTERED_CONNECTION } from './haw70-mixed-version-target.mjs';
 
 const CANDIDATE = 'a'.repeat(40);
 const RELEASED = 'b'.repeat(40);
+const TREE = 'c'.repeat(40);
+const REF = 'refs/heads/codex/haw70-serving-20261130';
 const qualified = () => ({
   CI: 'true', GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', RUNNER_OS: 'Linux',
   GITHUB_REPOSITORY: 'dharmik0431/hawkview-app', GITHUB_SERVER_URL: 'https://github.com',
   GITHUB_API_URL: 'https://api.github.com', GITHUB_WORKFLOW: 'Required quality gates',
-  GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF_TYPE: 'branch',
+  GITHUB_JOB: 'backend-quality', GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF_TYPE: 'branch',
+  GITHUB_REF: REF, GITHUB_WORKFLOW_REF: `dharmik0431/hawkview-app/.github/workflows/quality-gates.yml@${REF}`,
+  GITHUB_RUN_ID: '46745833088', GITHUB_RUN_ATTEMPT: '1',
   GITHUB_SHA: CANDIDATE, GITHUB_WORKFLOW_SHA: CANDIDATE,
   HAWKVIEW_CI_MIGRATION_PROFILE: 'fresh', HAWKVIEW_RUN_DATABASE_INTEGRATION_TESTS: '1',
   HAWKVIEW_CI_DISPOSABLE_POSTGRES: '1', HAWKVIEW_HAW70_MIXED_VERSION_WITNESS: '1',
+  HAWKVIEW_HAW70_EGRESS_ENFORCED: '1',
   HAWKVIEW_HAW70_RELEASED_COMMIT: RELEASED, TZ: 'UTC',
-  DATABASE_URL: 'postgresql://witness:witness@127.0.0.1:5432/hawkview_ci',
+  DATABASE_URL: HAW70_REGISTERED_CONNECTION,
 });
+const oldBuild = () => ({ releasedCommit: RELEASED, schemaSha256: 'd'.repeat(64),
+  generatedClientFileCount: 72, generatedClientByteTotal: 7_307_240 });
 const check = (environment, overrides = {}) => assertHaw70MixedVersionWitnessTarget({
-  environment, expectedCandidateCommit: CANDIDATE, expectedReleasedCommit: RELEASED, ...overrides });
+  environment, expectedCandidateCommit: CANDIDATE, expectedReleasedCommit: RELEASED,
+  actualCheckout: { head: CANDIDATE, tree: TREE }, materializedOldBuild: oldBuild(), ...overrides });
+const refuses = (thunk, label) =>
+  assert.throws(thunk, new RegExp(HAW70_MIXED_VERSION_TARGET_FAILURE), label);
 
-test('the registered hosted disposable target qualifies, and reports what it qualified', () => {
+test('the registered hosted disposable target qualifies, and reports what it bound', () => {
   const target = check(qualified());
   assert.equal(target.qualified, true);
   assert.equal(target.candidateCommit, CANDIDATE);
   assert.equal(target.releasedCommit, RELEASED);
+  assert.equal(target.checkoutTree, TREE);
+  assert.equal(target.oldSchemaSha256, 'd'.repeat(64));
+  assert.equal(target.connection, HAW70_REGISTERED_CONNECTION);
   assert.equal(target.databaseHost, '127.0.0.1');
   assert.equal(target.databasePort, 5432);
   assert.equal(target.profile, 'fresh');
   assert.equal(Object.isFrozen(target), true);
 });
 
-test('every required identity value is load bearing, one at a time', () => {
-  // Not a blanket "bad env refuses": each key is removed and then corrupted on
-  // its own, so no single check can be missing and still let this pass.
-  for (const key of Object.keys(qualified())) {
-    const missing = qualified(); delete missing[key];
-    assert.throws(() => check(missing), new RegExp(HAW70_MIXED_VERSION_TARGET_FAILURE), `missing ${key}`);
-    const wrong = qualified(); wrong[key] = key === 'DATABASE_URL'
-      ? 'postgresql://witness:witness@127.0.0.1:5432/production' : 'unexpected-value';
-    assert.throws(() => check(wrong), new RegExp(HAW70_MIXED_VERSION_TARGET_FAILURE), `wrong ${key}`);
+test('a query parameter cannot redirect the effective database, because the fixture is exact', () => {
+  // THE FINDING THIS REPLACES. `pg-connection-string` copies every query
+  // parameter into the config before falling back to the URL authority, so a
+  // loopback-looking URL with `?host=` resolves somewhere else entirely. A
+  // hostname check accepts all of these; exact string equality accepts none.
+  for (const url of [
+    `${HAW70_REGISTERED_CONNECTION}?host=elsewhere.example.com`,
+    `${HAW70_REGISTERED_CONNECTION}?host=elsewhere.example.com&port=1`,
+    `${HAW70_REGISTERED_CONNECTION}?port=65000`,
+    `${HAW70_REGISTERED_CONNECTION}?options=-c%20search_path%3Devil`,
+    `${HAW70_REGISTERED_CONNECTION}#fragment`,
+    `${HAW70_REGISTERED_CONNECTION}/`,
+    'socket:/var/run/postgresql?db=hawkview_ci',
+    'postgresql://hawkview_ci:hawkview_ci@%2Fvar%2Frun%2Fpostgresql:5432/hawkview_ci',
+    'postgresql://hawkview_ci:hawkview_ci@127.0.0.1:5432/hawkview_ci_other',
+    'postgresql://other:hawkview_ci@127.0.0.1:5432/hawkview_ci',
+    'postgresql://hawkview_ci:other@127.0.0.1:5432/hawkview_ci',
+    'postgresql://hawkview_ci:hawkview_ci@localhost:5432/hawkview_ci',
+    'postgres://hawkview_ci:hawkview_ci@127.0.0.1:5432/hawkview_ci',
+    'postgresql://hawkview_ci:hawkview_ci@127.0.0.1:55999/hawkview_ci',
+  ]) {
+    const environment = qualified(); environment.DATABASE_URL = url;
+    refuses(() => check(environment), url);
   }
 });
 
-test('a self-hosted or non-dispatch runner cannot qualify', () => {
-  for (const [key, value] of [['RUNNER_ENVIRONMENT', 'self-hosted'], ['GITHUB_EVENT_NAME', 'pull_request'],
-    ['RUNNER_OS', 'macOS'], ['HAWKVIEW_CI_DISPOSABLE_POSTGRES', '0'],
-    ['HAWKVIEW_CI_MIGRATION_PROFILE', 'haw70-upgrade']]) {
-    const environment = qualified(); environment[key] = value;
-    assert.throws(() => check(environment), new RegExp(HAW70_MIXED_VERSION_TARGET_FAILURE), `${key}=${value}`);
+test('every required identity value is load bearing, one at a time', () => {
+  for (const key of Object.keys(qualified())) {
+    const missing = qualified(); delete missing[key];
+    refuses(() => check(missing), `missing ${key}`);
+    const wrong = qualified(); wrong[key] = 'unexpected-value';
+    refuses(() => check(wrong), `wrong ${key}`);
   }
+});
+
+test('the witness refuses to run without active kernel-level egress enforcement', () => {
+  // Absence must refuse, not degrade. If the firewall step failed to install
+  // its rules, this marker is missing and the witness does not run at all.
+  const missing = qualified(); delete missing.HAWKVIEW_HAW70_EGRESS_ENFORCED;
+  refuses(() => check(missing), 'missing enforcement marker');
+  for (const value of ['0', 'true', 'yes', '']) {
+    const wrong = qualified(); wrong.HAWKVIEW_HAW70_EGRESS_ENFORCED = value;
+    refuses(() => check(wrong), `enforcement marker = ${JSON.stringify(value)}`);
+  }
+});
+
+test('job, ref, workflow-ref and run identity are all pinned', () => {
+  for (const [key, value] of [
+    ['GITHUB_JOB', 'frontend-quality'],
+    ['GITHUB_REF', 'refs/heads/main'],
+    ['GITHUB_RUN_ID', '12'],
+    ['GITHUB_RUN_ATTEMPT', '0'],
+    ['GITHUB_WORKFLOW_REF', 'dharmik0431/hawkview-app/.github/workflows/other.yml@' + REF],
+    ['RUNNER_ENVIRONMENT', 'self-hosted'],
+    ['GITHUB_EVENT_NAME', 'pull_request'],
+    ['HAWKVIEW_CI_MIGRATION_PROFILE', 'haw70-upgrade'],
+  ]) {
+    const environment = qualified(); environment[key] = value;
+    refuses(() => check(environment), `${key}=${value}`);
+  }
+  // The workflow-ref must agree with the ref it claims, so a workflow file from
+  // another branch cannot drive this one.
+  const drifted = qualified();
+  drifted.GITHUB_WORKFLOW_REF = 'dharmik0431/hawkview-app/.github/workflows/quality-gates.yml@refs/heads/main';
+  refuses(() => check(drifted), 'workflow-ref must match GITHUB_REF');
+});
+
+test('the supplied environment is a claim: the actual checkout must agree', () => {
+  refuses(() => check(qualified(), { actualCheckout: { head: 'e'.repeat(40), tree: TREE } }),
+    'a different actual checkout cannot be qualified by a correct-looking environment');
+  refuses(() => check(qualified(), { actualCheckout: { head: CANDIDATE, tree: 'not-a-tree' } }));
+  refuses(() => check(qualified(), { actualCheckout: { head: CANDIDATE } }), 'both head and tree');
+  refuses(() => check(qualified(), { actualCheckout: null }));
+});
+
+test('the materialized old build must be bound, and must be the released one', () => {
+  refuses(() => check(qualified(), { materializedOldBuild: { ...oldBuild(), releasedCommit: CANDIDATE } }),
+    'the old build must be the released commit, not the candidate');
+  refuses(() => check(qualified(), { materializedOldBuild: { ...oldBuild(), schemaSha256: 'short' } }));
+  refuses(() => check(qualified(), { materializedOldBuild: { ...oldBuild(), generatedClientFileCount: 0 } }),
+    'an empty generated client is not an old client');
+  refuses(() => check(qualified(), { materializedOldBuild: { ...oldBuild(), generatedClientByteTotal: 0 } }));
+  const extra = { ...oldBuild(), unexpected: 1 };
+  refuses(() => check(qualified(), { materializedOldBuild: extra }), 'exact keys');
 });
 
 test('ambient routing, preload and proxy variables refuse the target', () => {
-  for (const key of ['PGHOST', 'PGUSER', 'PGPASSWORD', 'PRISMA_QUERY_ENGINE_LIBRARY', 'DOTENV_CONFIG_PATH',
-    'NODE_OPTIONS', 'NODE_PATH', 'DIRECT_URL', 'SHADOW_DATABASE_URL', 'DATABASE_DIRECT_URL',
-    'HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY', 'npm_config_node_options',
-    'npm_config_script_shell', 'npm_config_https_proxy']) {
+  for (const key of ['PGHOST', 'PGUSER', 'PGPASSWORD', 'PGOPTIONS', 'PRISMA_QUERY_ENGINE_LIBRARY',
+    'DOTENV_CONFIG_PATH', 'NODE_OPTIONS', 'NODE_PATH', 'DIRECT_URL', 'SHADOW_DATABASE_URL',
+    'DATABASE_DIRECT_URL', 'HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY',
+    'npm_config_node_options', 'npm_config_script_shell', 'npm_config_https_proxy']) {
     const environment = qualified(); environment[key] = 'anything';
-    assert.throws(() => check(environment), new RegExp(HAW70_MIXED_VERSION_TARGET_FAILURE), key);
+    refuses(() => check(environment), key);
   }
-  // Present-but-undefined is not "set", so a spawned closed environment that
-  // merely enumerates the key is not refused.
   const tolerated = qualified(); tolerated.PGHOST = undefined;
   assert.equal(check(tolerated).qualified, true);
 });
 
-test('only a loopback disposable database is accepted', () => {
-  for (const url of [
-    'postgresql://witness:witness@db.example.com:5432/hawkview_ci',
-    'postgresql://witness:witness@10.0.0.5:5432/hawkview_ci',
-    'postgresql://witness:witness@127.0.0.1:5432/hawkview_production',
-    'postgresql://witness:witness@127.0.0.1:5432/',
-    'mysql://witness:witness@127.0.0.1:3306/hawkview_ci',
-    'not-a-url',
-  ]) {
-    const environment = qualified(); environment.DATABASE_URL = url;
-    assert.throws(() => check(environment), new RegExp(HAW70_MIXED_VERSION_TARGET_FAILURE), url);
-  }
-  const suffixed = qualified();
-  suffixed.DATABASE_URL = 'postgres://witness:witness@localhost:55999/hawkview_ci_mixed';
-  const target = check(suffixed);
-  assert.equal(target.databasePort, 55999);
-});
-
 test('both source identities are pinned, and they must differ', () => {
-  assert.throws(() => check(qualified(), { expectedReleasedCommit: CANDIDATE }),
-    new RegExp(HAW70_MIXED_VERSION_TARGET_FAILURE), 'one pair, not the same commit twice');
-  assert.throws(() => check(qualified(), { expectedCandidateCommit: 'HEAD' }),
-    new RegExp(HAW70_MIXED_VERSION_TARGET_FAILURE));
-  assert.throws(() => check(qualified(), { expectedReleasedCommit: RELEASED.toUpperCase() }),
-    new RegExp(HAW70_MIXED_VERSION_TARGET_FAILURE), 'raw lowercase hex only');
-  // A workflow file from another commit driving this checkout is refused.
-  const drifted = qualified(); drifted.GITHUB_WORKFLOW_SHA = 'c'.repeat(40);
-  assert.throws(() => check(drifted), new RegExp(HAW70_MIXED_VERSION_TARGET_FAILURE));
+  refuses(() => check(qualified(), { expectedReleasedCommit: CANDIDATE }));
+  refuses(() => check(qualified(), { expectedCandidateCommit: 'HEAD' }));
+  refuses(() => check(qualified(), { expectedReleasedCommit: RELEASED.toUpperCase() }));
+  const drifted = qualified(); drifted.GITHUB_WORKFLOW_SHA = 'f'.repeat(40);
+  refuses(() => check(drifted));
 });
 
 test('a refusal never carries a supplied value out of the boundary', () => {
@@ -110,11 +164,10 @@ test('a refusal never carries a supplied value out of the boundary', () => {
 });
 
 test('exact input keys only', () => {
-  assert.throws(() => assertHaw70MixedVersionWitnessTarget({ environment: qualified(),
-    expectedCandidateCommit: CANDIDATE }), new RegExp(HAW70_MIXED_VERSION_TARGET_FAILURE));
-  assert.throws(() => assertHaw70MixedVersionWitnessTarget({ environment: qualified(),
-    expectedCandidateCommit: CANDIDATE, expectedReleasedCommit: RELEASED, extra: 1 }),
-  new RegExp(HAW70_MIXED_VERSION_TARGET_FAILURE));
-  assert.throws(() => assertHaw70MixedVersionWitnessTarget(null),
-    new RegExp(HAW70_MIXED_VERSION_TARGET_FAILURE));
+  refuses(() => assertHaw70MixedVersionWitnessTarget({ environment: qualified(),
+    expectedCandidateCommit: CANDIDATE }));
+  refuses(() => assertHaw70MixedVersionWitnessTarget({ environment: qualified(),
+    expectedCandidateCommit: CANDIDATE, expectedReleasedCommit: RELEASED,
+    actualCheckout: { head: CANDIDATE, tree: TREE }, materializedOldBuild: oldBuild(), extra: 1 }));
+  refuses(() => assertHaw70MixedVersionWitnessTarget(null));
 });
