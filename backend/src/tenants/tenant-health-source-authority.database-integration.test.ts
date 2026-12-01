@@ -3515,6 +3515,243 @@ test('HAW-70 actual LICENSES publication blocks its audit producer and leaves th
     }
   })
 
+test('HAW-70 every authority-draining path locks the authority before its pending rows',
+  { skip: !RUN, timeout: 60_000 }, async () => {
+    // ONE LOCK ORDER, READ FROM THE INSTALLED BODIES, and the control that
+    // fails on the regression this replaces.
+    //
+    // `tenant_health_begin_publication` locks the authority FOR UPDATE and then
+    // drains that scope's pending invalidations. A counted tombstone that
+    // drained FIRST -- a data-modifying CTE whose count the authority UPDATE
+    // consumed -- necessarily took the pending row locks before the
+    // authority's, and those two orders are a cycle: the publisher holds the
+    // authority and wants the pending row, the deletion holds the pending row
+    // and wants the authority. The publisher takes no tenant row, so holding
+    // the parent does not serialize it. A body whose drain precedes its
+    // authority lock is exactly that regression, and this fails on it.
+    const client = new pg.Client({ connectionString: URL! })
+    await client.connect()
+    try {
+      for (const name of ['tenant_health_begin_publication',
+        'tenant_health_tombstone_on_tenant_delete',
+        'tenant_health_authorize_on_tenant_insert'] as const) {
+        const rows = (await client.query<{ body: string }>(
+          `SELECT prosrc AS body FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+            WHERE n.nspname = 'public' AND p.proname = $1`, [name])).rows
+        assert.equal(rows.length, 1, name)
+        const source = rows[0].body
+        const locksAuthority = source.search(/FOR UPDATE/i)
+        const drainsPending = source.search(/DELETE FROM public\.tenant_health_source_invalidations/i)
+        assert.ok(locksAuthority >= 0, `${name}: must lock the authority explicitly`)
+        assert.ok(drainsPending >= 0, `${name}: must drain its scope's pending rows`)
+        assert.ok(locksAuthority < drainsPending,
+          `${name}: the authority lock must precede the pending drain`)
+        assert.match(source.slice(0, locksAuthority), /public\.tenant_health_source_authorities/,
+          `${name}: the first lock taken is the authority's`)
+      }
+      // And no OTHER protocol function drains the log at all, so this is the
+      // complete set of paths the order has to hold across.
+      const drainers = (await client.query<{ proname: string }>(
+        `SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+          WHERE n.nspname = 'public'
+            AND p.prosrc LIKE '%DELETE FROM public.tenant_health_source_invalidations%'
+          ORDER BY p.proname`)).rows.map(row => row.proname)
+      assert.deepEqual(drainers, ['tenant_health_authorize_on_tenant_insert',
+        'tenant_health_begin_publication', 'tenant_health_discard_on_organization_delete',
+        'tenant_health_tombstone_on_tenant_delete'])
+    } finally { await client.end() }
+  })
+
+for (const schedule of ['publisher-first', 'deletion-first'] as const) {
+  for (const outcome of ['commit', 'rollback'] as const) {
+    test(`HAW-70 ${schedule} publication and tenant deletion queue instead of cycling, tenant ${outcome}`,
+      { skip: !RUN, timeout: 90_000 }, async context => {
+        // A REAL two-client barrier schedule with a real pending row, in both
+        // orders and both outcomes. Each combination gets its own fixture,
+        // because a committed tombstone cannot be reused by the next one.
+        const f = await syncStateAuthorityFixture(context)
+        const scope = f.scopes[0], keys = [scope.organizationId, scope.tenantId]
+        const publisher = new pg.Client({ connectionString: URL!, statement_timeout: 25_000 })
+        const deleter = new pg.Client({ connectionString: URL!, statement_timeout: 25_000 })
+        const pid = async (client: pg.Client) => (await client.query<{ pid: number }>(
+          'SELECT pg_backend_pid() AS pid')).rows[0].pid
+        const blockedOn = async (waiter: number, holder: number) => {
+          const deadline = Date.now() + 10_000
+          while (Date.now() < deadline) {
+            if ((await f.observer.query<{ blocked: boolean }>(
+              'SELECT $1::int = ANY(pg_blocking_pids($2::int)) AS blocked', [holder, waiter])
+            ).rows[0].blocked) return
+            await delay(25)
+          }
+          assert.fail('the waiter never queued behind the holder')
+        }
+        const publish = (client: pg.Client) => client.query<{
+          authority_found: boolean; authority_live: boolean
+          revision: string; folded: string
+        }>(`SELECT authority_found, authority_live,
+                   authority_source_revision::text AS revision,
+                   folded_appends::text AS folded
+              FROM public.tenant_health_begin_publication($1::uuid, $2::uuid)`, keys)
+
+        await publisher.connect()
+        try {
+          await deleter.connect()
+          // A tagged scope with exactly one committed pending append: the state
+          // in which the two paths contend for the same rows.
+          const tagged = await f.tag(0)
+          await f.insert(f.writer, 0, 'USERS')
+          const before = await f.authority(f.observer, 0)
+          assert.deepEqual(before, f.invalidated(tagged))
+          assert.deepEqual(await f.committed(f.observer, 0), {
+            committed_source_revision: tagged.source_revision, pending_invalidations: '1',
+          })
+          const siblingBefore = await f.authority(f.observer, 1)
+          const outsideBefore = await f.authority(f.observer, 2)
+          const publisherPid = await pid(publisher)
+          const deleterPid = await pid(deleter)
+
+          if (schedule === 'publisher-first') {
+            await publisher.query('BEGIN')
+            const begun = await publish(publisher)
+            assert.equal(begun.rows[0].authority_found, true)
+            assert.equal(begun.rows[0].authority_live, true)
+            assert.equal(begun.rows[0].folded, '1', 'the publisher drained the append')
+            assert.equal(begun.rows[0].revision, (BigInt(tagged.source_revision) + 1n).toString())
+            await deleter.query('BEGIN')
+            const deletion = deleter.query('DELETE FROM customer_tenants WHERE id = $1',
+              [scope.tenantId]).then(result => ({ result }), (error: unknown) => ({ error }))
+            await blockedOn(deleterPid, publisherPid)
+            assert.deepEqual(await f.authority(f.observer, 0), before,
+              'an independent reader still sees the pre-publication state')
+            await publisher.query('COMMIT')
+            const settled = await deletion
+            if ('error' in settled && settled.error) throw settled.error
+            assert.equal(('result' in settled ? settled.result : undefined)?.rowCount, 1)
+            await deleter.query(outcome === 'commit' ? 'COMMIT' : 'ROLLBACK')
+          } else {
+            await deleter.query('BEGIN')
+            assert.equal((await deleter.query('DELETE FROM customer_tenants WHERE id = $1',
+              [scope.tenantId])).rowCount, 1)
+            await publisher.query('BEGIN')
+            const begun = publish(publisher)
+              .then(result => ({ result }), (error: unknown) => ({ error }))
+            await blockedOn(publisherPid, deleterPid)
+            assert.deepEqual(await f.authority(f.observer, 0), before)
+            await deleter.query(outcome === 'commit' ? 'COMMIT' : 'ROLLBACK')
+            const settled = await begun
+            if ('error' in settled && settled.error) throw settled.error
+            const row = ('result' in settled ? settled.result : undefined)!.rows[0]
+            assert.equal(row.authority_found, true)
+            if (outcome === 'commit') {
+              // A tombstoned scope is REPORTED, never drained.
+              assert.equal(row.authority_live, false)
+              assert.equal(row.folded, '0', 'a dead authority is not drained')
+            } else {
+              assert.equal(row.authority_live, true)
+              assert.equal(row.folded, '1', 'the publisher drained the append')
+            }
+            await publisher.query('COMMIT')
+          }
+
+          // ---- THE EXACT COMMITTED STATE ---------------------------------
+          const folded = (BigInt(tagged.source_revision) + 1n).toString()
+          if (outcome === 'commit') {
+            // Either order lands the tombstone exactly one past the effective
+            // revision that was visible: publisher-first drains and then the
+            // tombstone counts nothing; deletion-first counts the one append.
+            const after = await f.authority(f.observer, 0)
+            assert.deepEqual(after, {
+              incarnation: tagged.incarnation, live: false,
+              source_revision: (BigInt(before.source_revision) + 1n).toString(),
+              current_snapshot_id: null, current_observation_sequence: '0',
+            }, 'exact tombstone')
+            assert.deepEqual(await f.committed(f.observer, 0), {
+              committed_source_revision: after.source_revision, pending_invalidations: '0',
+            }, 'nothing left pending')
+            assert.equal((await f.observer.query(
+              'SELECT id FROM customer_tenants WHERE id = $1', [scope.tenantId])).rowCount, 0)
+          } else {
+            // The deletion rolled back; the publisher's fold stands, live.
+            assert.deepEqual(await f.authority(f.observer, 0), {
+              incarnation: tagged.incarnation, live: true, source_revision: folded,
+              current_snapshot_id: null, current_observation_sequence: '0',
+            }, "the publisher's fold survives the rolled-back deletion")
+            assert.deepEqual(await f.committed(f.observer, 0), {
+              committed_source_revision: folded, pending_invalidations: '0',
+            })
+            assert.equal((await f.observer.query(
+              'SELECT id FROM customer_tenants WHERE id = $1', [scope.tenantId])).rowCount, 1)
+          }
+          assert.deepEqual(await f.authority(f.observer, 1), siblingBefore)
+          assert.deepEqual(await f.authority(f.observer, 2), outsideBefore)
+        } finally {
+          try { await publisher.query('ROLLBACK') } catch { /* already settled */ }
+          try { await deleter.query('ROLLBACK') } catch { /* already settled */ }
+          await Promise.all([publisher.end(), deleter.end()])
+        }
+      })
+  }
+}
+
+test('HAW-70 the inverted lock order really does deadlock, which is why the installed one is checked',
+  { skip: !RUN, timeout: 90_000 }, async context => {
+    // THE POSITIVE CONTROL for the case above. "No deadlock was observed" is
+    // not evidence unless the schedule it rules out is reachable at all, so
+    // this models the regression explicitly -- raw statements in the order the
+    // counted tombstone used before the correction -- and requires 40P01.
+    // Nothing is installed, replaced or dropped; both transactions roll back.
+    const f = await syncStateAuthorityFixture(context)
+    const scope = f.scopes[0], keys = [scope.organizationId, scope.tenantId]
+    await f.tag(0)
+    await f.insert(f.writer, 0, 'USERS')
+    const before = await f.authority(f.observer, 0)
+    const pendingId = (await f.observer.query<{ id: string }>(
+      `SELECT id::text FROM tenant_health_source_invalidations
+        WHERE organization_id = $1 AND customer_tenant_id = $2`, keys)).rows
+    assert.equal(pendingId.length, 1)
+
+    const publisher = new pg.Client({ connectionString: URL!, statement_timeout: 25_000 })
+    const inverted = new pg.Client({ connectionString: URL!, statement_timeout: 25_000 })
+    await publisher.connect()
+    try {
+      await inverted.connect()
+      for (const client of [publisher, inverted]) {
+        await client.query('BEGIN')
+        await client.query("SET LOCAL lock_timeout = '20s'")
+        const detector = (await client.query<{ milliseconds: number }>(
+          "SELECT (EXTRACT(epoch FROM current_setting('deadlock_timeout')::interval) * 1000)::float8 AS milliseconds"
+        )).rows[0].milliseconds
+        assert.ok(detector > 0 && detector <= 5_000, 'deadlock detection must precede the fixture timeout')
+      }
+      // P takes the authority, as the publisher does.
+      assert.equal((await publisher.query(`SELECT 1 FROM tenant_health_source_authorities
+        WHERE organization_id = $1 AND customer_tenant_id = $2 FOR UPDATE`, keys)).rowCount, 1)
+      // D takes the pending row FIRST, as the inverted tombstone did.
+      assert.equal((await inverted.query(`SELECT 1 FROM tenant_health_source_invalidations
+        WHERE id = $1::bigint FOR UPDATE`, [pendingId[0].id])).rowCount, 1)
+      // Now each wants what the other holds.
+      const pWants = inverted.query(`UPDATE tenant_health_source_authorities
+        SET source_revision = source_revision + 1
+        WHERE organization_id = $1 AND customer_tenant_id = $2`, keys)
+        .then(result => ({ result }), (error: unknown) => ({ error }))
+      const dWants = publisher.query(`DELETE FROM tenant_health_source_invalidations
+        WHERE organization_id = $1 AND customer_tenant_id = $2`, keys)
+        .then(result => ({ result }), (error: unknown) => ({ error }))
+      const outcomes = await Promise.all([pWants, dWants])
+      const failed = outcomes.filter(outcome => 'error' in outcome && outcome.error !== undefined)
+      assert.equal(failed.length, 1, 'exactly one participant must be the deadlock victim')
+      assert.ok(sqlState('40P01')((failed[0] as { error: unknown }).error),
+        'a lock or statement timeout is not deadlock evidence')
+      await Promise.all([publisher.query('ROLLBACK'), inverted.query('ROLLBACK')])
+      assert.deepEqual(await f.authority(f.observer, 0), before,
+        'neither modelled transaction leaves committed state')
+    } finally {
+      try { await publisher.query('ROLLBACK') } catch { /* settled */ }
+      try { await inverted.query('ROLLBACK') } catch { /* settled */ }
+      await Promise.all([publisher.end(), inverted.end()])
+    }
+  })
+
 test('HAW-70 organization deletion discards exactly its own pending appends without a parent lock',
   { skip: !RUN, timeout: 60_000 }, async context => {
     // The append log carries NO foreign key, so this trigger is what keeps the

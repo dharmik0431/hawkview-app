@@ -146,6 +146,14 @@ END $$;
 -- table's rows by cascade, and it runs in the deleting transaction either way;
 -- the difference is that an append no longer has to touch the parent row to be
 -- allowed.
+--
+-- AND IT KEEPS THE ONE LOCK ORDER the publisher and the tenant lifecycle use:
+-- the authority before its pending rows. The authority's own organization
+-- foreign key cascades through an AFTER ROW constraint trigger, and every
+-- AFTER ROW trigger of a statement fires before its AFTER STATEMENT triggers,
+-- so by the time this runs the affected authority rows have already been taken
+-- by that cascade. A publisher holding one of them therefore blocks the
+-- cascade, not this drain, and the two paths can only queue.
 CREATE FUNCTION public.tenant_health_discard_on_organization_delete()
 RETURNS trigger
 LANGUAGE plpgsql

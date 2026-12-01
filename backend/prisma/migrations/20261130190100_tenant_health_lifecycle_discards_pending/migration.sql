@@ -41,44 +41,87 @@ SET LOCAL statement_timeout = '15s';
 -- advances the row's own revision, clears the pointer and marks it not live,
 -- and liveness is never folded.
 --
--- THE DISCARD AND THE ADVANCE ARE ONE STATEMENT, so the count cannot drift. The
--- discard is a data-modifying CTE, which PostgreSQL executes exactly once and
--- always to completion whether or not the primary query reads its output, and
--- its RETURNING rows are the ONLY thing the advance counts. Counting with a
--- separate SELECT and then deleting would let an append committed in between be
--- deleted without being counted, because an append takes no authority lock and
--- can commit while this transaction holds one.
+-- THE AUTHORITY IS LOCKED BEFORE ITS PENDING ROWS ARE DRAINED, and that order
+-- is the whole reason this is three statements rather than one.
+--
+-- `tenant_health_begin_publication` locks the authority FOR UPDATE and only
+-- then deletes that scope's pending invalidations. An earlier version of this
+-- counted tombstone did the reverse: a data-modifying CTE deleted the pending
+-- rows and the primary UPDATE consumed its count, so the pending row locks were
+-- necessarily taken BEFORE the authority's. Those two orders are a cycle. With
+-- a live authority and one committed pending row: the publisher holds the
+-- authority and waits for the pending row; the deletion holds the pending row
+-- and waits for the authority; one of them is a 40P01 victim. Holding the
+-- parent tenant row does not help, because the publisher never takes it.
+--
+-- So this locks the affected authority rows FIRST, in a stable
+-- (organization, tenant) order for a multi-scope statement, and only then
+-- drains and advances. The publisher cannot be between its own two steps while
+-- this transaction drains, because it cannot hold the authority at all.
+--
+-- THE COUNT IS STILL EXACT. Only the DELETE's own RETURNING rows are counted,
+-- so nothing can be discarded without being counted. An append committed
+-- between the lock and the drain takes no authority lock, so it still commits
+-- and is still seen and counted by the drain. An append committed after the
+-- drain stays pending against a dead authority, which only ever raises the
+-- effective revision further and is never folded, because a dead authority is
+-- reported and never drained.
 CREATE OR REPLACE FUNCTION public.tenant_health_tombstone_on_tenant_delete()
 RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog
 SET row_security = off
 AS $$
+DECLARE
+  scope_orgs uuid[];
+  scope_tenants uuid[];
+  drained_orgs uuid[];
+  drained_tenants uuid[];
 BEGIN
-  WITH deleted AS (
-    SELECT DISTINCT organization_id, id AS customer_tenant_id FROM tenant_deleted_rows
-  ), discarded AS (
+  SELECT array_agg(deleted.organization_id ORDER BY deleted.organization_id, deleted.id),
+         array_agg(deleted.id ORDER BY deleted.organization_id, deleted.id)
+    INTO scope_orgs, scope_tenants
+    FROM (SELECT DISTINCT organization_id, id FROM tenant_deleted_rows) AS deleted;
+  IF scope_orgs IS NULL THEN RETURN NULL; END IF;
+
+  -- 1. THE AUTHORITY ROWS FIRST, in a stable order. A publisher holding one of
+  --    them blocks here, before this transaction has taken a single pending
+  --    row, so the two paths can only queue -- never cycle.
+  PERFORM 1 FROM public.tenant_health_source_authorities AS authority
+   WHERE EXISTS (SELECT 1 FROM unnest(scope_orgs, scope_tenants)
+                        AS scope(organization_id, customer_tenant_id)
+                  WHERE scope.organization_id = authority.organization_id
+                    AND scope.customer_tenant_id = authority.customer_tenant_id)
+   ORDER BY authority.organization_id, authority.customer_tenant_id
+     FOR UPDATE;
+
+  -- 2. Drain, keeping exactly what was drained.
+  WITH drained AS (
     DELETE FROM public.tenant_health_source_invalidations AS invalidation
-     USING deleted
-     WHERE invalidation.organization_id = deleted.organization_id
-       AND invalidation.customer_tenant_id = deleted.customer_tenant_id
+     USING unnest(scope_orgs, scope_tenants) AS scope(organization_id, customer_tenant_id)
+     WHERE invalidation.organization_id = scope.organization_id
+       AND invalidation.customer_tenant_id = scope.customer_tenant_id
     RETURNING invalidation.organization_id, invalidation.customer_tenant_id
-  ), folded AS (
-    SELECT organization_id, customer_tenant_id, count(*)::bigint AS appended
-      FROM discarded GROUP BY organization_id, customer_tenant_id
-  ), scope AS (
-    SELECT deleted.organization_id, deleted.customer_tenant_id,
-           COALESCE(folded.appended, 0::bigint) AS appended
-      FROM deleted LEFT JOIN folded
-        ON folded.organization_id = deleted.organization_id
-       AND folded.customer_tenant_id = deleted.customer_tenant_id
   )
+  SELECT array_agg(drained.organization_id), array_agg(drained.customer_tenant_id)
+    INTO drained_orgs, drained_tenants
+    FROM drained;
+
+  -- 3. Advance by one PLUS what was drained, so the tombstone strictly passes
+  --    the effective revision a reader could already have seen.
   UPDATE public.tenant_health_source_authorities AS authority
-     SET source_revision = authority.source_revision + 1 + scope.appended,
+     SET source_revision = authority.source_revision + 1 + COALESCE(counted.appended, 0::bigint),
          live = false,
          current_snapshot_id = NULL,
          current_observation_sequence = 0
-    FROM scope
+    FROM unnest(scope_orgs, scope_tenants) AS scope(organization_id, customer_tenant_id)
+    LEFT JOIN (SELECT drained.organization_id, drained.customer_tenant_id,
+                      count(*)::bigint AS appended
+                 FROM unnest(drained_orgs, drained_tenants)
+                        AS drained(organization_id, customer_tenant_id)
+                GROUP BY drained.organization_id, drained.customer_tenant_id) AS counted
+      ON counted.organization_id = scope.organization_id
+     AND counted.customer_tenant_id = scope.customer_tenant_id
    WHERE authority.organization_id = scope.organization_id
      AND authority.customer_tenant_id = scope.customer_tenant_id;
   RETURN NULL;
@@ -97,10 +140,24 @@ AS $$
 DECLARE
   discarded bigint := 0;
 BEGIN
-  -- Discard FIRST and keep the count, for the same monotonicity reason as the
-  -- tombstone: a reused identifier must not be able to start a fresh
-  -- incarnation at a revision the previous one had already passed. This path is
-  -- a row trigger, so the count comes from ROW_COUNT, which cannot be shadowed.
+  -- THE SAME ORDER AS THE TOMBSTONE AND THE PUBLISHER: any existing authority
+  -- for this identifier is locked before its pending rows are drained. A fresh
+  -- identifier locks nothing here, which is safe because a publisher cannot
+  -- hold an authority that does not exist yet; the INSERT below creates it.
+  --
+  -- The reuse schedule is not known to be reachable in the same way as the
+  -- tombstone's -- after a valid deletion the retained authority is dead, and
+  -- publication reports a dead authority and returns WITHOUT draining it -- so
+  -- this is not presented as a second reproduced defect. It is held to one
+  -- coherent lock order rather than left as the only path that differs.
+  PERFORM 1 FROM public.tenant_health_source_authorities AS authority
+   WHERE authority.organization_id = NEW.organization_id
+     AND authority.customer_tenant_id = NEW.id
+     FOR UPDATE;
+  -- Drain and keep the count, for the same monotonicity reason as the
+  -- tombstone: a reused identifier must not start a fresh incarnation at a
+  -- revision the previous one had already passed. This path is a row trigger,
+  -- so the count comes from ROW_COUNT, which cannot be shadowed.
   DELETE FROM public.tenant_health_source_invalidations AS invalidation
    WHERE invalidation.organization_id = NEW.organization_id
      AND invalidation.customer_tenant_id = NEW.id;
