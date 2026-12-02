@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 
@@ -20,6 +20,43 @@ const backend = resolve(import.meta.dirname, '..');
 const read = (relative) => readFileSync(join(backend, relative), 'utf8');
 const driver = read('scripts/haw70-released-app-driver.mjs');
 const workflow = readFileSync(resolve(backend, '..', '.github', 'workflows', 'quality-gates.yml'), 'utf8');
+const schema = read('prisma/schema.prisma');
+
+/**
+ * THE SCHEMA IS THE AUTHORITY HERE, not my own strings.
+ *
+ * The fixture previously inserted into `organization_memberships` with role
+ * `OWNER`, where the model is `Membership` mapped to `memberships` with enum
+ * `MSP_OWNER`. Every assertion about it passed, because the assertions only
+ * compared the invented SQL against itself. These helpers read the checked-in
+ * Prisma schema so a name that does not exist cannot be asserted into being.
+ */
+const mappedTables = new Set([...schema.matchAll(/@@map\("([^"]+)"\)/g)].map((m) => m[1]));
+/**
+ * Objects the MIGRATIONS create are real even though they are not Prisma
+ * models -- the folding view is the obvious case. Read from the committed
+ * migration SQL rather than waved through, so a genuinely absent name still
+ * fails.
+ */
+const migrationDirectory = resolve(backend, 'prisma', 'migrations');
+for (const entry of readdirSync(migrationDirectory, { withFileTypes: true })) {
+  if (!entry.isDirectory()) continue;
+  let sql = '';
+  try { sql = readFileSync(join(migrationDirectory, entry.name, 'migration.sql'), 'utf8'); } catch { continue; }
+  for (const created of sql.matchAll(
+    /CREATE (?:OR REPLACE )?(?:TABLE|VIEW|MATERIALIZED VIEW)(?: IF NOT EXISTS)? "?(?:public\.)?"?([a-z_][a-z0-9_]*)"?/gi)) {
+    mappedTables.add(created[1]);
+  }
+}
+const models = new Set([...schema.matchAll(/^model (\w+) \{/gm)].map((m) => m[1]));
+const enumMembers = new Set();
+for (const block of schema.matchAll(/enum \w+ \{([^}]*)\}/g)) {
+  for (const member of block[1].split('\n')) {
+    const name = member.trim();
+    if (/^[A-Z][A-Z0-9_]*$/.test(name)) enumMembers.add(name);
+  }
+}
+const camelToModel = (accessor) => accessor.charAt(0).toUpperCase() + accessor.slice(1);
 const witness = read('src/tenants/tenant-health-mixed-version.database-integration.test.ts');
 const strip = (source) => source
   .replace(/\/\*[\s\S]*?\*\//g, '')
@@ -111,9 +148,11 @@ test('minted claims satisfy the released identity and session validators', () =>
 
 test('the scheduled fixture is eligible and due', () => {
   // PENDING tenants and absent connections made the previous assertions vacuous.
-  assert.match(code.witness, /'ACTIVE'/);
-  assert.match(code.witness, /INSERT INTO tenant_connections/);
-  assert.match(code.witness, /'CONNECTED'/);
+  assert.match(code.witness, /status: 'ACTIVE'/);
+  assert.match(code.witness, /seeder\.tenantConnection\.create/,
+    'the connection is created through the typed client');
+  assert.match(code.witness, /status: 'CONNECTED'/);
+  assert.match(code.witness, /connectionMode: 'HAWKVIEW_MANAGED'/);
   // And the assertions must be about work, not about liveness that predates it.
   assert.match(code.witness, /must advance the effective revision/);
 });
@@ -287,27 +326,6 @@ test('the child exit is latched from spawn and the reap is bounded', () => {
   assert.match(code.witness, /never closed within its bound/);
 });
 
-test('the managed authority is seeded through the real publisher', () => {
-  // connection-verification-store refuses with
-  // MANAGED_CREDENTIAL_CAPTURE_UNAVAILABLE before the token seam unless the
-  // authority carries configurationRevision and the matching credential
-  // reference, so the collection could not reach LICENSES without this.
-  assert.match(code.witness, /publishManagedAuthority/);
-  // `credentialReference` lives on the AUTHORITY and is set by the publisher.
-  // An earlier assertion here expected the witness to write it onto
-  // tenant_connections, which was the non-existent-column write now removed.
-  assert.match(code.witness, /status, 'published'/);
-  assert.match(code.witness, /expectedRevision: null/,
-    'published only when absent, which the guard enforces');
-  assert.match(code.witness, /ciphertext: Buffer\.from\('synthetic'\)/,
-    'a synthetic sealed credential, as the existing consent fixture uses');
-  // And the known USERS delta checkpoint, without which users fails first.
-  assert.match(code.witness, /users\/delta/);
-  assert.match(code.witness, /@odata\.deltaLink/);
-  // Both fixture clients close independently.
-  assert.match(code.witness, /seeder\.\$disconnect\(\)/);
-});
-
 test('the causal controls do not depend on an external route or a name cache', () => {
   // MEASURED LAST RUN: the external IPv6 control reported 0 -> 0, so it proved
   // nothing. ::1 is locally routable and, with no IPv6 database allowance, an
@@ -325,37 +343,90 @@ test('the causal controls do not depend on an external route or a name cache', (
   assert.match(workflow, /proves nothing/);
 });
 
-test('the fixture owns only what it acquired, and releases exactly that', () => {
-  // The authority is a global singleton this fixture does not own.
-  assert.match(code.witness, /already held/, 'an absent-singleton guard must fail closed');
-  assert.match(witness, /GLOBAL SINGLETON/, 'and must say why it cannot simply publish');
-  assert.match(code.witness, /WHERE configuration_revision = \$1::uuid/,
-    'the reset must be constrained to this fixture\'s own revision');
-  assert.match(code.witness, /DELETE FROM managed_connector_authority_revisions/);
-  assert.match(code.witness, /hawkview-managed-revision:/, 'the tracked secret is released too');
-  // Partial acquisition releases and closes before re-throwing the cause.
-  // Against the RAW source: the rationale is a comment, and the stripped view
-  // deliberately drops comments. I have now made this mistake twice, so the
-  // rule is: prose lives in `witness`, code lives in `code.witness`.
-  assert.match(witness, /PARTIAL ACQUISITION/);
-  // THE REMOVED WRITE: tenant_connections has no configuration_revision column,
-  // so that update did nothing behind a silent catch.
-  assert.equal(/UPDATE tenant_connections[\s\S]{0,160}configuration_revision/.test(code.witness), false,
-    'the non-existent column write must be gone');
-  // The remaining catches are a DOCUMENTED best-effort release that still
-  // re-throws the original cause; what must not return is a silent catch
-  // hiding a fixture write that never worked.
-  // The precise intent: the non-existent-column write is gone (asserted above),
-  // and the one remaining catch on the release REPORTS rather than swallows.
-  assert.match(code.witness, /could not be removed by reference/,
-    'a release step that cannot complete must say so');
-  assert.match(code.witness, /context\.diagnostic/,
-    'and say it through the test context, not into nothing');
-  assert.match(code.witness, /throw error/, 'the original cause is re-thrown');
-});
-
 test('a command to a dead child is refused, not left to time out', () => {
   assert.match(code.witness, /has already closed/);
   assert.match(code.witness, /input is closed, so \$\{op\} cannot be sent/);
   assert.match(code.witness, /if \(this\.spawnError\) return Promise\.reject/);
+});
+
+test('every SQL table the witness names exists in the checked-in schema', () => {
+  // This is the check that was missing. `organization_memberships` does not
+  // exist, and no amount of asserting my own SQL would have said so.
+  const named = new Set();
+  for (const match of code.witness.matchAll(
+    /\b(?:FROM|INTO|UPDATE|DELETE FROM)\s+([a-z_][a-z0-9_]*)/g)) {
+    named.add(match[1]);
+  }
+  assert.ok(named.size > 0, 'the witness does use SQL for the authority release');
+  const unknown = [...named].filter((table) => !mappedTables.has(table));
+  assert.deepEqual(unknown, [],
+    `the witness names tables that are not in the schema: ${unknown.join(', ')}`);
+  // And the three authority tables it must name are the real ones.
+  for (const table of ['platform_microsoft_connectors',
+    'managed_connector_authority_revisions', 'encrypted_secrets']) {
+    assert.ok(mappedTables.has(table), `${table} must exist in the schema`);
+    assert.ok(named.has(table), `the release must name ${table}`);
+  }
+  // The invented ones must be gone.
+  for (const invented of ['organization_memberships', 'secrets']) {
+    assert.equal(named.has(invented), false, `${invented} does not exist and must not be named`);
+  }
+});
+
+test('every typed model and enum literal the witness uses exists', () => {
+  const accessors = new Set([...code.witness.matchAll(/\bseeder\.([a-z][A-Za-z]*)\./g)]
+    .map((m) => m[1]).filter((name) => !name.startsWith('$')));
+  assert.ok(accessors.size >= 5, `parsed ${accessors.size} typed model accessors`);
+  for (const accessor of accessors) {
+    assert.ok(models.has(camelToModel(accessor)),
+      `seeder.${accessor} does not correspond to a model (${camelToModel(accessor)})`);
+  }
+  // Enum literals passed in typed data must be real members.
+  for (const match of code.witness.matchAll(/\b(?:role|status|connectionMode):\s*'([A-Z][A-Z0-9_]*)'/g)) {
+    assert.ok(enumMembers.has(match[1]), `${match[1]} is not an enum member in the schema`);
+  }
+  // Specifically the one that was wrong.
+  assert.match(code.witness, /role: 'MSP_OWNER'/);
+  assert.equal(/role: 'OWNER'/.test(code.witness), false);
+  assert.ok(enumMembers.has('MSP_OWNER'));
+  assert.equal(enumMembers.has('OWNER'), false, 'OWNER is not a MembershipRole');
+});
+
+test('the authority release matches the existing physical fixture exactly', () => {
+  // Both columns are NOT NULL, so the previous update-to-null could only have
+  // violated them; the ledger is keyed by `revision`; the secret lives in
+  // encrypted_secrets keyed by `id`.
+  assert.match(code.witness,
+    /DELETE FROM platform_microsoft_connectors WHERE id='default' AND configuration_revision=ANY/);
+  assert.match(code.witness,
+    /DELETE FROM managed_connector_authority_revisions WHERE revision=ANY/);
+  assert.match(code.witness, /DELETE FROM encrypted_secrets WHERE id=ANY/);
+  assert.equal(/UPDATE platform_microsoft_connectors/.test(code.witness), false,
+    'the singleton is deleted, not nulled');
+  assert.equal(/configuration_revision=ANY\(\$1::uuid\[\]\)[\s\S]{0,200}revision=ANY[\s\S]{0,200}reference/
+    .test(code.witness), false, 'the secret is keyed by id, not by reference');
+});
+
+test('ownership begins at the first client and the first row', () => {
+  const tryAt = code.witness.indexOf('  try {\n    observer = new pg.Client');
+  const firstCreate = code.witness.indexOf('seeder.organization.create');
+  assert.ok(tryAt > 0, 'the try must open before the client is created');
+  assert.ok(firstCreate > tryAt, 'every create must be inside the guarded scope');
+  // Ownership is recorded immediately after each acquisition.
+  assert.match(code.witness, /owned\.organizationId = organization\.id/);
+  assert.match(code.witness, /owned\.userId = user\.id/);
+  assert.match(code.witness, /owned\.revisions\.push\(revision\)/);
+  // And the revision is tracked BEFORE the publish result is asserted.
+  const push = code.witness.indexOf('owned.revisions.push(revision)');
+  const assertPublished = code.witness.indexOf("status: string }).status, 'published'");
+  assert.ok(push > 0 && assertPublished > push,
+    'a partial publication still leaves rows to release, so ownership precedes the assertion');
+  // Cleanup keeps every error from release AND close.
+  assert.match(code.witness, /\[\.\.\.await release\(\), \.\.\.await close\(\)\]/);
+});
+
+test('the rollback oracle asserts the exact persisted outer state', () => {
+  assert.match(code.witness, /assert\.equal\(outer\.status, 'FAILED'/,
+    'accepting any surviving row would pass on the wrong outcome');
+  assert.ok(enumMembers.has('FAILED'), 'FAILED must be a real SyncStateStatus member');
 });

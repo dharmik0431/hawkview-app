@@ -197,89 +197,125 @@ function endpoints(topology: { apiPort: number }) {
 }
 
 async function fixture(context: { diagnostic: (message: string) => void }) {
-  const observer = new pg.Client({ connectionString: URL_!, statement_timeout: 25_000 })
-  await observer.connect()
-  const organizationId = randomUUID()
-  const tenantId = randomUUID()
-  // A UUID subject, because the released verifier requires one.
-  const subject = randomUUID()
-  await observer.query(`INSERT INTO organizations (id, name, slug, status, created_at, updated_at)
-    VALUES ($1, 'HAW70 mixed', $2, 'ACTIVE', now(), now())`, [organizationId, `haw70-${organizationId.slice(0, 8)}`])
-  const userId = randomUUID()
-  await observer.query(`INSERT INTO users (id, auth_provider_user_id, email, created_at, updated_at)
-    VALUES ($1, $2, $3, now(), now())`, [userId, subject, `${subject}@example.test`])
-  await observer.query(`INSERT INTO organization_memberships
-      (id, organization_id, user_id, role, status, created_at, updated_at)
-    VALUES ($1, $2, $3, 'OWNER', 'ACTIVE', now(), now())`, [randomUUID(), organizationId, userId])
-  // ELIGIBLE AND DUE. Released selection and collection require the tenant
-  // ACTIVE, its organization ACTIVE and its connection CONNECTED; the previous
-  // fixture left the tenant at its PENDING default with no connection at all,
-  // so `admitted: true` and `live: true` were satisfied by no work happening.
-  await observer.query(`INSERT INTO customer_tenants
-      (id, organization_id, microsoft_tenant_id, display_name, status, created_at, updated_at)
-    VALUES ($1, $2, $3, 'Mixed version tenant', 'ACTIVE', now(), now())`,
-  [tenantId, organizationId, randomUUID()])
-  await observer.query(`INSERT INTO tenant_connections
-      (id, organization_id, customer_tenant_id, status, connection_mode, consented_at,
-       last_verified_at, created_at, updated_at)
-    VALUES ($1, $2, $3, 'CONNECTED', 'HAWKVIEW_MANAGED', now(), now(), now(), now())`,
-  [randomUUID(), organizationId, tenantId])
-  const authority = async () => (await observer.query(
-    `SELECT live, source_revision::text AS source_revision, current_snapshot_id::text AS current_snapshot_id,
-       committed_source_revision::text AS committed_source_revision,
-       pending_invalidations::text AS pending_invalidations
-       FROM tenant_health_source_authority_state
-      WHERE organization_id = $1::uuid AND customer_tenant_id = $2::uuid`,
-    [organizationId, tenantId])).rows[0]
-  const licenseCount = async () => Number((await observer.query(
-    `SELECT count(*)::text AS count FROM tenant_licenses
-      WHERE organization_id = $1::uuid AND customer_tenant_id = $2::uuid`,
-    [organizationId, tenantId])).rows[0].count)
-  const syncState = async () => (await observer.query(
-    `SELECT status::text, last_successful_at::text AS last_successful_at FROM sync_states
-      WHERE organization_id = $1::uuid AND customer_tenant_id = $2::uuid AND resource_type = 'LICENSES'`,
-    [organizationId, tenantId])).rows[0]
-  // THE MANAGED AUTHORITY, through the REAL publisher.
-  //
-  // `connection-verification-store.ts` refuses with
-  // MANAGED_CREDENTIAL_CAPTURE_UNAVAILABLE unless the captured authority carries
-  // a configurationRevision and `credentialReference ===
-  // 'encrypted-secret:<revision>'`, and that refusal happens BEFORE the token
-  // seam, so without this the collection cannot reach LICENSES.
-  //
-  // The authority is a GLOBAL SINGLETON in platform_microsoft_connectors, which
-  // this fixture does not own. So it is published only when absent, and the
-  // guard fails closed rather than clobbering whatever else holds it.
+  /**
+   * OWNERSHIP IS TRACKED FROM THE FIRST CLIENT AND THE FIRST ROW.
+   *
+   * The previous version opened a client, inserted four rows and only then
+   * entered a try block -- so a failure during those inserts leaked everything.
+   * Worse, the inserts were written against a schema I had not read: they used
+   * `organization_memberships` with role `OWNER`, where the model is
+   * `Membership` mapped to `memberships` with enum `MSP_OWNER`. That failed
+   * before the publisher was ever reached, and my own source assertions passed
+   * because they only checked the invented SQL against itself.
+   *
+   * So ordinary entities are created and deleted through the TYPED generated
+   * client, which cannot name a table or enum that does not exist, and the
+   * authority is released exactly as the existing physical consent fixture
+   * does.
+   */
+  const owned: {
+    organizationId?: string
+    userId?: string
+    revisions: string[]
+  } = { revisions: [] }
   const seeder = new PrismaClient({
     adapter: new PrismaPg({ connectionString: URL_!, max: 2, options: '-c timezone=UTC' }),
   })
-  const owned: { revision?: string } = {}
-  /** Release ONLY what this fixture acquired, and only while it still holds it. */
-  const releaseAuthority = async () => {
-    if (!owned.revision) return
-    const revision = owned.revision
-    owned.revision = undefined
-    // Constrained to this revision: the singleton is reset only if it is still
-    // ours, so a concurrent owner is never disturbed.
-    await observer.query(`UPDATE platform_microsoft_connectors
-        SET configuration_revision = NULL, client_id = NULL
-      WHERE configuration_revision = $1::uuid`, [revision])
-    await observer.query(`DELETE FROM managed_connector_authority_revisions
-      WHERE configuration_revision = $1::uuid`, [revision])
-    // The tracked secret for that revision, by its own immutable reference.
-    await observer.query('DELETE FROM secrets WHERE reference = $1',
-      [`hawkview-managed-revision:${revision}`]).catch(async () => {
-      // Some schemas name it differently; a missing table here must not mask
-      // the rest of the release, but it is reported rather than swallowed.
-      context.diagnostic('managed secret row could not be removed by reference')
-    })
+  let observer: pg.Client | undefined
+
+  /** Release ONLY what this fixture acquired. Ownership is retained until each
+   *  statement has actually returned. */
+  const release = async () => {
+    const failures: unknown[] = []
+    const attempt = async (label: string, action: () => Promise<unknown>) => {
+      try { await action() } catch (error) {
+        failures.push(error)
+        context.diagnostic(`fixture release failed at ${label}: ${
+          error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    // Deleting the organization cascades its tenants, connections and
+    // memberships, which is why those are not deleted individually.
+    if (owned.organizationId !== undefined) {
+      await attempt('organization', () =>
+        seeder.organization.deleteMany({ where: { id: owned.organizationId } }))
+    }
+    if (owned.userId !== undefined) {
+      await attempt('user', () => seeder.user.deleteMany({ where: { id: owned.userId } }))
+    }
+    // THE AUTHORITY, exactly as existing-tenant-consent releases it: the
+    // singleton row is DELETED by its default id and this fixture's revision --
+    // both columns are NOT NULL, so the update-to-null I had written could only
+    // have violated them -- the ledger is keyed by `revision`, and the secret
+    // lives in `encrypted_secrets` keyed by `id`.
+    if (owned.revisions.length > 0 && observer !== undefined) {
+      const client = observer
+      const revisions = [...owned.revisions]
+      await attempt('authority singleton', () => client.query(
+        "DELETE FROM platform_microsoft_connectors WHERE id='default' AND configuration_revision=ANY($1::uuid[])",
+        [revisions]))
+      await attempt('authority ledger', () => client.query(
+        'DELETE FROM managed_connector_authority_revisions WHERE revision=ANY($1::uuid[])', [revisions]))
+      await attempt('authority secret', () => client.query(
+        'DELETE FROM encrypted_secrets WHERE id=ANY($1::uuid[])', [revisions]))
+      owned.revisions.length = 0
+    }
+    return failures
   }
+
+  /** Every close is attempted, and every error is preserved. */
+  const close = async () => {
+    const failures: unknown[] = []
+    for (const [label, action] of [
+      ['seeder', () => seeder.$disconnect()],
+      ['observer', () => observer?.end() ?? Promise.resolve()],
+    ] as const) {
+      try { await action() } catch (error) {
+        failures.push(error)
+        context.diagnostic(`fixture close failed at ${label}: ${
+          error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    return failures
+  }
+
   try {
-    const existing = (await observer.query(
-      `SELECT configuration_revision::text AS revision FROM platform_microsoft_connectors`)).rows[0]
-    assert.ok(existing === undefined || existing.revision === null,
-      `the managed authority singleton is already held (revision ${existing?.revision}); `
-        + 'this fixture will not clobber another owner')
+    observer = new pg.Client({ connectionString: URL_!, statement_timeout: 25_000 })
+    await observer.connect()
+
+    const subject = randomUUID()
+    const organization = await seeder.organization.create({
+      data: { name: 'HAW70 mixed version', slug: `haw70-${randomUUID().slice(0, 12)}`, status: 'ACTIVE' },
+    })
+    owned.organizationId = organization.id
+    const user = await seeder.user.create({
+      data: { authProviderUserId: subject, email: `${subject}@example.test` },
+    })
+    owned.userId = user.id
+    // `memberships`, with the real enum member.
+    await seeder.membership.create({
+      data: { userId: user.id, organizationId: organization.id, role: 'MSP_OWNER', status: 'ACTIVE' },
+    })
+    // ELIGIBLE AND DUE: released selection and collection require the tenant
+    // ACTIVE, its organization ACTIVE and its connection CONNECTED.
+    const tenant = await seeder.customerTenant.create({
+      data: { organizationId: organization.id, microsoftTenantId: randomUUID(),
+        displayName: 'Mixed version tenant', status: 'ACTIVE' },
+    })
+    await seeder.tenantConnection.create({
+      data: { organizationId: organization.id, customerTenantId: tenant.id,
+        status: 'CONNECTED', connectionMode: 'HAWKVIEW_MANAGED',
+        consentedAt: new Date(), lastVerifiedAt: new Date() },
+    })
+
+    // THE MANAGED AUTHORITY is a global singleton this fixture does not own.
+    // Its `id` is the fixed default and both its revision and client columns are
+    // NOT NULL, so an existing row means somebody else holds it.
+    const held = await observer.query(
+      "SELECT configuration_revision::text AS revision FROM platform_microsoft_connectors WHERE id='default'")
+    assert.equal(held.rowCount, 0,
+      `the managed authority singleton is already held (revision ${held.rows[0]?.revision}); `
+        + 'this fixture will not adopt or clobber another owner')
     const revision = randomUUID()
     const published = await publishManagedAuthority(seeder as never, {
       expectedRevision: null,
@@ -295,34 +331,43 @@ async function fixture(context: { diagnostic: (message: string) => void }) {
         keyVersion: 1,
       },
     } as never)
+    // Ownership is recorded BEFORE the result is asserted, because a partial
+    // publication still leaves rows this fixture must release.
+    owned.revisions.push(revision)
     assert.equal((published as { status: string }).status, 'published',
       'the managed authority must publish, or the collection cannot reach LICENSES')
-    owned.revision = revision
-    // NOTE: there is deliberately no write to tenant_connections here. An
-    // earlier version set a `configuration_revision` column on that table,
-    // which does not exist, behind a silent catch -- so it never did anything
-    // and hid its own failure. The capture reads the GLOBAL authority; no
-    // per-connection replacement write is needed.
+
+    const authority = async () => (await observer!.query(
+      `SELECT live, source_revision::text AS source_revision, current_snapshot_id::text AS current_snapshot_id,
+         committed_source_revision::text AS committed_source_revision,
+         pending_invalidations::text AS pending_invalidations
+         FROM tenant_health_source_authority_state
+        WHERE organization_id = $1::uuid AND customer_tenant_id = $2::uuid`,
+      [organization.id, tenant.id])).rows[0]
+    const licenseCount = async () => seeder.tenantLicense.count({
+      where: { organizationId: organization.id, customerTenantId: tenant.id },
+    })
+    const syncState = async () => seeder.syncState.findFirst({
+      where: { organizationId: organization.id, customerTenantId: tenant.id, resourceType: 'LICENSES' },
+      select: { status: true, lastSuccessfulAt: true },
+    })
+    return {
+      observer, organizationId: organization.id, tenantId: tenant.id, subject,
+      authority, licenseCount, syncState,
+      managedRevision: () => owned.revisions[0],
+      /** Release, then close, preserving every error from both. */
+      end: async () => {
+        const failures = [...await release(), ...await close()]
+        if (failures.length > 0) throw failures[0]
+      },
+    }
   } catch (error) {
-    // PARTIAL ACQUISITION: release whatever was taken, close both clients, and
-    // re-throw the original cause.
-    await releaseAuthority().catch(() => undefined)
-    await seeder.$disconnect().catch(() => undefined)
-    await observer.end().catch(() => undefined)
+    // PARTIAL ACQUISITION: release what was taken and close what was opened,
+    // then re-throw the ORIGINAL cause rather than a cleanup error.
+    await release()
+    await close()
     throw error
   }
-
-  return { observer, organizationId, tenantId, subject, authority, licenseCount, syncState,
-    managedRevision: () => owned.revision,
-    // SCOPED RELEASE, then each client closed independently. A failure in one
-    // stage cannot skip the others, and the first failure is still raised.
-    end: async () => {
-      const failures: unknown[] = []
-      for (const stage of [releaseAuthority, () => seeder.$disconnect(), () => observer.end()]) {
-        try { await stage() } catch (error) { failures.push(error) }
-      }
-      if (failures.length > 0) throw failures[0]
-    } }
 }
 
 const licenceResponse = (sku: string) => [{
@@ -498,10 +543,17 @@ test('HAW-70 mixed-version: the released application and the candidate share one
       await failing
       assert.equal(await f.licenseCount(), licencesBefore,
         'the inner transaction rolled back, so no new inventory row survives')
+      // THE EXACT OUTER STATE, not merely that a row exists. The collector's
+      // own transitions commit in their own transactions, so an inner rollback
+      // leaves the attempt recorded as FAILED while the source bytes are gone.
+      // Accepting any surviving row -- or the state a previous success left --
+      // would pass on exactly the wrong outcome.
       const outer = await f.syncState()
-      assert.ok(outer !== undefined,
-        'the OUTER attempt state persists even though the inner transaction rolled back')
-      context.diagnostic(`outer attempt state after inner rollback: ${outer.status}`)
+      assert.ok(outer !== null, 'the outer attempt state must persist')
+      assert.equal(outer.status, 'FAILED',
+        `the outer attempt must be recorded FAILED after the inner rollback, not ${outer.status}`)
+      context.diagnostic(`outer attempt after inner rollback: ${outer.status}`
+        + ` lastSuccessfulAt=${String(outer.lastSuccessfulAt)}`)
 
       // ----------------------------------------------------------------
       // REVERT: the released application still authenticates, serves and
