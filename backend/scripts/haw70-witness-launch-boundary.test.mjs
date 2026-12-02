@@ -11,39 +11,55 @@
  * fails -- measured both ways. So the traversal cases inject a cwd that
  * resolves, which is the Linux geometry the registered runner has, and the
  * Darwin behaviour is covered by its own case instead.
+ *
+ * AND ONE LIMIT, NAMED. The fixture's dependency files are created FROM the
+ * derivation, so the geometry cases can isolate one fault at a time. That
+ * makes the fixture agree with the derivation by construction, and it is
+ * exactly how the previous version of this suite confirmed an invented
+ * `client.js`. So the derivation itself is not validated here: it is validated
+ * against the ACTUAL prepared checkout, on disk, by
+ * `the derivation is anchored to the real checkout, not to this fixture`.
+ * The fixture's suite is also the real suite's bytes, copied, so a new import
+ * in the real file cannot quietly go unmeasured.
  */
 
 import assert from 'node:assert/strict'
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import * as fs from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 
-import { VERDICTS, components, launchDependencies, measureLaunchBoundary }
+import { VERDICTS, components, gitStoreDependencies, importSpecifiers, launchDependencies,
+  measureLaunchBoundary, moduleCandidates, spawnedScriptPaths, unaccountedLiterals }
   from './haw70-witness-launch-boundary.mjs'
 
+const here = dirname(fileURLToPath(import.meta.url))
+const REAL_ROOT = resolve(here, '..', '..')
 const SUITE = join('src', 'tenants', 'tenant-health-mixed-version.database-integration.test.ts')
 const CANDIDATE = 'a'.repeat(40)
 const RELEASED = 'b'.repeat(40)
+
+const derive = (root) => launchDependencies({ repositoryRoot: root,
+  suitePath: join(root, 'backend', SUITE), fs })
 
 /** A checkout shaped like the real one, with every launch dependency present. */
 function checkout() {
   const base = mkdtempSync(join(tmpdir(), 'haw70-boundary-'))
   const root = join(base, 'work', 'hawkview-app', 'hawkview-app')
   const backend = join(root, 'backend')
-  for (const directory of [join(root, '.git'), join(backend, 'src', 'tenants'),
-    join(backend, 'src', 'generated', 'prisma'), join(backend, 'node_modules', 'tsx'),
-    join(backend, 'node_modules', 'prisma', 'build'), join(backend, 'scripts')]) {
-    mkdirSync(directory, { recursive: true })
-  }
-  for (const file of [join(backend, SUITE), join(backend, 'src', 'generated', 'prisma', 'client.js'),
-    join(backend, 'node_modules', 'tsx', 'package.json'),
-    join(backend, 'node_modules', 'prisma', 'build', 'index.js'),
-    join(backend, 'node_modules', 'prisma', 'package.json'),
-    join(backend, 'scripts', 'haw70-released-app-materializer.mjs'),
-    join(backend, 'scripts', 'haw70-released-app-driver.mjs')]) {
-    writeFileSync(file, '//\n')
+  mkdirSync(join(backend, 'src', 'tenants'), { recursive: true })
+  // The REAL suite's bytes: the derivation reads its imports, so a paraphrase
+  // here could pass while the actual set was wrong.
+  copyFileSync(join(here, '..', 'src', 'tenants', basename(SUITE)), join(backend, SUITE))
+  // `.git` as a DIRECTORY, which is the shape `actions/checkout` produces on
+  // the runner. The linked-worktree shape has its own case.
+  mkdirSync(join(root, '.git', 'objects'), { recursive: true })
+  for (const dependency of derive(root)) {
+    if (dependency.access === 'x') { mkdirSync(dependency.path, { recursive: true }); continue }
+    mkdirSync(dirname(dependency.path), { recursive: true })
+    writeFileSync(dependency.path, '//\n')
   }
   return { base, root, backend }
 }
@@ -87,7 +103,7 @@ function measure(tree, overrides = {}) {
   const outcome = measureLaunchBoundary({
     expectedCwd: tree.backend,
     testPath: SUITE,
-    dependencies: overrides.dependencies ?? launchDependencies(tree.root),
+    dependencies: overrides.dependencies ?? (() => derive(tree.root)),
     git: { gitPath: '/usr/bin/git', repositoryRoot: tree.root, candidateCommit: CANDIDATE,
       releasedCommit: RELEASED, blobs: ['backend/prisma/schema.prisma'] },
     fs,
@@ -189,7 +205,7 @@ test('a searchable path with an unreadable suite is a source verdict, distinct f
 test('each launch dependency is named when it is the one missing', () => {
   const tree = checkout()
   standingIn(tree, () => {
-    for (const dependency of launchDependencies(tree.root)) {
+    for (const dependency of derive(tree.root)) {
       const { outcome } = measure(tree, {
         dependencies: [{ ...dependency, path: join(tree.root, 'absent', dependency.label) }],
       })
@@ -199,15 +215,154 @@ test('each launch dependency is named when it is the one missing', () => {
   })
 })
 
-test('the dependency set covers every path the launch actually touches', () => {
-  const labels = launchDependencies('/x').map((dependency) => dependency.path)
-  for (const required of ['/x/backend/node_modules', '/x/backend/node_modules/tsx/package.json',
-    '/x/backend/node_modules/prisma/build/index.js', '/x/backend/node_modules/prisma/package.json',
-    '/x/backend/src/generated/prisma/client.js',
-    '/x/backend/scripts/haw70-released-app-materializer.mjs',
-    '/x/backend/scripts/haw70-released-app-driver.mjs', '/x/.git']) {
-    assert.ok(labels.includes(required), `${required} is not probed`)
+test('a dependency with candidates names every path that was tried', () => {
+  const tree = checkout()
+  standingIn(tree, () => {
+    const { outcome } = measure(tree, { dependencies: [{ label: 'module ./x.js',
+      path: '/absent/x.ts', access: 'r',
+      candidates: ['/absent/x.ts', '/absent/x.tsx', '/absent/x.js'] }] })
+    assert.equal(outcome.code, VERDICTS.dependency)
+    assert.match(outcome.detail, /candidates tried: \/absent\/x\.ts, \/absent\/x\.tsx, \/absent\/x\.js/)
+  })
+})
+
+test('THE REAL-LAYOUT QUALIFICATION: the derivation is anchored to the real checkout, not to this fixture', () => {
+  // The previous version of this contract asserted `src/generated/prisma/
+  // client.js`, a file the generator never emits, and its fixture created that
+  // file itself -- so a green suite meant nothing. This case runs the SAME
+  // derivation against the actual prepared checkout and holds every path it
+  // names against the real filesystem. Nothing is created, nothing is
+  // launched, nothing connects.
+  const dependencies = derive(REAL_ROOT)
+  for (const dependency of dependencies) {
+    assert.equal(dependency.unaccounted, undefined,
+      `${dependency.label} is a runtime input the derivation could not account for`)
+    const mode = dependency.access === 'x' ? fs.constants.X_OK : fs.constants.R_OK
+    assert.doesNotThrow(() => fs.accessSync(dependency.path, mode),
+      `${dependency.label} at ${dependency.path} is not reachable in the actual checkout`)
   }
+  const byLabel = new Map(dependencies.map((dependency) => [dependency.label, dependency]))
+  // The specific defect: the generated client must resolve to what the
+  // generator ACTUALLY emitted, which is TypeScript.
+  const client = byLabel.get('module ../generated/prisma/client.js')
+  assert.ok(client, 'the suite no longer imports the generated client through that specifier')
+  assert.equal(basename(client.path), 'client.ts',
+    `the generated client resolved to ${client.path}`)
+  assert.equal(dependencies.some((dependency) => dependency.path.endsWith('/client.js')), false,
+    'a generated client.js is still being asserted somewhere')
+  // And the rest of the real set, so this is a qualification and not one check.
+  for (const label of ['node_modules', 'tsx loader package', 'prisma CLI entry',
+    'prisma CLI manifest', 'package pg', 'package @prisma/adapter-pg',
+    'module ../microsoft/managed-connector-authority.js',
+    'module ../prisma/native-alert-test-database.js',
+    'module ../../scripts/haw70-released-app-materializer.mjs',
+    'spawned script haw70-released-app-driver.mjs']) {
+    assert.ok(byLabel.has(label), `${label} is not in the derived set`)
+  }
+  assert.ok(dependencies.some((dependency) => dependency.label === 'git object database'),
+    'the object store the materializer reads is not probed')
+})
+
+test('the candidate rule is the loader rule that was measured, in preference order', () => {
+  // Measured against the actual checkout with the pinned binary under
+  // `--import tsx`: '.../client.js' resolves to '.../client.ts', and a '.mjs'
+  // specifier resolves to itself.
+  assert.deepEqual(moduleCandidates('/x/client.js'),
+    ['/x/client.ts', '/x/client.tsx', '/x/client.js'])
+  assert.deepEqual(moduleCandidates('/x/driver.mjs'), ['/x/driver.mjs', '/x/driver.mts'])
+  assert.deepEqual(moduleCandidates('/x/thing.cjs'), ['/x/thing.cjs', '/x/thing.cts'])
+  assert.deepEqual(moduleCandidates('/x/already.ts'), ['/x/already.ts'])
+  assert.deepEqual(moduleCandidates('/x/bare'),
+    ['/x/bare.ts', '/x/bare.tsx', '/x/bare.js', '/x/bare.mjs', '/x/bare'])
+})
+
+test('the specifier readers take what the source says, and flag what they cannot account for', () => {
+  const source = [
+    "import assert from 'node:assert/strict'",
+    "import pg from 'pg'",
+    "import { PrismaPg } from '@prisma/adapter-pg'",
+    "import { PrismaClient } from '../generated/prisma/client.js'",
+    "import { materialize } from '../../scripts/haw70-released-app-materializer.mjs'",
+    "import './side-effect.js'",
+    "const late = await import('./lazy.js')",
+    "const driver = join(repositoryRoot, 'backend', 'scripts', 'haw70-released-app-driver.mjs')",
+    "const rogue = '/opt/haw70/unknown-helper.mjs'",
+  ].join('\n')
+  assert.deepEqual(importSpecifiers(source), ['node:assert/strict', 'pg', '@prisma/adapter-pg',
+    '../generated/prisma/client.js', '../../scripts/haw70-released-app-materializer.mjs',
+    './side-effect.js', './lazy.js'])
+  assert.deepEqual(spawnedScriptPaths(source, '/root'),
+    ['/root/backend/scripts/haw70-released-app-driver.mjs'])
+  assert.deepEqual(unaccountedLiterals(source,
+    ['/root/backend/scripts/haw70-released-app-driver.mjs',
+      '/root/backend/scripts/haw70-released-app-materializer.mjs']),
+    ['/opt/haw70/unknown-helper.mjs'])
+  // The real suite must leave nothing unaccounted, which is the fail-closed half.
+  const real = fs.readFileSync(join(REAL_ROOT, 'backend', SUITE), 'utf8')
+  const claimed = [...spawnedScriptPaths(real, REAL_ROOT),
+    ...importSpecifiers(real).filter((specifier) => specifier.endsWith('.mjs'))]
+  assert.deepEqual(unaccountedLiterals(real, claimed), [])
+})
+
+test('the git store is read from what .git IS, for both real shapes', () => {
+  const base = mkdtempSync(join(tmpdir(), 'haw70-gitshape-'))
+  try {
+    // The runner's shape: a directory.
+    const plain = join(base, 'plain')
+    mkdirSync(join(plain, '.git', 'objects'), { recursive: true })
+    assert.deepEqual(gitStoreDependencies(plain, fs), [
+      { label: 'git directory', path: join(plain, '.git'), access: 'x' },
+      { label: 'git object database', path: join(plain, '.git', 'objects'), access: 'x' },
+    ])
+    // The actual prepared checkout's shape: a linked worktree, whose `.git` is
+    // a POINTER FILE. A search requirement on a regular file is EACCES, which
+    // is what the previous hand-written entry produced against the real tree.
+    const store = join(base, 'store', '.git')
+    const worktree = join(store, 'worktrees', 'mixed')
+    mkdirSync(join(store, 'objects'), { recursive: true })
+    mkdirSync(worktree, { recursive: true })
+    writeFileSync(join(worktree, 'commondir'), '../..\n')
+    const linked = join(base, 'linked')
+    mkdirSync(linked, { recursive: true })
+    writeFileSync(join(linked, '.git'), `gitdir: ${worktree}\n`)
+    assert.deepEqual(gitStoreDependencies(linked, fs), [
+      { label: 'git worktree pointer', path: join(linked, '.git'), access: 'r' },
+      { label: 'git worktree directory', path: worktree, access: 'x' },
+      { label: 'git common directory', path: store, access: 'x' },
+      { label: 'git object database', path: join(store, 'objects'), access: 'x' },
+    ])
+    assert.equal(gitStoreDependencies(linked, fs)[0].access, 'r',
+      'a pointer file is READ, never searched')
+    // And an absent entry is reported as the unreadable thing it is.
+    const empty = join(base, 'empty')
+    mkdirSync(empty, { recursive: true })
+    assert.deepEqual(gitStoreDependencies(empty, fs),
+      [{ label: 'git entry', path: join(empty, '.git'), access: 'r' }])
+  } finally { rmSync(base, { recursive: true, force: true }) }
+})
+
+test('the dependency set is derived only AFTER the suite is proven readable', () => {
+  const tree = checkout()
+  const suite = join(tree.backend, SUITE)
+  standingIn(tree, (block) => {
+    block(suite, 0o000)
+    const { outcome } = measure(tree, {
+      dependencies: () => { throw new Error('the derivation ran before the source was proven') },
+    })
+    assert.equal(outcome.verdict, 'source',
+      'an unreadable suite must be a source verdict, not a derivation failure')
+  })
+})
+
+test('a derivation that cannot read the suite is a named dependency verdict, not a crash', () => {
+  const tree = checkout()
+  standingIn(tree, () => {
+    const { outcome } = measure(tree, {
+      dependencies: () => { const error = new Error('EACCES: permission denied'); error.code = 'EACCES'; throw error },
+    })
+    assert.equal(outcome.code, VERDICTS.dependency)
+    assert.match(outcome.detail, /dependency set cannot be derived from the suite source \(EACCES/)
+  })
 })
 
 test('a git failure is a git verdict, separated into unresolvable, wrong head and unreadable blob', () => {
@@ -241,7 +396,7 @@ test('the report never carries an environment value, a secret or a git config', 
     // It must still be informative: every component and dependency accounted for.
     assert.ok(outcome.report.filter((line) => line.startsWith('search ok')).length > 3)
     assert.equal(outcome.report.filter((line) => line.startsWith('dependency ok')).length,
-      launchDependencies(tree.root).length)
+      derive(tree.root).length)
   })
 })
 

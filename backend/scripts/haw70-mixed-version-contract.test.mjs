@@ -518,6 +518,68 @@ test('every grant is revoked and its removal verified, before the uid is deleted
     'the revoke must act on exactly what was granted, recorded at grant time');
 });
 
+test('ownership is recorded BEFORE the grant, so no acquisition escapes the inventory', () => {
+  // The defect: the export used to sit after the whole retry loop, so a grant
+  // followed by a dependency fault, by exhausted retries or by a setfacl that
+  // failed after applying left the always-run teardown with no inventory. The
+  // EXECUTED proof of this is haw70-witness-acl-lifecycle.test.mjs; this binds
+  // the order in source so it cannot drift back silently.
+  const record = yamlCode.indexOf('echo "HAW70_WITNESS_ACL_GRANTS=${granted}" >> "$GITHUB_ENV"');
+  const grant = yamlCode.indexOf("sudo setfacl -m 'u:haw70witness:--x'");
+  const loopEnd = yamlCode.indexOf('traversal granted on:');
+  assert.ok(record > 0, 'the inventory must be exported from the measuring step');
+  assert.ok(record < grant,
+    'the record must be written before the permission change it owns');
+  assert.ok(record < loopEnd, 'the record must not wait for the loop to finish');
+  assert.equal((yamlCode.match(/HAW70_WITNESS_ACL_GRANTS=\$\{granted\}/g) ?? []).length, 1,
+    'one writer only, so the teardown cannot read a stale cumulative value');
+});
+
+test('the cleanup identity survives an unproved revocation', () => {
+  assert.match(yamlCode, /if \[ "\$\{revoked\}" -eq 1 \]; then\n\s*sudo userdel haw70witness/,
+    'userdel must be gated on every revocation being proved');
+  assert.match(yamlCode, /the witness account is RETAINED: a traversal grant is still present/,
+    'an unproved revocation must say why the account stays');
+  assert.match(yamlCode, /witness uid RETAINED deliberately/,
+    'the final uid check must distinguish deliberate retention from a leak');
+  assert.match(yamlCode, /traversal grants RETAINED with the account/,
+    'a surviving process keeps its grants, and they must be named');
+  const retained = yamlCode.indexOf('no traversal grant is present on');
+  assert.ok(retained > 0,
+    'a recorded component with no entry is the ordinary record-before-grant shape, not a failure');
+});
+
+test('the dependency contract is derived from the suite, and invents no generated client.js', () => {
+  const probe = read('scripts/haw70-witness-launch-boundary.mjs');
+  const code = probe.split('\n').filter((line) => !/^\s*(?:\*|\/\*|\/\/)/.test(line)).join('\n');
+  assert.equal(code.includes("'client.js'"), false,
+    'the generated client must never be asserted as a hand-written filename');
+  assert.match(code, /fs\.readFileSync\(suitePath/,
+    "the set must be read out of the suite's own bytes");
+  assert.match(code, /export function moduleCandidates/,
+    'the loader extension rule must be explicit and testable');
+  assert.match(code, /export function gitStoreDependencies/,
+    'the git store must be read from what .git is, not assumed to be a directory');
+  // The probe is staged outside the tree it measures, so it may import node:
+  // builtins only -- a derivation that reached for a package would break that.
+  for (const match of code.matchAll(/^import .*? from '([^']+)'/gm)) {
+    assert.match(match[1], /^node:/, `the probe may not import ${match[1]}`);
+  }
+});
+
+test('the executed lifecycle suite is present and drives the real step scripts', () => {
+  const lifecycle = read('scripts/haw70-witness-acl-lifecycle.test.mjs');
+  assert.match(lifecycle, /Measure the HAW-70 witness launch boundary and grant only what it names/,
+    'the acquisition step must be extracted from the workflow, not retyped');
+  assert.match(lifecycle, /Release the HAW-70 witness confinement/);
+  assert.match(lifecycle, /NEGATIVE CONTROL/,
+    'the suite must prove it detects the defect it was written for');
+  for (const scenario of ['dependency fault', 'fails AFTER applying', 'exhausted retries',
+    'unproved revocation']) {
+    assert.ok(lifecycle.includes(scenario), `${scenario} is not exercised`);
+  }
+});
+
 test('the confined invocation pins its working directory and fails closed', () => {
   assert.match(yamlCode, /cd '\$\{GITHUB_WORKSPACE\}\/backend' \|\| exit 64/,
     'the witness must stand where it was measured, and refuse if it cannot');

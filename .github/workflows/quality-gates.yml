@@ -639,12 +639,21 @@ jobs:
             # runner. If setfacl is unavailable this fails closed.
             command -v setfacl >/dev/null \
               || { echo 'setfacl is unavailable, and widening with chmod is not an acceptable substitute'; exit 11; }
+            # OWNERSHIP IS RECORDED BEFORE THE GRANT, NOT AFTER THE LOOP.
+            # `$GITHUB_ENV` is append-only and the last assignment of a name
+            # wins, so each round re-exports the cumulative list and the
+            # always-run teardown sees every component this invocation has
+            # touched -- even when THIS round's next probe fails on a
+            # dependency or git fault, when the fourth round does not converge,
+            # or when `setfacl` itself fails after partially applying. A record
+            # for a component that never received an entry costs nothing: the
+            # teardown removes an entry only where one is actually present.
+            granted="${granted}${granted:+:}${blocker}"
+            echo "HAW70_WITNESS_ACL_GRANTS=${granted}" >> "$GITHUB_ENV"
             echo "granting search on ${blocker} to haw70witness only"
             sudo setfacl -m 'u:haw70witness:--x' "${blocker}"
-            granted="${granted}${granted:+:}${blocker}"
             sudo getfacl -p "${blocker}" 2>/dev/null | grep -F 'user:haw70witness' || true
           done
-          echo "HAW70_WITNESS_ACL_GRANTS=${granted}" >> "$GITHUB_ENV"
           if [ -n "${granted}" ]; then echo "traversal granted on: ${granted}"; else echo 'no permission change was needed'; fi
       - name: HAW-70 mixed-version witness, old and candidate on one schema
         if: github.event_name == 'workflow_dispatch' && inputs.migration_profile != 'haw70-upgrade'
@@ -705,6 +714,10 @@ jobs:
               # the boundary's purpose. The chain stays and the step fails.
               echo 'witness processes survived termination; confinement RETAINED'
               sudo pgrep -alu "${uid}" || true
+              if [ -n "${HAW70_WITNESS_ACL_GRANTS:-}" ]; then
+                # The account is retained too, so these stay revocable BY NAME.
+                echo "traversal grants RETAINED with the account: ${HAW70_WITNESS_ACL_GRANTS}"
+              fi
               exit 1
             fi
             for command in iptables ip6tables; do
@@ -712,21 +725,45 @@ jobs:
               sudo "${command}" -F HAW70_WITNESS_OUT || status=1
               sudo "${command}" -X HAW70_WITNESS_OUT || status=1
             done
-            # REVOKE EXACTLY WHAT WAS GRANTED, WHILE THE ACCOUNT STILL EXISTS.
-            # After `userdel` the entry can no longer be removed by name, so a
-            # widening would outlive the uid it was granted to. Only the
-            # components the probe itself named are touched.
+            # REVOKE EXACTLY WHAT WAS GRANTED, WHILE THE ACCOUNT STILL
+            # EXISTS, AND KEEP THE ACCOUNT UNTIL EVERY REVOCATION IS PROVED.
+            # After `userdel` the entry can only be addressed by bare numeric
+            # uid, so an unproved revocation must never cost us the name that
+            # removing it needs: a widening would then outlive the account it
+            # was granted to. Only the components the probe itself named are
+            # touched.
+            revoked=1
             if [ -n "${HAW70_WITNESS_ACL_GRANTS:-}" ]; then
               IFS=':' read -r -a granted <<< "${HAW70_WITNESS_ACL_GRANTS}"
               for directory in "${granted[@]}"; do
                 [ -n "${directory}" ] || continue
-                sudo setfacl -x 'u:haw70witness' "${directory}" || status=1
+                if [ ! -e "${directory}" ]; then
+                  echo "the granted component ${directory} no longer exists; nothing to revoke"
+                  continue
+                fi
+                # The record is written before the grant, so it can name a
+                # component that never received an entry. That is not a
+                # failure, and `setfacl -x` is attempted only where an entry
+                # is actually present.
                 if sudo getfacl -p "${directory}" 2>/dev/null | grep -qF 'user:haw70witness'; then
-                  echo "the traversal grant on ${directory} survived teardown"; status=1
+                  sudo setfacl -x 'u:haw70witness' "${directory}" || status=1
+                else
+                  echo "no traversal grant is present on ${directory}"
+                fi
+                if sudo getfacl -p "${directory}" 2>/dev/null | grep -qF 'user:haw70witness'; then
+                  echo "the traversal grant on ${directory} survived teardown"
+                  revoked=0
+                  status=1
                 fi
               done
             fi
-            sudo userdel haw70witness || status=1
+            if [ "${revoked}" -eq 1 ]; then
+              sudo userdel haw70witness || status=1
+            else
+              echo 'the witness account is RETAINED: a traversal grant is still present,'
+              echo 'and after userdel it could no longer be removed by name'
+              status=1
+            fi
           elif [ -n "${HAW70_WITNESS_ACL_GRANTS:-}" ]; then
             # Grants were recorded but the account is already gone, so they can
             # no longer be removed by name. Reported, not absorbed.
@@ -742,7 +779,18 @@ jobs:
               echo "${command}: witness rules survived teardown"; status=1
             fi
           done
-          if id -u haw70witness >/dev/null 2>&1; then echo 'witness uid survived'; status=1; fi
+          if id -u haw70witness >/dev/null 2>&1; then
+            # A surviving uid is normally a teardown failure, but ONE case is
+            # deliberate: an unproved revocation keeps the account precisely so
+            # the grant stays removable by name. Say which of the two it is,
+            # rather than printing "survived" over a decision made above.
+            if [ "${revoked:-1}" -eq 1 ]; then
+              echo 'witness uid survived'
+            else
+              echo 'witness uid RETAINED deliberately: the traversal grant above is unrevoked'
+            fi
+            status=1
+          fi
           exit "${status}"
       - name: Build production runtime image for cron smoke
         run: docker build --tag hawkview-cron-smoke:ci .

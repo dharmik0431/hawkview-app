@@ -27,13 +27,32 @@
  *    component at or below it report EACCES. The blocker is the SHALLOWEST
  *    denial, not the first one checked.
  *
+ * AND THE THIRD, WHICH THIS FILE PREVIOUSLY GOT WRONG. An earlier version
+ * listed the dependency set by hand and asserted `src/generated/prisma/
+ * client.js`. That file does not exist at any commit and is not emitted by
+ * `prisma generate`: the `prisma-client` generator emits TYPESCRIPT, and the
+ * suite's own `from '../generated/prisma/client.js'` is the TS specifier form
+ * that the loader maps onto `client.ts`. Measured against the actual prepared
+ * checkout with the pinned binary under `--import tsx`:
+ *
+ *   /.../src/generated/prisma/client.js -> file:///.../src/generated/prisma/client.ts
+ *   /.../src/microsoft/managed-connector-authority.js -> .../managed-connector-authority.ts
+ *   /.../scripts/haw70-released-app-materializer.mjs -> .../haw70-released-app-materializer.mjs
+ *
+ * A hand list cannot be held against that rule, so the set is no longer hand
+ * written: it is DERIVED from the suite's own source bytes, each specifier is
+ * resolved through the measured candidate rule, and anything the derivation
+ * cannot account for is reported rather than dropped. The probe itself runs
+ * WITHOUT the loader -- it is staged outside the tree it measures -- so it
+ * cannot call the loader's resolver and encodes the measured rule instead.
+ *
  * It prints paths, modes-by-proxy and errnos only. No environment, no
  * configuration, no git config, no token: the checkout's `.git` is probed for
  * reachability and never read out.
  */
 
 import { constants } from 'node:fs'
-import { isAbsolute, join, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 
 /** One verdict per fault class, so the caller is never left guessing. */
 export const VERDICTS = Object.freeze({
@@ -61,10 +80,217 @@ export function components(path) {
 }
 
 /**
+ * The loader's extension rule, as measured above -- NOT a guess at what the
+ * generator emits. The candidates are returned in the order the loader prefers
+ * them, so the first one that exists is the file that will actually be read,
+ * and a failure can name every path that was tried.
+ */
+export function moduleCandidates(base) {
+  if (base.endsWith('.js')) {
+    const stem = base.slice(0, -'.js'.length)
+    return [`${stem}.ts`, `${stem}.tsx`, base]
+  }
+  if (base.endsWith('.mjs')) {
+    const stem = base.slice(0, -'.mjs'.length)
+    return [base, `${stem}.mts`]
+  }
+  if (base.endsWith('.cjs')) {
+    const stem = base.slice(0, -'.cjs'.length)
+    return [base, `${stem}.cts`]
+  }
+  if (/\.(?:ts|tsx|mts|cts|json)$/.test(base)) return [base]
+  return [`${base}.ts`, `${base}.tsx`, `${base}.js`, `${base}.mjs`, base]
+}
+
+/**
+ * Every module specifier the suite actually names, read out of its bytes:
+ * static `from '...'`, side-effect `import '...'` and dynamic `import('...')`.
+ * Single quotes only, which is what this repository's style enforces; a
+ * double-quoted specifier would be missed, so `unaccountedLiterals` below
+ * exists to make any such omission visible instead of silent.
+ */
+export function importSpecifiers(source) {
+  const out = []
+  const push = (specifier) => { if (specifier && !out.includes(specifier)) out.push(specifier) }
+  const patterns = [
+    /(?:^|[\n;])\s*(?:import|export)\b[^\n]*?\bfrom\s*'([^']+)'/g,
+    /(?:^|[\n;])\s*import\s*'([^']+)'/g,
+    /\bimport\s*\(\s*'([^']+)'\s*\)/g,
+  ]
+  for (const pattern of patterns) {
+    let match
+    while ((match = pattern.exec(source)) !== null) push(match[1])
+  }
+  return out
+}
+
+/**
+ * Scripts the suite SPAWNS rather than imports. The suite builds those paths
+ * as `join(repositoryRoot, 'backend', 'scripts', '<name>.mjs')`, so the
+ * segments are taken from that call verbatim and re-joined against the real
+ * root -- the path is the one the suite itself constructs, not one assembled
+ * here from an assumed layout.
+ */
+export function spawnedScriptPaths(source, repositoryRoot) {
+  const out = []
+  const pattern = /join\(\s*repositoryRoot\s*,\s*((?:'[^']+'\s*,\s*)*'[^']+\.(?:mjs|cjs|js)')\s*\)/g
+  let match
+  while ((match = pattern.exec(source)) !== null) {
+    const segments = [...match[1].matchAll(/'([^']+)'/g)].map((segment) => segment[1])
+    if (segments.length === 0) continue
+    const path = join(repositoryRoot, ...segments)
+    if (!out.includes(path)) out.push(path)
+  }
+  return out
+}
+
+/**
+ * Executable-looking string literals the two extractors above did NOT claim.
+ * This is the fail-closed half of the derivation: a runtime input added in a
+ * shape neither extractor understands becomes a named, failing dependency
+ * instead of quietly leaving the set incomplete.
+ */
+export function unaccountedLiterals(source, claimed) {
+  const basenames = new Set(claimed.map((path) => path.split('/').pop()))
+  const out = []
+  for (const match of source.matchAll(/'([^']*\.(?:mjs|cjs))'/g)) {
+    const literal = match[1]
+    const basename = literal.split('/').pop()
+    if (basenames.has(basename) || out.includes(literal)) continue
+    out.push(literal)
+  }
+  return out
+}
+
+const packageOf = (specifier) => {
+  const parts = specifier.split('/')
+  return specifier.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0]
+}
+
+/**
+ * WHERE GIT ACTUALLY KEEPS ITS OBJECTS, measured rather than assumed. The
+ * previous version declared `<root>/.git` with a SEARCH requirement, which is
+ * only correct when `.git` is a directory. In the actual prepared checkout it
+ * is not: that checkout is a LINKED WORKTREE, and `.git` is an 88-byte pointer
+ * FILE naming a per-worktree directory under another repository entirely --
+ *
+ *   gitdir: /private/tmp/hawkview-haw70-restore-8231332/.git/worktrees/hawkview-haw70-mixed
+ *
+ * whose `commondir` file ("../..") names the common directory that actually
+ * holds `objects`. X_OK on a regular file is EACCES, so the old entry failed
+ * against the real checkout; and had it been written as a read instead, it
+ * would have reported "reachable" while the object store it never looked at
+ * sat outside the tree. A hosted `actions/checkout` produces the directory
+ * form, so BOTH arms are real: the shape is stat(2)ed and the dependencies
+ * follow from what is there.
+ */
+export function gitStoreDependencies(repositoryRoot, fs) {
+  const entry = join(repositoryRoot, '.git')
+  let stat = null
+  try { stat = fs.statSync(entry) } catch { /* reported as an unreadable entry below */ }
+  if (stat === null) return [{ label: 'git entry', path: entry, access: 'r' }]
+  if (stat.isDirectory()) {
+    return [
+      { label: 'git directory', path: entry, access: 'x' },
+      { label: 'git object database', path: join(entry, 'objects'), access: 'x' },
+    ]
+  }
+  const out = [{ label: 'git worktree pointer', path: entry, access: 'r' }]
+  let pointer = null
+  try { pointer = fs.readFileSync(entry, 'utf8') } catch { return out }
+  const gitdir = /^gitdir:\s*(.+?)\s*$/m.exec(pointer)
+  if (gitdir === null) return out
+  const worktreeDir = resolve(repositoryRoot, gitdir[1])
+  out.push({ label: 'git worktree directory', path: worktreeDir, access: 'x' })
+  // `commondir` is git's own mechanism for this, so the common directory is
+  // read out of it rather than guessed at from the path's shape.
+  let commondir = null
+  try { commondir = fs.readFileSync(join(worktreeDir, 'commondir'), 'utf8') } catch {
+    out.push({ label: 'git worktree commondir', path: join(worktreeDir, 'commondir'), access: 'r' })
+    return out
+  }
+  const common = resolve(worktreeDir, commondir.trim())
+  out.push({ label: 'git common directory', path: common, access: 'x' })
+  out.push({ label: 'git object database', path: join(common, 'objects'), access: 'x' })
+  return out
+}
+
+/**
+ * The dependency set, DERIVED from the suite's own source bytes.
+ *
+ * @param input.repositoryRoot absolute checkout root.
+ * @param input.suitePath      absolute path to the suite, already proven
+ *                             readable by the measurement's source step.
+ * @param input.fs             real `node:fs`; existence picks the candidate the
+ *                             loader would read, and the measurement's own
+ *                             access(2) call decides whether it is readable.
+ */
+export function launchDependencies(input) {
+  const { repositoryRoot, suitePath, fs } = input
+  const backend = join(repositoryRoot, 'backend')
+  const modules = join(backend, 'node_modules')
+  const out = [
+    { label: 'node_modules', path: modules, access: 'x' },
+    // Neither of these is named by an import: `tsx` is the loader the witness
+    // step passes to `--import`, and the prisma CLI is what the materializer
+    // spawns to generate the released client. Both are declared here, and the
+    // contract suite holds each one against its actual use site.
+    { label: 'tsx loader package', path: join(modules, 'tsx', 'package.json'), access: 'r' },
+    { label: 'prisma CLI entry', path: join(modules, 'prisma', 'build', 'index.js'), access: 'r' },
+    { label: 'prisma CLI manifest', path: join(modules, 'prisma', 'package.json'), access: 'r' },
+  ]
+
+  const source = fs.readFileSync(suitePath, 'utf8')
+  const suiteDir = dirname(suitePath)
+  const claimed = []
+
+  for (const specifier of importSpecifiers(source)) {
+    if (specifier.startsWith('node:')) continue
+    if (specifier.startsWith('.') || isAbsolute(specifier)) {
+      const candidates = moduleCandidates(resolve(suiteDir, specifier))
+      const found = candidates.find((candidate) => fs.existsSync(candidate))
+      claimed.push(...candidates)
+      out.push({ label: `module ${specifier}`, path: found ?? candidates[0],
+        access: 'r', candidates })
+      continue
+    }
+    const name = packageOf(specifier)
+    out.push({ label: `package ${name}`,
+      path: join(modules, ...name.split('/'), 'package.json'), access: 'r' })
+  }
+
+  for (const path of spawnedScriptPaths(source, repositoryRoot)) {
+    claimed.push(path)
+    out.push({ label: `spawned script ${path.split('/').pop()}`, path, access: 'r' })
+  }
+
+  for (const literal of unaccountedLiterals(source, claimed)) {
+    // Deliberately unresolved: the derivation does not know how this literal
+    // is used, so it is reported with the one path that can be formed from it
+    // rather than guessed at from a layout this file invented.
+    out.push({ label: `unaccounted script literal ${literal}`,
+      path: resolve(suiteDir, literal), access: 'r', unaccounted: true })
+  }
+
+  for (const dependency of gitStoreDependencies(repositoryRoot, fs)) out.push(dependency)
+
+  const seen = new Set()
+  return out.filter((dependency) => {
+    const key = `${dependency.access}\u0000${dependency.path}`
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
+/**
  * @param input.expectedCwd  where the witness MUST be standing, absolute.
  * @param input.testPath     the suite, RELATIVE to expectedCwd -- the exact
  *                           form node resolves, not a convenient absolute one.
- * @param input.dependencies [{ label, path, access }] with access 'x' or 'r'.
+ * @param input.dependencies [{ label, path, access, candidates? }] with access
+ *                           'x' or 'r', OR a thunk returning that array, which
+ *                           is called only AFTER the suite is proven readable
+ *                           -- the derivation reads the suite's own bytes.
  * @param input.git          { gitPath, repositoryRoot, candidateCommit,
  *                             releasedCommit, blobs: [paths] }
  * @param input.fs           injected for the local fault-geometry tests.
@@ -136,16 +362,29 @@ export function measureLaunchBoundary(input) {
   // 4. EVERY RUNTIME DEPENDENCY THE LAUNCH ACTUALLY TOUCHES. A grant that
   //    reaches only the suite boots the witness and then fails seconds later
   //    inside the guard, which launders every refusal into one generic string.
-  for (const dependency of dependencies) {
+  //    The set is derived HERE, after the suite is proven readable, because the
+  //    derivation reads the suite's own bytes.
+  let resolved
+  try {
+    resolved = typeof dependencies === 'function' ? dependencies() : dependencies
+  } catch (error) {
+    say(`dependency derivation FAILED ${errnoOf(error)}`)
+    return { verdict: 'dependency', code: VERDICTS.dependency, report,
+      detail: 'the dependency set cannot be derived from the suite source'
+        + ` (${errnoOf(error)}: ${error.message})` }
+  }
+  for (const dependency of resolved) {
     const mode = dependency.access === 'x' ? constants.X_OK : constants.R_OK
+    const tried = Array.isArray(dependency.candidates) && dependency.candidates.length > 1
+      ? `; candidates tried: ${dependency.candidates.join(', ')}` : ''
     try {
       fs.accessSync(dependency.path, mode)
       say(`dependency ok     ${dependency.label} ${dependency.path}`)
     } catch (error) {
       const errno = errnoOf(error)
-      say(`dependency FAILED ${dependency.label} ${dependency.path} ${errno}`)
+      say(`dependency FAILED ${dependency.label} ${dependency.path} ${errno}${tried}`)
       return { verdict: 'dependency', code: VERDICTS.dependency, report,
-        detail: `the witness cannot reach ${dependency.label} at ${dependency.path} (${errno})` }
+        detail: `the witness cannot reach ${dependency.label} at ${dependency.path} (${errno})${tried}` }
     }
   }
 
@@ -182,22 +421,6 @@ export function measureLaunchBoundary(input) {
     detail: 'the witness can stand in, traverse, read and resolve everything the launch needs' }
 }
 
-/** The dependency set, derived from the checkout rather than listed by hand. */
-export function launchDependencies(repositoryRoot) {
-  const backend = join(repositoryRoot, 'backend')
-  const modules = join(backend, 'node_modules')
-  return [
-    { label: 'node_modules', path: modules, access: 'x' },
-    { label: 'tsx loader package', path: join(modules, 'tsx', 'package.json'), access: 'r' },
-    { label: 'prisma CLI entry', path: join(modules, 'prisma', 'build', 'index.js'), access: 'r' },
-    { label: 'prisma CLI manifest', path: join(modules, 'prisma', 'package.json'), access: 'r' },
-    { label: 'generated candidate client', path: join(backend, 'src', 'generated', 'prisma', 'client.js'), access: 'r' },
-    { label: 'materializer', path: join(backend, 'scripts', 'haw70-released-app-materializer.mjs'), access: 'r' },
-    { label: 'driver', path: join(backend, 'scripts', 'haw70-released-app-driver.mjs'), access: 'r' },
-    { label: 'git object store', path: join(repositoryRoot, '.git'), access: 'x' },
-  ]
-}
-
 /* c8 ignore start -- the CLI shell; the measurement itself is tested by injection. */
 const invokedDirectly = process.argv[1] !== undefined
   && import.meta.url === `file://${resolve(process.argv[1])}`
@@ -212,10 +435,13 @@ if (invokedDirectly) {
     process.stdout.write('launch boundary: the registered identities are not present\n')
     process.exit(VERDICTS.cwd)
   }
+  const expectedCwd = join(workspace, 'backend')
+  const testPath = join('src', 'tenants', 'tenant-health-mixed-version.database-integration.test.ts')
   const outcome = measureLaunchBoundary({
-    expectedCwd: join(workspace, 'backend'),
-    testPath: join('src', 'tenants', 'tenant-health-mixed-version.database-integration.test.ts'),
-    dependencies: launchDependencies(workspace),
+    expectedCwd,
+    testPath,
+    dependencies: () => launchDependencies({ repositoryRoot: workspace,
+      suitePath: join(expectedCwd, testPath), fs }),
     git: { gitPath: '/usr/bin/git', repositoryRoot: workspace, candidateCommit: candidate,
       releasedCommit: released,
       blobs: ['backend/prisma/schema.prisma', 'backend/prisma.config.ts'] },
