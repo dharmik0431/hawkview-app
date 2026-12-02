@@ -69,14 +69,35 @@ const target = assertHaw70MixedVersionWitnessTarget({
 });
 
 // ---------------------------------------------------------------------------
-// 2. OBSERVE OUTBOUND ATTEMPTS. Supporting evidence only: the universal
-//    boundary is the kernel-level restriction on this process tree.
+// 2. ONE CLOSED TOPOLOGY, DECLARED BEFORE ANYTHING IS IMPORTED OR BOUND.
+//
+// The ports are PREDECLARED and reserved rather than ephemeral, so the observer
+// here, the privileged CI restriction in the workflow and the listeners below
+// all derive from one declaration. The previous version installed the observer
+// twice -- once with a fixed port before imports and again with ephemeral ports
+// after the application had started -- and the helper is one-shot, so `ready`
+// could only fail. It also meant the policy was mutated after the application
+// was already running.
 // ---------------------------------------------------------------------------
-const httpPort = Number(process.env.HAW70_WITNESS_HTTP_PORT);
-if (!Number.isInteger(httpPort)) throw new Error('HAW70_WITNESS_HTTP_PORT must be a port');
+const port = (name) => {
+  const value = Number(process.env[name]);
+  if (!Number.isInteger(value) || value <= 0 || value > 65535) {
+    throw new Error(`${name} must declare a reserved port`);
+  }
+  return value;
+};
+const topology = Object.freeze({
+  apiPort: port('HAW70_WITNESS_API_PORT'),
+  jwksPort: port('HAW70_WITNESS_JWKS_PORT'),
+  routes: Object.freeze({ tenants: '/api/tenants', scheduled: '/api/internal/sync/due-tenants' }),
+});
+if (topology.apiPort === topology.jwksPort) throw new Error('the two endpoints need distinct ports');
+
 const { installHaw70NetworkDenial } = await import(join(import.meta.dirname, 'haw70-network-denial.mjs'));
+/** THE ONLY INSTALLATION, before any application import or connection. */
 const denial = installHaw70NetworkDenial({
-  connection: HAW70_REGISTERED_CONNECTION, localHttpPorts: [httpPort],
+  connection: HAW70_REGISTERED_CONNECTION,
+  localHttpPorts: [topology.apiPort, topology.jwksPort],
 });
 
 // ---------------------------------------------------------------------------
@@ -87,8 +108,8 @@ const released = (relative) => import(join(appRoot, 'src', relative));
 /** The armed hold: one operation, one scope, one session. */
 let hold = null;
 const state = {
-  app: null, prisma: null, sync: null, identity: null, denial: null,
-  graphPayload: [], graphCalls: [], started: false,
+  app: null, prisma: null, sync: null, identity: null, seams: [],
+  graphPayload: [], graphCalls: [], started: false, closed: false, closeFailure: null,
 };
 
 /**
@@ -160,7 +181,7 @@ function installHold(prisma) {
  * audience, the issuer, the MFA assurance rule, the console-session handling
  * and the organization resolution are all the application's own.
  */
-async function identityMaterial() {
+async function identityMaterial(declaredPort) {
   const { exportJWK, generateKeyPair, SignJWT } = await import('jose');
   const { publicKey, privateKey } = await generateKeyPair('RS256', { extractable: true });
   const jwk = { ...(await exportJWK(publicKey)), kid: 'haw70-witness', alg: 'RS256', use: 'sig' };
@@ -174,15 +195,25 @@ async function identityMaterial() {
   });
   await new Promise((resolveListen, reject) => {
     jwksServer.once('error', reject);
-    jwksServer.listen(0, '127.0.0.1', resolveListen);
+    jwksServer.listen(declaredPort, '127.0.0.1', resolveListen);
   });
-  const jwksPort = jwksServer.address().port;
-  const issuer = `http://127.0.0.1:${jwksPort}/auth/v1`;
+  const issuer = `http://127.0.0.1:${declaredPort}/auth/v1`;
   /** A REAL signed token, with the claims the released guard actually checks. */
+  // THE CLAIMS THE RELEASED VALIDATOR ACTUALLY REQUIRES, read from source:
+  // a UUID `sub`, `role: 'authenticated'`, `is_anonymous: false`, a UUID
+  // `session_id`, and an `amr` entry whose method is interactive AND carries a
+  // numeric unix-second timestamp -- without which
+  // `interactiveAuthenticationTime` is undefined and ConsoleSessionService
+  // rejects reauthentication. The previous mint omitted role, is_anonymous and
+  // the timestamp, and used a prefixed non-UUID subject, so the valid case
+  // could never reach the authorized route.
   const mint = async (claims) => new SignJWT({
-    email: claims.email, aal: claims.assuranceLevel ?? 'aal2',
+    email: claims.email,
+    role: 'authenticated',
+    is_anonymous: false,
+    aal: claims.assuranceLevel ?? 'aal2',
     session_id: claims.sessionId ?? randomUUID(),
-    amr: [{ method: claims.assuranceLevel === 'aal1' ? 'password' : 'mfa' }],
+    amr: [{ method: 'password', timestamp: Math.floor(Date.now() / 1000) }],
     ...claims.extra,
   })
     .setProtectedHeader({ alg: 'RS256', kid: 'haw70-witness' })
@@ -192,7 +223,7 @@ async function identityMaterial() {
     .setIssuedAt()
     .setExpirationTime('10m')
     .sign(privateKey);
-  return { jwksServer, jwksPort, issuer, mint };
+  return { jwksServer, jwksPort: declaredPort, issuer, mint };
 }
 
 async function construct() {
@@ -201,7 +232,7 @@ async function construct() {
 
   // 1. Identity material and its endpoint FIRST, because the released
   //    `IdentityTokenVerifier` reads SUPABASE_URL in its constructor.
-  const identity = await identityMaterial();
+  const identity = await identityMaterial(topology.jwksPort);
   process.env.SUPABASE_URL = `http://127.0.0.1:${identity.jwksPort}`;
   state.identity = identity;
 
@@ -210,12 +241,34 @@ async function construct() {
   //    parameter expressly so a test boots through the same factory, options
   //    and middleware order. So the global IdentityAuthGuard, the pipes and
   //    the middleware here are the application's own, not a stand-in.
+  // EXTERNAL SEAMS BEFORE NEST INITIALIZES. A connected scheduled collection
+  // calls MicrosoftConsentService.getTenantAccessToken BEFORE any
+  // fetchGraphPage, so patching an instance after boot cannot isolate token
+  // acquisition. These are prototype seams applied pre-init, which leaves the
+  // whole dependency graph real and keeps the substitution list in one place.
+  // Anything unexpected throws rather than reaching a provider.
+  const { MicrosoftConsentService } = await released('microsoft/microsoft-consent.service.js');
+  const { TenantSyncService: SyncClass } = await released('tenants/tenant-sync.service.js');
+  state.seams = [];
+  MicrosoftConsentService.prototype.getTenantAccessToken = async (input) => {
+    state.seams.push({ seam: 'getTenantAccessToken', customerTenantId: input?.tenant?.id ?? null });
+    return { accessToken: 'synthetic-witness-token', expiresAt: new Date(Date.now() + 600_000) };
+  };
+  SyncClass.prototype.fetchGraphPage = async function fetchGraphPage(url, token, label) {
+    state.graphCalls.push({ url, token, label });
+    if (!url.startsWith('https://graph.microsoft.com/')) {
+      throw new Error(`unexpected provider URL reached the seam: ${url}`);
+    }
+    return new Response(JSON.stringify({ value: state.graphPayload }), { status: 200 });
+  };
+
   const { createHawkviewApp } = await released('bootstrap.js');
   const { buildHaw70WitnessModule } = await import(join(import.meta.dirname, 'haw70-released-app-module.mjs'));
   const { Haw70WitnessModule } = await buildHaw70WitnessModule(released, {});
   const app = await createHawkviewApp(Haw70WitnessModule);
-  await app.listen(0, '127.0.0.1');
-  const apiPort = app.getHttpServer().address().port;
+  // The DECLARED port, so the observer and the CI restriction already describe
+  // this endpoint rather than being widened to match it afterwards.
+  await app.listen(topology.apiPort, '127.0.0.1');
   state.app = app;
 
   // 3. The single provider-network seam, applied to the CONTAINER's own
@@ -228,29 +281,14 @@ async function construct() {
   installHold(prisma);
   state.prisma = prisma;
 
-  const { TenantSyncService } = await released('tenants/tenant-sync.service.js');
-  const sync = app.get(TenantSyncService);
-  sync.fetchGraphPage = async (url, token, label) => {
-    state.graphCalls.push({ url, token, label });
-    if (!url.startsWith('https://graph.microsoft.com/')) throw new Error(`unexpected provider URL: ${url}`);
-    return new Response(JSON.stringify({ value: state.graphPayload }), { status: 200 });
-  };
+  const sync = app.get(SyncClass);
   state.sync = sync;
 
-  // 4. OUTBOUND POLICY DERIVED FROM THE ACTUAL TOPOLOGY, not an assumed count:
-  //    exactly the ports this process really bound, plus the fixture database.
-  const { installHaw70NetworkDenial } = await import(join(import.meta.dirname, 'haw70-network-denial.mjs'));
-  state.denial = installHaw70NetworkDenial({
-    connection: HAW70_REGISTERED_CONNECTION,
-    localHttpPorts: [apiPort, identity.jwksPort],
-  });
-
   return {
-    topology: { apiPort, jwksPort: identity.jwksPort, issuer: identity.issuer,
-      routes: { tenants: '/api/tenants', scheduled: '/api/internal/sync/due-tenants' } },
+    topology: { ...topology, issuer: identity.issuer },
     target: { candidateCommit: target.candidateCommit, releasedCommit: target.releasedCommit },
     oldClientFileCount: receipt.generatedClient.fileCount,
-    denialScope: state.denial.scope,
+    denialScope: denial.scope,
   };
 }
 
@@ -273,6 +311,10 @@ const operations = {
       relation, organizationId, customerTenantId, parked: null, parkedSignal: parked, announceParked,
       promise: new Promise((resolve, reject) => { settle = { resolve, reject }; }),
     };
+    // A hold that is armed and then abandoned still has its promise rejected at
+    // shutdown. Without this the rejection is unhandled and can take the
+    // process down in a way that looks unrelated.
+    hold.promise.catch(() => undefined);
     hold.settle = settle;
     return { armed: { relation, organizationId, customerTenantId } };
   },
@@ -298,27 +340,37 @@ const operations = {
     else settle.resolve();
     return { outcome: outcome === 'rollback' ? 'rollback' : 'commit' };
   },
-  async outboundAttempts() {
-    return { attempts: state.denial.attempts(), denied: state.denial.denied() };
-  },
+  async outboundAttempts() { return { attempts: denial.attempts(), denied: denial.denied() }; },
   /** Bounded cleanup, safe to call after any failure. */
   /**
    * Bounded drain that cannot report success on failure. Suppressing the Prisma
    * disconnect left a live pool behind while answering `shutdown: true`.
    */
   /**
-   * Bounded drain for the whole application, which cannot report success on
-   * failure. Each stage has its own bound and its own recorded problem, and a
-   * still-parked transaction at shutdown is itself a problem rather than
-   * something to clear quietly.
+   * ONE-SHOT, IDEMPOTENT CLOSE that preserves the FIRST failure.
+   *
+   * Three things were wrong before. It called `PrismaService.onModuleDestroy`
+   * after `app.close()`, which already invokes it -- a second call is not
+   * independent drain evidence. It could be run twice, once by an explicit
+   * command and once by stdin end. And a failure was reported as a successful
+   * response label rather than failing the witness.
+   *
+   * Resources are closed in the order they were allocated, each exactly once,
+   * each with its own bound, and the first failure is kept and re-thrown on
+   * every later call so a caller cannot retry its way to success.
    */
   async shutdown() {
+    if (state.closed) {
+      if (state.closeFailure) throw state.closeFailure;
+      return { shutdown: true, drained: true, repeated: true };
+    }
+    state.closed = true;
     const problems = [];
     const bounded = async (label, action, ms) => {
       let timer;
       try {
         await Promise.race([
-          action(),
+          Promise.resolve().then(action),
           new Promise((_resolve, reject) => { timer = setTimeout(() => reject(new Error('timeout')), ms); }),
         ]);
       } catch (error) {
@@ -330,19 +382,17 @@ const operations = {
       settle.reject(new Error('HAW70_SHUTDOWN'));
       problems.push('a held transaction was still parked at shutdown');
     }
+    // `app.close()` runs the module destroy hooks, which is where the pool is
+    // drained. It is therefore the ONE place that happens.
     if (state.app) await bounded('nest close', () => state.app.close(), 30_000);
     if (state.identity?.jwksServer) {
       await bounded('jwks close', () => new Promise((resolveClose, reject) =>
         state.identity.jwksServer.close((error) => error ? reject(error) : resolveClose())), 15_000);
     }
-    // The pool is drained explicitly and its failure is REPORTED, not
-    // swallowed: a suppressed disconnect left a live client behind while this
-    // answered success.
-    if (state.prisma) {
-      await bounded('prisma disconnect', () => state.prisma.onModuleDestroy?.()
-        ?? state.prisma.$disconnect?.(), 20_000);
+    if (problems.length > 0) {
+      state.closeFailure = new Error(`HAW70_SHUTDOWN_INCOMPLETE: ${problems.join('; ')}`);
+      throw state.closeFailure;
     }
-    if (problems.length > 0) throw new Error(`HAW70_SHUTDOWN_INCOMPLETE: ${problems.join('; ')}`);
     return { shutdown: true, drained: true };
   },
 };
@@ -365,5 +415,16 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', (line)
 });
 // Bounded lifetime: a parent that dies must not leave a parked transaction and
 // an open pool behind.
-process.on('disconnect', () => { operations.shutdown().finally(() => process.exit(0)); });
-process.stdin.on('end', () => { operations.shutdown().finally(() => process.exit(0)); });
+// Bounded lifetime that propagates failure. Exiting 0 after a failed shutdown
+// turned an incomplete drain into a success for the parent.
+const closeAndExit = async () => {
+  try {
+    await operations.shutdown();
+    process.exit(0);
+  } catch (error) {
+    process.stderr.write(`${String(error?.message ?? error)}\n`);
+    process.exit(70);
+  }
+};
+process.on('disconnect', closeAndExit);
+process.stdin.on('end', closeAndExit);

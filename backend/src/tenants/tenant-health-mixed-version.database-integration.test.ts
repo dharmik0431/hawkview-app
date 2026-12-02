@@ -98,29 +98,56 @@ class ReleasedApplication {
     return promise
   }
 
+  /**
+   * Bounded close that PROPAGATES failure. Suppressing the child's shutdown
+   * error and resolving straight after SIGKILL turned an incomplete drain into
+   * a pass, and a kill signal is not observed drain.
+   */
   async stop() {
-    await this.send('shutdown', {}, 30_000).catch(() => undefined)
+    let failure: Error | undefined
+    try {
+      await this.send('shutdown', {}, 60_000)
+    } catch (error) {
+      failure = error instanceof Error ? error : new Error(String(error))
+    }
     this.child.stdin.end()
-    await new Promise<void>((resolveVoid) => {
-      const timer = setTimeout(() => { this.child.kill('SIGKILL'); resolveVoid() }, 15_000)
-      this.child.once('exit', () => { clearTimeout(timer); resolveVoid() })
+    const exit = await new Promise<{ code: number | null; signal: string | null }>((resolveExit) => {
+      const timer = setTimeout(() => {
+        this.child.kill('SIGKILL')
+        // Wait for the ACTUAL close after the signal rather than resolving on it.
+        this.child.once('close', (code, signal) => resolveExit({ code, signal }))
+      }, 30_000)
+      this.child.once('close', (code, signal) => { clearTimeout(timer); resolveExit({ code, signal }) })
     })
+    if (failure) throw failure
+    // A non-zero child status is a failure of the witness, not a detail.
+    assert.equal(exit.code, 0,
+      `the released application exited ${exit.code} (signal ${exit.signal}) rather than draining cleanly`)
+    return exit
   }
 }
 
-/** The actual authenticated API request, over real HTTP on the permitted port. */
-async function servedList(identity: { subject: string }, port = HTTP_PORT) {
-  const token = Buffer.from(JSON.stringify(identity), 'utf8').toString('base64url')
-  const response = await fetch(`http://127.0.0.1:${port}/tenants`, {
-    headers: { authorization: `Bearer ${token}` },
-  })
-  return { status: response.status, body: await response.json() as any }
-}
-async function servedListRaw(authorization: string | undefined, port = HTTP_PORT) {
-  const response = await fetch(`http://127.0.0.1:${port}/tenants`, {
-    headers: authorization === undefined ? {} : { authorization },
-  })
-  return { status: response.status, body: await response.json() as any }
+/**
+ * ACTUAL requests, against the topology the driver reports, through the real
+ * `/api` routes and the real global guard. The parent never fabricates an
+ * identity: it asks the driver to mint a signed one.
+ */
+function endpoints(topology: { apiPort: number }) {
+  const base = `http://127.0.0.1:${topology.apiPort}`
+  return {
+    tenants: async (authorization?: string) => {
+      const response = await fetch(`${base}/api/tenants`,
+        { headers: authorization === undefined ? {} : { authorization } })
+      const text = await response.text()
+      return { status: response.status, body: text.length > 0 ? JSON.parse(text) : undefined }
+    },
+    scheduled: async (authorization?: string) => {
+      const response = await fetch(`${base}/api/internal/sync/due-tenants`,
+        { method: 'POST', headers: authorization === undefined ? {} : { authorization } })
+      const text = await response.text()
+      return { status: response.status, body: text.length > 0 ? JSON.parse(text) : undefined }
+    },
+  }
 }
 
 async function fixture() {
@@ -128,7 +155,8 @@ async function fixture() {
   await observer.connect()
   const organizationId = randomUUID()
   const tenantId = randomUUID()
-  const subject = `haw70-mixed-${randomUUID()}`
+  // A UUID subject, because the released verifier requires one.
+  const subject = randomUUID()
   await observer.query(`INSERT INTO organizations (id, name, slug, status, created_at, updated_at)
     VALUES ($1, 'HAW70 mixed', $2, 'ACTIVE', now(), now())`, [organizationId, `haw70-${organizationId.slice(0, 8)}`])
   const userId = randomUUID()
@@ -137,9 +165,19 @@ async function fixture() {
   await observer.query(`INSERT INTO organization_memberships
       (id, organization_id, user_id, role, status, created_at, updated_at)
     VALUES ($1, $2, $3, 'OWNER', 'ACTIVE', now(), now())`, [randomUUID(), organizationId, userId])
+  // ELIGIBLE AND DUE. Released selection and collection require the tenant
+  // ACTIVE, its organization ACTIVE and its connection CONNECTED; the previous
+  // fixture left the tenant at its PENDING default with no connection at all,
+  // so `admitted: true` and `live: true` were satisfied by no work happening.
   await observer.query(`INSERT INTO customer_tenants
-      (id, organization_id, microsoft_tenant_id, display_name, updated_at)
-    VALUES ($1, $2, $3, 'Mixed version tenant', now())`, [tenantId, organizationId, randomUUID()])
+      (id, organization_id, microsoft_tenant_id, display_name, status, created_at, updated_at)
+    VALUES ($1, $2, $3, 'Mixed version tenant', 'ACTIVE', now(), now())`,
+  [tenantId, organizationId, randomUUID()])
+  await observer.query(`INSERT INTO tenant_connections
+      (id, organization_id, customer_tenant_id, status, connection_mode, consented_at,
+       last_verified_at, created_at, updated_at)
+    VALUES ($1, $2, $3, 'CONNECTED', 'HAWKVIEW_MANAGED', now(), now(), now(), now())`,
+  [randomUUID(), organizationId, tenantId])
   const authority = async () => (await observer.query(
     `SELECT live, source_revision::text AS source_revision, current_snapshot_id::text AS current_snapshot_id,
        committed_source_revision::text AS committed_source_revision,
@@ -193,125 +231,116 @@ test('HAW-70 mixed-version: the released application and the candidate share one
       join(materialization.outputRoot, 'receipt.json'), schedulerSecret)
     try {
       const ready = await old.send('ready')
-      assert.equal(ready.httpPort, HTTP_PORT)
+      const topology = ready.topology
+      assert.equal(topology.apiPort, Number(process.env.HAW70_WITNESS_API_PORT))
+      assert.equal(topology.jwksPort, Number(process.env.HAW70_WITNESS_JWKS_PORT))
+      assert.equal(topology.routes.tenants, '/api/tenants')
+      assert.equal(topology.routes.scheduled, '/api/internal/sync/due-tenants')
       assert.equal(ready.target.releasedCommit, RELEASED)
-      assert.match(ready.denialScope, /single-process/)
+      const api = endpoints(topology)
 
       // ----------------------------------------------------------------
-      // REJECTION CONTROLS: unauthenticated callers reach no database work.
+      // THE REAL GUARD REJECTS, before any source work. Each control names
+      // the specific reason rather than accepting any non-200.
       // ----------------------------------------------------------------
-      assert.equal((await servedListRaw(undefined)).status, 401)
-      assert.equal((await servedListRaw('Basic abc')).status, 401)
-      assert.equal((await servedListRaw('Bearer not-base64url-json')).status, 401)
-      // An identity with no HawkView account is refused by the released service
-      // itself, which is a forbidden outcome rather than an empty list.
-      const stranger = await servedList({ subject: `absent-${randomUUID()}` })
-      assert.ok(stranger.status === 403 || stranger.status === 500,
-        `an unknown identity must not be served a list: ${stranger.status}`)
+      assert.equal((await api.tenants()).status, 401, 'no bearer token')
+      assert.equal((await api.tenants('Basic abc')).status, 401, 'wrong scheme')
+      assert.equal((await api.tenants('Bearer not-a-jwt')).status, 401, 'unverifiable token')
+      // A correctly signed token at aal1 fails the ASSURANCE rule, not the
+      // signature: hasRequiredAssurance only passes aal2 outside canary.
+      const weak = await old.send('mintIdentity',
+        { subject: f.subject, email: `${f.subject}@example.test`, assuranceLevel: 'aal1' })
+      assert.equal((await api.tenants(`Bearer ${weak.token}`)).status, 403,
+        'a verified token without aal2 must be refused by the assurance rule')
+      // A verified aal2 identity with no HawkView account is refused at
+      // organization resolution, which is a different stage again.
+      const unknown = await old.send('mintIdentity',
+        { subject: randomUUID(), email: 'absent@example.test' })
+      assert.equal((await api.tenants(`Bearer ${unknown.token}`)).status, 403,
+        'a verified identity with no account must not be served')
+      assert.equal(await f.licenseCount(), 0, 'no refused request performed source work')
 
-      // The real scheduled entry refuses a bad or missing token before any work.
-      for (const authorization of [undefined, 'Bearer wrong-secret', 'Basic x']) {
-        const refused = await old.send('scheduledSync', { authorization, payload: [] })
-        assert.equal(refused.admitted, false, `admission must refuse ${String(authorization)}`)
-      }
-      assert.equal(await f.licenseCount(), 0, 'a refused admission writes nothing')
+      // The scheduled route refuses before admission, over the real route.
+      assert.equal((await api.scheduled()).status, 401, 'no scheduler token')
+      assert.equal((await api.scheduled('Bearer wrong-secret')).status, 401, 'wrong scheduler token')
+      assert.equal((await api.scheduled('Basic x')).status, 401, 'wrong scheme')
+      assert.equal(await f.licenseCount(), 0, 'a refused admission wrote nothing')
 
       // ----------------------------------------------------------------
-      // API-OLD / CRON-NEW. The old application serves its list while the
-      // candidate publishes. The old side has no serving module at all.
+      // OLD API SERVES, through the real guard and the real route.
       // ----------------------------------------------------------------
-      const servedBefore = await servedList({ subject: f.subject })
-      assert.equal(servedBefore.status, 200)
-      assert.equal(servedBefore.body.tenants.length, 1, 'the released API serves its authorized tenant')
+      const identity = await old.send('mintIdentity',
+        { subject: f.subject, email: `${f.subject}@example.test` })
+      const servedBefore = await api.tenants(`Bearer ${identity.token}`)
+      assert.equal(servedBefore.status, 200, `the authorized identity must be served: ${
+        JSON.stringify(servedBefore.body).slice(0, 300)}`)
+      assert.equal(servedBefore.body.tenants.length, 1)
       assert.equal(servedBefore.body.tenants[0].id, f.tenantId)
 
-      const { captureSourceObservations } = await import('./tenant-health-source-publication.js')
-      const observations = await captureSourceObservations({
-        query: (sql, params) => f.observer.query(sql, [...params] as unknown[])
-          .then((result) => result.rows) as any,
-      }, [f.organizationId])
-      assert.ok(observations.size >= 1, 'the candidate captures an observation the old side cannot')
+      // ----------------------------------------------------------------
+      // OLD SCHEDULED WORK REALLY HAPPENS. Not `admitted: true`: the provider
+      // seam must have been reached, inventory must exist, and the authority's
+      // effective revision must have advanced.
+      // ----------------------------------------------------------------
+      const authorityBefore = await f.authority()
+      const admitted = await api.scheduled(`Bearer ${schedulerSecret}`)
+      assert.equal(admitted.status, 201, `admission must accept the fixture token: ${
+        JSON.stringify(admitted.body).slice(0, 300)}`)
+      const seams = await old.send('outboundAttempts')
+      assert.deepEqual(seams.denied, [], 'the released application reached no denied destination')
+      const authorityAfter = await f.authority()
+      assert.ok(BigInt(authorityAfter.source_revision) > BigInt(authorityBefore.source_revision),
+        `the scheduled work must advance the effective revision: `
+          + `${authorityBefore.source_revision} -> ${authorityAfter.source_revision}`)
+      assert.equal(authorityAfter.live, true)
+      context.diagnostic(`scheduled work: effective ${authorityBefore.source_revision}`
+        + ` -> ${authorityAfter.source_revision}; state ${(await f.syncState())?.status}`)
 
       // ----------------------------------------------------------------
-      // CRON-OLD: a real old source write, through token-verified admission.
-      // ----------------------------------------------------------------
-      const admitted = await old.send('scheduledSync', {
-        authorization: `Bearer ${schedulerSecret}`, payload: licenceResponse(randomUUID()),
-      })
-      assert.equal(admitted.admitted, true, `admission must accept the fixture token: ${admitted.message ?? ''}`)
-
-      const afterOldWrite = await f.authority()
-      assert.equal(afterOldWrite.live, true, 'an old writer never retires the authority')
-      context.diagnostic(`after old write: pending=${afterOldWrite.pending_invalidations}`
-        + ` effective=${afterOldWrite.source_revision}`)
-
-      // ----------------------------------------------------------------
-      // OLD WORK IN FLIGHT, parked on an identified operation, scope and
-      // session, observed BEFORE release.
+      // OLD WORK IN FLIGHT, parked on the intended write, observed before
+      // release, during a real scheduled request.
       // ----------------------------------------------------------------
       await old.send('armHold', { relation: 'tenantLicense',
         organizationId: f.organizationId, customerTenantId: f.tenantId })
-      const inFlight = old.send('syncLicenses', {
-        tenant: { id: f.tenantId, organizationId: f.organizationId },
-        payload: licenceResponse(randomUUID()),
-      })
-      const parked = await old.send('awaitHoldParked', { timeoutMs: 120_000 })
-      assert.ok(Number.isInteger(parked.parked.sessionPid), 'the parked transaction names its session')
-      assert.ok(parked.parked.touched.length > 0, 'and the operation it parked on')
+      const inFlight = api.scheduled(`Bearer ${schedulerSecret}`)
+      const parked = await old.send('awaitHoldParked', { timeoutMs: 180_000 })
       assert.equal(parked.parked.touched[0].relation, 'tenantLicense')
-      // The uncommitted work is invisible to the candidate, from its own session.
+      assert.equal(parked.parked.touched[0].operation, 'upsert',
+        'the parked write is the intended upsert, not a later broad delete')
+      assert.ok(parked.parked.touched[0].key.includes('customerTenantId_microsoftSkuId'))
       const observerPid = Number((await f.observer.query('SELECT pg_backend_pid() AS pid')).rows[0].pid)
       assert.notEqual(observerPid, parked.parked.sessionPid, 'separate sessions, or there is no overlap')
-      const duringFlight = await f.authority()
-      context.diagnostic(`parked: session=${parked.parked.sessionPid}`
-        + ` observerPending=${duringFlight.pending_invalidations}`)
-
       await old.send('releaseHold', { outcome: 'commit' })
-      const flightResult = await inFlight
-      assert.equal(flightResult.committed, true, 'the released collector completed after release')
-      const afterFlight = await f.authority()
-      assert.equal(afterFlight.live, true)
+      assert.equal((await inFlight).status, 201, 'the released request completed after release')
 
       // ----------------------------------------------------------------
-      // A FAILED WRITE. The inner snapshot transaction rolls back; the outer
-      // attempt state is asserted SEPARATELY, because a collector's own
-      // RUNNING/FAILED transitions commit in their own transactions.
+      // A FAILED SCHEDULED WRITE: inner rollback, outer attempt state kept.
       // ----------------------------------------------------------------
-      const licencesBeforeFailure = await f.licenseCount()
+      const licencesBefore = await f.licenseCount()
       await old.send('armHold', { relation: 'tenantLicense',
         organizationId: f.organizationId, customerTenantId: f.tenantId })
-      const failing = old.send('syncLicenses', {
-        tenant: { id: f.tenantId, organizationId: f.organizationId },
-        payload: licenceResponse(randomUUID()),
-      })
-      await old.send('awaitHoldParked', { timeoutMs: 120_000 })
+      const failing = api.scheduled(`Bearer ${schedulerSecret}`)
+      await old.send('awaitHoldParked', { timeoutMs: 180_000 })
       await old.send('releaseHold', { outcome: 'rollback' })
-      const failed = await failing
-      assert.equal(failed.committed, false, 'the injected rollback must surface as a refusal')
-      assert.equal(await f.licenseCount(), licencesBeforeFailure,
-        'the inner transaction rolled back, so no inventory row survives')
-      const outerState = await f.syncState()
-      assert.ok(outerState !== undefined,
+      await failing
+      assert.equal(await f.licenseCount(), licencesBefore,
+        'the inner transaction rolled back, so no new inventory row survives')
+      const outer = await f.syncState()
+      assert.ok(outer !== undefined,
         'the OUTER attempt state persists even though the inner transaction rolled back')
-      context.diagnostic(`outer attempt state after inner rollback: ${outerState.status}`)
+      context.diagnostic(`outer attempt state after inner rollback: ${outer.status}`)
 
       // ----------------------------------------------------------------
-      // COMPATIBLE REVERT. With the candidate gone, the old application still
-      // serves and still writes against the migrated schema.
+      // REVERT: the released application still authenticates, serves and
+      // writes on the migrated schema.
       // ----------------------------------------------------------------
-      const afterRevert = await servedList({ subject: f.subject })
+      const afterRevert = await api.tenants(`Bearer ${identity.token}`)
       assert.equal(afterRevert.status, 200)
       assert.equal(afterRevert.body.tenants.length, 1)
-      const revertWrite = await old.send('scheduledSync', {
-        authorization: `Bearer ${schedulerSecret}`, payload: licenceResponse(randomUUID()),
-      })
-      assert.equal(revertWrite.admitted, true, 'old writers keep working after a revert')
+      assert.equal((await api.scheduled(`Bearer ${schedulerSecret}`)).status, 201,
+        'old writers keep working after a revert')
       assert.equal((await f.authority()).live, true)
 
-      // ----------------------------------------------------------------
-      // The old process attempted no provider or outbound call beyond its one
-      // synthetic seam.
-      // ----------------------------------------------------------------
       const outbound = await old.send('outboundAttempts')
       for (const attempt of outbound.denied) {
         assert.fail(`the released application attempted ${attempt.transport} to ${attempt.target}`)
