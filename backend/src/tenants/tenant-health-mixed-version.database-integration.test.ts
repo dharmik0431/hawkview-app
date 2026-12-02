@@ -240,6 +240,25 @@ test('HAW-70 mixed-version: the released application and the candidate share one
       const api = endpoints(topology)
 
       // ----------------------------------------------------------------
+      // THE SCENARIO, DECLARED PER ENDPOINT. A scheduled collection requests
+      // many endpoints in an order where an earlier resource fails before
+      // LICENSES, so one shared payload cannot drive it. Anything not declared
+      // here is refused BY NAME, and this witness fails with that URL rather
+      // than passing on an empty page -- so the first registered run reports
+      // exactly which endpoints the scenario still needs.
+      // ----------------------------------------------------------------
+      const witnessSku = randomUUID()
+      await old.send('declareGraphResponses', { responses: [
+        { prefix: 'https://graph.microsoft.com/v1.0/subscribedSkus', body: { value: [{
+          skuId: witnessSku, skuPartNumber: 'HAW70_MIXED', consumedUnits: 1,
+          capabilityStatus: 'Enabled',
+          prepaidUnits: { enabled: 2, warning: 0, suspended: 0, lockedOut: 0 },
+          servicePlans: [{ servicePlanId: randomUUID(), servicePlanName: 'PLAN',
+            provisioningStatus: 'Success' }],
+        }] } },
+      ] })
+
+      // ----------------------------------------------------------------
       // THE REAL GUARD REJECTS, before any source work. Each control names
       // the specific reason rather than accepting any non-200.
       // ----------------------------------------------------------------
@@ -288,6 +307,27 @@ test('HAW-70 mixed-version: the released application and the candidate share one
         JSON.stringify(admitted.body).slice(0, 300)}`)
       const seams = await old.send('outboundAttempts')
       assert.deepEqual(seams.denied, [], 'the released application reached no denied destination')
+
+      // THE INTENDED-WORK ORACLE. A 201 and an advanced revision can both come
+      // from a caught failure or from another resource's attempt state, so
+      // neither is evidence that LICENSES succeeded. What is evidence: the
+      // token seam was reached, the licence endpoint was requested with THAT
+      // token, and the exact declared SKU is now persisted for this scope.
+      const activity = await old.send('graphActivity')
+      assert.deepEqual(activity.unmapped, [],
+        `the scenario must declare every endpoint the collection requests; undeclared: `
+          + `${JSON.stringify(activity.unmapped)}`)
+      assert.equal(activity.tokenMismatches, 0, 'every request carried the seamed token')
+      assert.ok(activity.seams.some((seam: any) => seam.seam === 'getCapturedManagedAccessToken'),
+        'the managed connected path must have acquired its token through the real method')
+      assert.ok(activity.calls.some((call: any) => call.url.includes('subscribedSkus')),
+        'the licence endpoint must actually have been requested')
+      const persisted = Number((await f.observer.query(
+        `SELECT count(*)::text AS count FROM tenant_licenses
+          WHERE organization_id = $1::uuid AND customer_tenant_id = $2::uuid
+            AND microsoft_sku_id = $3::uuid`,
+        [f.organizationId, f.tenantId, witnessSku])).rows[0].count)
+      assert.equal(persisted, 1, 'the exact declared SKU must be persisted for this scope')
       const authorityAfter = await f.authority()
       assert.ok(BigInt(authorityAfter.source_revision) > BigInt(authorityBefore.source_revision),
         `the scheduled work must advance the effective revision: `

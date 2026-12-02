@@ -68,6 +68,8 @@ export function decideHaw70Destination(input) {
 }
 
 const attempts = [];
+const realHttp = {};
+const realDns = {};
 let policy = null;
 let installed = false;
 
@@ -138,6 +140,7 @@ export function installHaw70NetworkDenial(input) {
   for (const [name, module, fallbackPort] of [['http', http, 80], ['https', https, 443]]) {
     for (const method of ['request', 'get']) {
       const real = module[method].bind(module);
+      realHttp[`${name}.${method}`] = module[method];
       module[method] = (...args) => {
         const first = args[0];
         const options = typeof first === 'string' || first instanceof URL ? new URL(String(first)) : (first ?? {});
@@ -163,6 +166,10 @@ export function installHaw70NetworkDenial(input) {
     return undefined;
   };
   for (const method of DNS_METHODS) {
+    if (typeof dns[method] === 'function') realDns[`dns.${method}`] = dns[method];
+    if (typeof dnsPromises[method] === 'function') realDns[`promises.${method}`] = dnsPromises[method];
+    if (typeof dns.Resolver?.prototype?.[method] === 'function') realDns[`Resolver.${method}`] = dns.Resolver.prototype[method];
+    if (typeof dnsPromises.Resolver?.prototype?.[method] === 'function') realDns[`promisesResolver.${method}`] = dnsPromises.Resolver.prototype[method];
     if (typeof dns[method] === 'function') {
       dns[method] = (hostname, ...rest) => denyCallback(hostname, rest);
     }
@@ -178,8 +185,34 @@ export function installHaw70NetworkDenial(input) {
     }
   }
 
+  /**
+   * Put the real transports back. The substitutions are process globals, so a
+   * caller whose application failed to close must still be able to restore them
+   * independently rather than leaving them installed for whatever runs next.
+   */
+  const restore = () => {
+    if (!installed) return false;
+    globalThis.fetch = realFetch;
+    net.Socket.prototype.connect = realConnect;
+    tls.connect = realTlsConnect;
+    for (const [name, module] of [['http', http], ['https', https]]) {
+      for (const method of ['request', 'get']) {
+        if (realHttp[`${name}.${method}`]) module[method] = realHttp[`${name}.${method}`];
+      }
+    }
+    for (const [key, value] of Object.entries(realDns)) {
+      const [where, method] = key.split('.');
+      const holder = where === 'dns' ? dns : where === 'promises' ? dnsPromises
+        : where === 'Resolver' ? dns.Resolver.prototype : dnsPromises.Resolver.prototype;
+      holder[method] = value;
+    }
+    installed = false;
+    return true;
+  };
+
   return Object.freeze({
     policy,
+    restore,
     scope: 'single-process transport observation; the universal boundary is the '
       + 'kernel-level egress restriction on the witness process tree',
     attempts: () => attempts.map((attempt) => ({ ...attempt })),

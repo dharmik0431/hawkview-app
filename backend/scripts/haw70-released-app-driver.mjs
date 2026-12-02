@@ -105,11 +105,25 @@ const denial = installHaw70NetworkDenial({
 // ---------------------------------------------------------------------------
 const released = (relative) => import(join(appRoot, 'src', relative));
 
+/**
+ * Declared synthetic responses, by endpoint prefix. Longest prefix wins, so a
+ * specific path can override a general one. Nothing is answered by default.
+ */
+const graphResponses = [];
+function matchGraphResponse(url) {
+  let best = null;
+  for (const entry of graphResponses) {
+    if (!url.startsWith(entry.prefix)) continue;
+    if (!best || entry.prefix.length > best.prefix.length) best = entry;
+  }
+  return best;
+}
+
 /** The armed hold: one operation, one scope, one session. */
 let hold = null;
 const state = {
   app: null, prisma: null, sync: null, identity: null, seams: [],
-  graphPayload: [], graphCalls: [], started: false, closed: false, closeFailure: null,
+  graphCalls: [], unmapped: [], started: false, closed: false, closing: null, closeFailure: null,
 };
 
 /**
@@ -241,35 +255,62 @@ async function construct() {
   //    parameter expressly so a test boots through the same factory, options
   //    and middleware order. So the global IdentityAuthGuard, the pipes and
   //    the middleware here are the application's own, not a stand-in.
-  // EXTERNAL SEAMS BEFORE NEST INITIALIZES. A connected scheduled collection
-  // calls MicrosoftConsentService.getTenantAccessToken BEFORE any
-  // fetchGraphPage, so patching an instance after boot cannot isolate token
-  // acquisition. These are prototype seams applied pre-init, which leaves the
-  // whole dependency graph real and keeps the substitution list in one place.
-  // Anything unexpected throws rather than reaching a provider.
+  // EXTERNAL SEAMS BEFORE NEST INITIALIZES.
+  //
+  // Two corrections live here. The managed path a CONNECTED fixture takes is
+  // `getCapturedManagedAccessToken`, not `getTenantAccessToken`, and it returns
+  // `result.accessToken` -- a STRING. The previous seam patched the wrong method
+  // and returned an object, so a connected collection could not acquire a token
+  // at all.
+  //
+  // And a single `graphPayload` cannot drive a scheduled collection: the
+  // collector requests more than a dozen endpoints, including $batch and delta
+  // links, in an order where an earlier resource fails before LICENSES is
+  // reached. So responses are declared PER ENDPOINT, and an endpoint with no
+  // declared response is REFUSED BY NAME rather than answered with an empty
+  // page. That refusal is the point: it names the exact URL the scenario still
+  // needs, which is a single honest runtime result instead of a dozen payloads
+  // guessed by inspection.
   const { MicrosoftConsentService } = await released('microsoft/microsoft-consent.service.js');
   const { TenantSyncService: SyncClass } = await released('tenants/tenant-sync.service.js');
   state.seams = [];
-  MicrosoftConsentService.prototype.getTenantAccessToken = async (input) => {
-    state.seams.push({ seam: 'getTenantAccessToken', customerTenantId: input?.tenant?.id ?? null });
-    return { accessToken: 'synthetic-witness-token', expiresAt: new Date(Date.now() + 600_000) };
+  const token = 'synthetic-witness-access-token';
+  MicrosoftConsentService.prototype.getCapturedManagedAccessToken = async (authority, microsoftTenantId) => {
+    state.seams.push({ seam: 'getCapturedManagedAccessToken', microsoftTenantId });
+    return token;
   };
-  SyncClass.prototype.fetchGraphPage = async function fetchGraphPage(url, token, label) {
-    state.graphCalls.push({ url, token, label });
+  MicrosoftConsentService.prototype.getTenantAccessToken = async (input) => {
+    state.seams.push({ seam: 'getTenantAccessToken', microsoftTenantId: input?.microsoftTenantId ?? null });
+    return token;
+  };
+  SyncClass.prototype.fetchGraphPage = async function fetchGraphPage(url, suppliedToken, label) {
+    state.graphCalls.push({ url, label, tokenMatched: suppliedToken === token });
     if (!url.startsWith('https://graph.microsoft.com/')) {
       throw new Error(`unexpected provider URL reached the seam: ${url}`);
     }
-    return new Response(JSON.stringify({ value: state.graphPayload }), { status: 200 });
+    const declared = matchGraphResponse(url);
+    if (!declared) {
+      state.unmapped.push({ url, label });
+      throw new Error(`HAW70_GRAPH_RESPONSE_NOT_DECLARED:${label}:${url}`);
+    }
+    return new Response(JSON.stringify(declared.body), {
+      status: declared.status ?? 200,
+      headers: { 'content-type': 'application/json' },
+    });
   };
 
   const { createHawkviewApp } = await released('bootstrap.js');
   const { buildHaw70WitnessModule } = await import(join(import.meta.dirname, 'haw70-released-app-module.mjs'));
   const { Haw70WitnessModule } = await buildHaw70WitnessModule(released, {});
   const app = await createHawkviewApp(Haw70WitnessModule);
+  // OWNED BEFORE IT LISTENS. If `listen` throws -- a port already taken, for
+  // instance -- the application is still constructed and still holds a pool, so
+  // recording ownership afterwards leaked it on exactly the failure path that
+  // most needs closing.
+  state.app = app;
   // The DECLARED port, so the observer and the CI restriction already describe
   // this endpoint rather than being widened to match it afterwards.
   await app.listen(topology.apiPort, '127.0.0.1');
-  state.app = app;
 
   // 3. The single provider-network seam, applied to the CONTAINER's own
   //    instance so dependency injection stays real.
@@ -294,6 +335,27 @@ async function construct() {
 
 const operations = {
   async ready() { return construct(); },
+  /**
+   * Declare the synthetic response for one or more endpoints. The scenario is
+   * built from these rather than from one shared payload.
+   */
+  async declareGraphResponses({ responses }) {
+    if (!Array.isArray(responses)) throw new Error('responses must be a list');
+    for (const entry of responses) {
+      if (typeof entry?.prefix !== 'string' || !entry.prefix.startsWith('https://graph.microsoft.com/')) {
+        throw new Error('each response must declare a graph.microsoft.com prefix');
+      }
+      graphResponses.push({ prefix: entry.prefix, body: entry.body ?? {}, status: entry.status ?? 200 });
+    }
+    return { declared: graphResponses.length };
+  },
+  /** What the collection actually asked for, and what it still needs. */
+  async graphActivity() {
+    return {
+      calls: state.graphCalls, unmapped: state.unmapped, seams: state.seams,
+      tokenMismatches: state.graphCalls.filter((call) => !call.tokenMatched).length,
+    };
+  },
   /** A real signed token for the real guard; the parent never fabricates auth. */
   async mintIdentity({ subject, email, assuranceLevel, sessionId }) {
     return { token: await state.identity.mint({ subject, email, assuranceLevel, sessionId }) };
@@ -360,10 +422,20 @@ const operations = {
    * every later call so a caller cannot retry its way to success.
    */
   async shutdown() {
+    // A SHARED in-flight close. Two concurrent shutdowns previously ran the
+    // whole sequence twice, closing each resource from two callers.
+    if (state.closing) {
+      await state.closing;
+      if (state.closeFailure) throw state.closeFailure;
+      return { shutdown: true, drained: true, repeated: true };
+    }
     if (state.closed) {
       if (state.closeFailure) throw state.closeFailure;
       return { shutdown: true, drained: true, repeated: true };
     }
+    let finish;
+    state.closing = new Promise((resolveClosing) => { finish = resolveClosing; });
+    state.closing.catch(() => undefined);
     state.closed = true;
     const problems = [];
     const bounded = async (label, action, ms) => {
@@ -389,11 +461,18 @@ const operations = {
       await bounded('jwks close', () => new Promise((resolveClose, reject) =>
         state.identity.jwksServer.close((error) => error ? reject(error) : resolveClose())), 15_000);
     }
+    // THE OBSERVER IS CLEANED UP INDEPENDENTLY of the application, because its
+    // substitutions are process globals: an application that failed to close
+    // must not leave them installed, and restoring them must not be skipped
+    // because an earlier stage failed.
+    await bounded('observer restore', () => denial.restore?.(), 5_000);
+    finish();
+    state.closing = null;
     if (problems.length > 0) {
       state.closeFailure = new Error(`HAW70_SHUTDOWN_INCOMPLETE: ${problems.join('; ')}`);
       throw state.closeFailure;
     }
-    return { shutdown: true, drained: true };
+    return { shutdown: true, drained: true, observerRestored: true };
   },
 };
 

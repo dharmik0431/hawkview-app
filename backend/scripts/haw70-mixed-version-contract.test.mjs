@@ -134,3 +134,50 @@ test('shutdown is one-shot, does not double-drain, and failure propagates', () =
   assert.equal(/catch\(\(\) => undefined\)[\s\S]{0,40}this\.child\.stdin\.end/.test(code.witness), false,
     'the parent must not suppress the shutdown error');
 });
+
+test('the token seam is the method a CONNECTED fixture actually takes, returning a string', () => {
+  // A managed, connected collection acquires its token through
+  // getCapturedManagedAccessToken, which returns result.accessToken -- a
+  // string. Seaming getTenantAccessToken alone, and returning an object,
+  // meant a connected collection could not acquire a token at all.
+  assert.match(code.driver, /getCapturedManagedAccessToken\s*=\s*async/);
+  assert.match(code.driver, /return token;/);
+  assert.equal(/accessToken:\s*'/.test(code.driver), false,
+    'the seam must return the token string, not an object wrapping it');
+  assert.match(code.driver, /const token = 'synthetic-witness-access-token'/);
+  // And the collector's token is checked against it, so a mismatch is visible.
+  assert.match(code.driver, /tokenMatched: suppliedToken === token/);
+});
+
+test('endpoint responses are per endpoint, and an undeclared endpoint refuses by name', () => {
+  // One shared payload cannot drive a collection that requests a dozen
+  // endpoints in an order where an earlier resource fails before LICENSES.
+  assert.equal(/state\.graphPayload/.test(code.driver), false,
+    'the single shared payload must be gone');
+  assert.match(code.driver, /declareGraphResponses/);
+  assert.match(code.driver, /HAW70_GRAPH_RESPONSE_NOT_DECLARED/);
+  assert.match(code.driver, /state\.unmapped\.push/,
+    'an undeclared endpoint must be recorded so the scenario can name it');
+  // Longest-prefix matching, so a specific path can override a general one.
+  assert.match(code.driver, /entry\.prefix\.length > best\.prefix\.length/);
+});
+
+test('the application is owned before it listens, and close is shared and restores the observer', () => {
+  const owned = code.driver.indexOf('state.app = app;');
+  const listen = code.driver.indexOf('app.listen(topology.apiPort');
+  assert.ok(owned > 0 && listen > owned,
+    'a listen failure must still leave the application owned and closable');
+  assert.match(code.driver, /if \(state\.closing\)/, 'concurrent shutdowns share one close');
+  assert.match(code.driver, /observer restore/,
+    'the observer is process-global, so its restore cannot depend on the application closing');
+  assert.match(code.driver, /denial\.restore\?\.\(\)/);
+});
+
+test('the witness declares its scenario and names what is still undeclared', () => {
+  assert.match(code.witness, /declareGraphResponses/);
+  assert.match(code.witness, /subscribedSkus/, 'the LICENSES endpoint must be declared');
+  assert.match(code.witness, /graphActivity/,
+    'the witness must read back what was requested and what was undeclared');
+  assert.match(code.witness, /unmapped/,
+    'an undeclared endpoint must fail the witness with its URL, not pass silently');
+});
