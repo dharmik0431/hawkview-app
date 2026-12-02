@@ -549,6 +549,68 @@ test('the cleanup identity survives an unproved revocation', () => {
     'a recorded component with no entry is the ordinary record-before-grant shape, not a failure');
 });
 
+test('teardown ownership is three-valued, and only a proved absence releases it', () => {
+  // A `getfacl | grep` condition cannot tell a successful read with no match
+  // from a read that failed, and the earlier version spent that ambiguity on
+  // `userdel`. The EXECUTED proof is haw70-witness-acl-lifecycle.test.mjs;
+  // this binds the contract in source.
+  assert.match(yamlCode, /acl_state\(\) \{/, 'the inspection must be a named classifier');
+  for (const state of ['unknown:getfacl-unavailable', 'unknown:getfacl-status-',
+    'unknown:unresolvable-path', 'absent-entry', 'absent-object', 'present']) {
+    assert.ok(yamlCode.includes(state), `${state} is not one of the classified states`);
+  }
+  assert.equal(yamlCode.includes("getfacl -p \"${directory}\" 2>/dev/null | grep -qF"), false,
+    'an inspection must never be a pipeline whose failure reads as "no match"');
+  assert.match(yamlCode, /output="\$\(sudo getfacl -p -- "\$\{directory\}" 2>\/dev\/null\)"\n\s*rc=\$\?/,
+    'the read and its status must be captured separately');
+  assert.match(yamlCode, /if \[ "\$\{rc\}" -eq 0 \]; then/,
+    'the captured status must actually decide whether the read succeeded');
+  assert.match(yamlCode, /is UNKNOWN \(\$\{after\}\)/,
+    'a revocation whose result cannot be read must be reported as unknown');
+  assert.match(yamlCode, /the state of \$\{directory\} is UNKNOWN \(\$\{before\}\); it is not released/,
+    'an unknown state must not be released');
+  // Absence must be DEMONSTRATED, not inferred from a failed read.
+  assert.match(yamlCode, /if sudo test -e "\$\{directory\}"; then\n\s*printf 'unknown:getfacl-status/,
+    'a path root can still stat is unknown, never absent');
+  assert.match(yamlCode, /if sudo test -d "\$\{parent\}"; then printf 'absent-object'/,
+    'absence requires a parent root can stat');
+  // And every unknown branch has to reach the same retention decision.
+  const unknowns = (yamlCode.match(/revoked=0/g) ?? []).length;
+  assert.ok(unknowns >= 4,
+    `only ${unknowns} branches retain ownership; failed read, failed post-read, failed removal and a surviving entry all must`);
+});
+
+test('the lifecycle harness resolves control commands hermetically', () => {
+  const lifecycle = read('scripts/haw70-witness-acl-lifecycle.test.mjs');
+  // The AUTHORITATIVE definition, not an incidental occurrence of the same
+  // string: an earlier version of this assertion matched a one-off `PATH:` in
+  // a single case and kept passing while the harness-wide value was widened.
+  assert.match(lifecycle, /const harnessPath = \(box\) => `\$\{box\.bin\}:\$\{box\.sys\}`/,
+    'the one harness PATH must be the box only');
+  assert.match(lifecycle, /PATH: harnessPath\(box\)/,
+    'every step must run with that one PATH');
+  // Every PATH the harness sets must be the harness value, the PATH a run
+  // reported, or the one-off lookup that BUILDS the allowlist. A widened
+  // literal anywhere else is what this catches.
+  const permitted = new Set(['harnessPath(box)', 'path',
+    "'/usr/bin:/bin:/usr/sbin:/sbin'"]);
+  for (const match of lifecycle.matchAll(/PATH: ([^,}\n]+)/g)) {
+    assert.ok(permitted.has(match[1].trim()),
+      `the harness sets PATH to ${match[1].trim()}, which is not the hermetic value`);
+  }
+  assert.equal(lifecycle.includes('/usr/bin:/bin`'), false,
+    'the old permissive PATH must be gone');
+  assert.match(lifecycle, /const ALLOWED = \[/, 'the allowlist must be explicit');
+  for (const forbidden of ['setfacl', 'getfacl', 'namei', 'sudo', 'userdel', 'node']) {
+    assert.match(lifecycle,
+      new RegExp(`assert\\.equal\\(ALLOWED\\.includes\\(forbidden\\), false`),
+      'the allowlist must be asserted not to contain a control command');
+    assert.ok(lifecycle.includes(`'${forbidden}'`), `${forbidden} is not covered`);
+  }
+  assert.match(lifecycle, /still resolves to \$\{resolved\.stdout\.trim\(\)\} after its double was removed/,
+    'absence must be measured on the host, not assumed');
+});
+
 test('the dependency contract is derived from the suite, and invents no generated client.js', () => {
   const probe = read('scripts/haw70-witness-launch-boundary.mjs');
   const code = probe.split('\n').filter((line) => !/^\s*(?:\*|\/\*|\/\/)/.test(line)).join('\n');

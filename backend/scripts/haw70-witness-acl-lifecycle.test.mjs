@@ -27,7 +27,8 @@
 
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
+  rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
@@ -98,6 +99,32 @@ function sandbox(control) {
   writeFileSync(join(backend, 'src', 'tenants',
     'tenant-health-mixed-version.database-integration.test.ts'), '// fixture\n')
 
+  // HERMETIC COMMAND RESOLUTION. The harness used to leave /usr/bin and /bin
+  // on PATH, so a negative control that deleted a double fell through to the
+  // host's real utility -- which on a Linux runner means the real `setfacl`
+  // reachable through the fake `sudo`. PATH is now the box only: the doubles,
+  // plus symlinks to an EXPLICIT allowlist of ordinary text utilities. A
+  // command that is neither doubled nor allowlisted is absent on every host,
+  // and `setfacl`, `getfacl`, `namei`, `sudo`, `userdel`, `iptables` and `node`
+  // are deliberately NOT in the allowlist, so only the doubles can answer.
+  const sys = join(base, 'sys')
+  mkdirSync(sys, { recursive: true })
+  const ALLOWED = ['sh', 'bash', 'tee', 'chmod', 'cut', 'awk', 'dirname', 'seq', 'sleep',
+    'grep', 'test', 'cat', 'sed', 'cp', 'mkdir', 'shasum', 'printf', 'env']
+  // Resolved against the system directories directly: `command -v test` would
+  // answer with the shell BUILTIN's name, and a symlink to "test" is broken --
+  // which fails closed, but as a harness fault rather than a measurement.
+  for (const utility of ALLOWED) {
+    const target = ['/usr/bin', '/bin', '/usr/sbin', '/sbin']
+      .map((directory) => join(directory, utility)).find((path) => existsSync(path))
+    assert.ok(target, `this host has no ${utility} binary, so the harness cannot be hermetic`)
+    symlinkSync(target, join(sys, utility))
+  }
+  for (const forbidden of ['setfacl', 'getfacl', 'namei', 'sudo', 'userdel', 'node']) {
+    assert.equal(ALLOWED.includes(forbidden), false,
+      `${forbidden} must be answered by a double, never by the host`)
+  }
+
   const log = join(base, 'calls.log')
   writeFileSync(log, '')
   const env = {
@@ -110,6 +137,7 @@ function sandbox(control) {
     ...(control.uid === undefined ? {} : { DBL_UID: control.uid }),
     ...(control.setfaclFailAt === undefined ? {} : { DBL_SETFACL_FAIL_AT: String(control.setfaclFailAt) }),
     ...(control.revokeFails ? { DBL_SETFACL_X_FAIL: '1' } : {}),
+    ...(control.getfaclFailAt === undefined ? {} : { DBL_GETFACL_FAIL_AT: control.getfaclFailAt }),
     ...(control.survivor ? { DBL_SURVIVOR: '1' } : {}),
   }
   // `env -i` reaches the probe, so its control travels by file, not by export.
@@ -149,8 +177,20 @@ function sandbox(control) {
   double(bin, 'setfacl', [
     '#!/bin/sh',
     'echo "setfacl $*" >> "${DBL_LOG}"',
-    'mode="$1"',
-    'target="$3"',
+    '# Parsed, not positional: the step passes `-- path` so a positional',
+    '# double would operate on the separator instead of the directory.',
+    'mode=""',
+    'operands=""',
+    'for argument in "$@"; do',
+    '  case "${argument}" in',
+    '    -m|-x) mode="${argument}" ;;',
+    '    --) ;;',
+    '    -*) ;;',
+    '    *) operands="${operands} ${argument}" ;;',
+    '  esac',
+    'done',
+    '# The spec comes first, the path last.',
+    'target="$(printf %s "${operands}" | awk "{print \\$NF}")"',
     'key="$(printf %s "${target}" | sed "s|/|_|g")"',
     'if [ "${mode}" = "-m" ]; then',
     '  # The entry IS applied before any failure is reported, which is the',
@@ -176,9 +216,25 @@ function sandbox(control) {
     'echo "getfacl $*" >> "${DBL_LOG}"',
     'target=""',
     'for argument in "$@"; do',
-    '  case "${argument}" in -*) ;; *) target="${argument}" ;; esac',
+    '  case "${argument}" in --) ;; -*) ;; *) target="${argument}" ;; esac',
     'done',
     'key="$(printf %s "${target}" | sed "s|/|_|g")"',
+    '# A READ CAN FAIL. `DBL_GETFACL_FAIL_AT=<path>@<n>` makes the nth',
+    '# inspection of that path exit non-zero with no output, which is the',
+    '# shape a missing utility, an I/O error or a permission fault produces.',
+    'reads=0',
+    'if [ -f "${DBL_ACL}/.reads_${key}" ]; then reads="$(cat "${DBL_ACL}/.reads_${key}")"; fi',
+    'reads=$((reads + 1))',
+    'mkdir -p "${DBL_ACL}"',
+    'echo "${reads}" > "${DBL_ACL}/.reads_${key}"',
+    '# The real utility fails on a path that is not there; a double that',
+    '# returned "no entry" would turn a missing object into a verified absence.',
+    'if [ ! -e "${target}" ]; then exit 1; fi',
+    'if [ -n "${DBL_GETFACL_FAIL_AT:-}" ]; then',
+    '  want_path="$(printf %s "${DBL_GETFACL_FAIL_AT}" | sed "s|@.*||")"',
+    '  want_nth="$(printf %s "${DBL_GETFACL_FAIL_AT}" | sed "s|.*@||")"',
+    '  if [ "${target}" = "${want_path}" ] && [ "${reads}" = "${want_nth}" ]; then exit 5; fi',
+    'fi',
     'if [ -f "${DBL_ACL}/${key}" ]; then echo "user:haw70witness:--x"; fi',
     'exit 0',
   ].join('\n'))
@@ -257,17 +313,29 @@ function sandbox(control) {
     'done',
   ].join('\n'))
 
-  return { base, bin, backend, log, env, deny }
+  return { base, bin, sys, backend, log, env, deny }
 }
+
+/**
+ * THE harness PATH. One definition, returned with every run, so a test can
+ * assert on the environment the scripts actually got instead of on a string it
+ * built for itself -- which would pass while the steps ran with a wider PATH.
+ */
+const harnessPath = (box) => `${box.bin}:${box.sys}`
 
 function runStep(box, script, extra = {}) {
   const githubEnv = join(box.base, 'github_env')
   writeFileSync(githubEnv, '')
+  // Inspection counters are per step, so a `<path>@<n>` failure spec means the
+  // nth read inside THIS script rather than the nth since the sandbox was made.
+  for (const entry of readdirSync(join(box.base, 'acl'))) {
+    if (entry.startsWith('.reads_')) rmSync(join(box.base, 'acl', entry))
+  }
   const result = spawnSync('/bin/bash', ['-c', script], {
     cwd: box.backend,
     encoding: 'utf8',
     env: {
-      PATH: `${box.bin}:/usr/bin:/bin`,
+      PATH: harnessPath(box),
       HOME: box.base,
       GITHUB_ENV: githubEnv,
       GITHUB_WORKSPACE: join(box.base, 'checkout'),
@@ -282,6 +350,7 @@ function runStep(box, script, extra = {}) {
     if (index > 0) exported[line.slice(0, index)] = line.slice(index + 1)
   }
   return { ...result, exported, calls: readFileSync(box.log, 'utf8'),
+    path: harnessPath(box),
     output: `${result.stdout ?? ''}${result.stderr ?? ''}` }
 }
 
@@ -326,8 +395,8 @@ test('a grant followed by a dependency fault is still in the teardown inventory'
       HAW70_WITNESS_ACL_GRANTS: run.exported.HAW70_WITNESS_ACL_GRANTS,
       HAW70_SCRATCH: run.exported.HAW70_SCRATCH,
     })
-    assert.ok(teardown.calls.includes(`setfacl -x u:haw70witness ${box.deny('one')}`),
-      teardown.calls)
+    assert.ok(teardown.calls.includes(`setfacl -x u:haw70witness -- ${box.deny('one')}`),
+      'the recorded grant was not revoked')
     assert.match(teardown.calls, /userdel haw70witness/)
     assert.equal(teardown.status, 0, teardown.output)
   } finally { rmSync(box.base, { recursive: true, force: true }) }
@@ -345,7 +414,7 @@ test('a setfacl that fails AFTER applying is still in the teardown inventory', (
       HAW70_WITNESS_ACL_GRANTS: run.exported.HAW70_WITNESS_ACL_GRANTS,
       HAW70_SCRATCH: run.exported.HAW70_SCRATCH,
     })
-    assert.ok(teardown.calls.includes(`setfacl -x u:haw70witness ${box.deny('partial')}`),
+    assert.ok(teardown.calls.includes(`setfacl -x u:haw70witness -- ${box.deny('partial')}`),
       'the widening the failed grant left behind was removed')
     assert.equal(teardown.status, 0, teardown.output)
   } finally { rmSync(box.base, { recursive: true, force: true }) }
@@ -369,7 +438,7 @@ test('exhausted retries leave every granted component owned', () => {
       HAW70_SCRATCH: run.exported.HAW70_SCRATCH,
     })
     for (const name of ['a', 'b', 'c']) {
-      assert.ok(teardown.calls.includes(`setfacl -x u:haw70witness ${box.deny(name)}`),
+      assert.ok(teardown.calls.includes(`setfacl -x u:haw70witness -- ${box.deny(name)}`),
         `${box.deny(name)} was never revoked`)
     }
     assert.match(teardown.calls, /userdel haw70witness/)
@@ -398,7 +467,7 @@ test('an unproved revocation KEEPS the account that can still remove it', () => 
       HAW70_SCRATCH: run.exported.HAW70_SCRATCH,
     })
     assert.notEqual(teardown.status, 0, 'an unrevoked widening must fail the teardown')
-    assert.ok(teardown.output.includes(`the traversal grant on ${box.deny('stuck')} survived teardown`),
+    assert.ok(teardown.output.includes(`the revocation of ${box.deny('stuck')} FAILED`),
       teardown.output)
     assert.match(teardown.output, /the witness account is RETAINED/)
     assert.doesNotMatch(teardown.calls, /userdel/,
@@ -422,14 +491,123 @@ test('a recorded component that never received an entry is not a failure', () =>
   } finally { rmSync(box.base, { recursive: true, force: true }) }
 })
 
-test('a recorded component that no longer exists is reported, not fatal', () => {
-  const box = sandbox({ verdicts: '0', uid: '995' })
+test('a DISAPPEARED component is released; an UNINSPECTABLE or UNRESOLVABLE one is not', () => {
+  // The two cases a `[ ! -e ]` shortcut used to conflate. One is a successful
+  // demonstration that the object is gone; the other is a read the teardown
+  // could not perform, and it must not buy a `userdel`.
+  // Gone, with its parent still there: root can SHOW it is absent.
+  const gone = sandbox({ verdicts: '0', uid: '995', blockers: ['sibling'] })
   try {
-    const teardown = runStep(box, release, {
-      HAW70_WITNESS_ACL_GRANTS: join(box.base, 'gone-entirely'),
-      HAW70_SCRATCH: join(box.base, 'scratch'),
+    const teardown = runStep(gone, release, {
+      HAW70_WITNESS_ACL_GRANTS: join(gone.base, 'deny', 'vanished'),
+      HAW70_SCRATCH: join(gone.base, 'scratch'),
     })
-    assert.match(teardown.output, /no longer exists; nothing to revoke/)
+    assert.match(teardown.output, /is gone; nothing to revoke/)
+    assert.match(teardown.calls, /userdel haw70witness/,
+      'a positively absent object releases the identity')
+    assert.equal(teardown.status, 0, teardown.output)
+  } finally { rmSync(gone.base, { recursive: true, force: true }) }
+
+  // Neither the object nor its parent can be resolved: that is not absence.
+  const unresolvable = sandbox({ verdicts: '0', uid: '995' })
+  try {
+    const teardown = runStep(unresolvable, release, {
+      HAW70_WITNESS_ACL_GRANTS: join(unresolvable.base, 'no-such-parent', 'vanished'),
+      HAW70_SCRATCH: join(unresolvable.base, 'scratch'),
+    })
+    assert.match(teardown.output, /is UNKNOWN \(unknown:unresolvable-path\)/)
+    assert.doesNotMatch(teardown.calls, /userdel/)
+    assert.notEqual(teardown.status, 0, teardown.output)
+  } finally { rmSync(unresolvable.base, { recursive: true, force: true }) }
+
+  const opaque = sandbox({ verdicts: '0', uid: '995', blockers: ['opaque'] })
+  try {
+    const teardown = runStep(opaque, release, {
+      HAW70_WITNESS_ACL_GRANTS: opaque.deny('opaque'),
+      HAW70_SCRATCH: join(opaque.base, 'scratch'),
+      DBL_GETFACL_FAIL_AT: `${opaque.deny('opaque')}@1`,
+    })
+    assert.match(teardown.output, /is UNKNOWN \(unknown:getfacl-status-5\)/)
+    assert.doesNotMatch(teardown.calls, /userdel/,
+      'a read the teardown could not perform must never release the identity')
+    assert.notEqual(teardown.status, 0, teardown.output)
+  } finally { rmSync(opaque.base, { recursive: true, force: true }) }
+})
+
+test('a FAILED FIRST inspection is unknown, so nothing is revoked and nothing is released', () => {
+  const box = sandbox({ verdicts: '11:0', blockers: ['first'], uid: '995' })
+  try {
+    const run = runStep(box, acquisition)
+    assert.equal(run.status, 0, run.output)
+    const teardown = runStep(box, release, {
+      HAW70_WITNESS_ACL_GRANTS: run.exported.HAW70_WITNESS_ACL_GRANTS,
+      HAW70_SCRATCH: run.exported.HAW70_SCRATCH,
+      // The grant really exists; the inspection is what fails.
+      DBL_GETFACL_FAIL_AT: `${box.deny('first')}@1`,
+    })
+    assert.match(teardown.output, /is UNKNOWN \(unknown:getfacl-status-5\); it is not released/)
+    assert.doesNotMatch(teardown.calls, /^setfacl -x/m,
+      'an unknown state must not be revoked blindly either')
+    assert.doesNotMatch(teardown.calls, /userdel/,
+      'an unknown state after a SUCCESSFUL grant must not become a passing release')
+    assert.notEqual(teardown.status, 0, teardown.output)
+    assert.match(teardown.output, /witness uid RETAINED deliberately/)
+  } finally { rmSync(box.base, { recursive: true, force: true }) }
+})
+
+test('a FAILED POST-REVOKE inspection is unknown, so the identity is kept', () => {
+  const box = sandbox({ verdicts: '11:0', blockers: ['second'], uid: '995' })
+  try {
+    const run = runStep(box, acquisition)
+    assert.equal(run.status, 0, run.output)
+    const teardown = runStep(box, release, {
+      HAW70_WITNESS_ACL_GRANTS: run.exported.HAW70_WITNESS_ACL_GRANTS,
+      HAW70_SCRATCH: run.exported.HAW70_SCRATCH,
+      // The first read sees the entry; the verification read fails.
+      DBL_GETFACL_FAIL_AT: `${box.deny('second')}@2`,
+    })
+    assert.ok(teardown.calls.includes(`setfacl -x u:haw70witness -- ${box.deny('second')}`),
+      'the revocation must still be attempted on a present entry')
+    assert.match(teardown.output, /after revocation is UNKNOWN \(unknown:getfacl-status-5\)/)
+    assert.doesNotMatch(teardown.calls, /userdel/,
+      'a revocation whose result could not be read is not a proved revocation')
+    assert.notEqual(teardown.status, 0, teardown.output)
+  } finally { rmSync(box.base, { recursive: true, force: true }) }
+})
+
+test('an inspection tool that is not there at all is unknown, never absence', () => {
+  const box = sandbox({ verdicts: '11:0', blockers: ['noread'], uid: '995' })
+  try {
+    const run = runStep(box, acquisition)
+    assert.equal(run.status, 0, run.output)
+    // Hermetic: the PATH carries no system directory, so removing the double
+    // removes the command on every host rather than falling through to it.
+    rmSync(join(box.bin, 'getfacl'))
+    const probe = spawnSync('/bin/bash', ['-c', 'command -v getfacl; echo "rc=$?"'],
+      { encoding: 'utf8', env: { PATH: harnessPath(box) } })
+    assert.match(probe.stdout, /rc=1/,
+      'the harness is not hermetic: getfacl still resolves somewhere on PATH')
+    const teardown = runStep(box, release, {
+      HAW70_WITNESS_ACL_GRANTS: run.exported.HAW70_WITNESS_ACL_GRANTS,
+      HAW70_SCRATCH: run.exported.HAW70_SCRATCH,
+    })
+    assert.match(teardown.output, /is UNKNOWN \(unknown:getfacl-unavailable\)/)
+    assert.doesNotMatch(teardown.calls, /userdel/)
+    assert.notEqual(teardown.status, 0, teardown.output)
+  } finally { rmSync(box.base, { recursive: true, force: true }) }
+})
+
+test('a verified absence, and only that, releases the identity', () => {
+  // The positive side of the contract: a read that SUCCEEDS and shows no entry
+  // is a verified absence, and the teardown may then delete the account.
+  const box = sandbox({ verdicts: '11:0', blockers: ['clean'], uid: '995' })
+  try {
+    const run = runStep(box, acquisition)
+    const teardown = runStep(box, release, {
+      HAW70_WITNESS_ACL_GRANTS: run.exported.HAW70_WITNESS_ACL_GRANTS,
+      HAW70_SCRATCH: run.exported.HAW70_SCRATCH,
+    })
+    assert.match(teardown.output, /was revoked and verified absent/)
     assert.match(teardown.calls, /userdel haw70witness/)
     assert.equal(teardown.status, 0, teardown.output)
   } finally { rmSync(box.base, { recursive: true, force: true }) }
@@ -482,6 +660,33 @@ test('the staged probe is refused when its bytes do not match the source', () =>
     assert.match(run.output, /the staged probe does not match the reviewed source/)
     assert.ok(run.exported.HAW70_SCRATCH,
       'the scratch is still owned, because it is exported before the staging can fail')
+  } finally { rmSync(box.base, { recursive: true, force: true }) }
+})
+
+test('the harness is hermetic: no host utility can answer for a control command', () => {
+  const box = sandbox({ verdicts: '0' })
+  try {
+    // Observed, not restated: this is the PATH a real step just ran with.
+    const { path } = runStep(box, acquisition)
+    assert.doesNotMatch(path, /(^|:)\/(usr\/)?s?bin(:|$)/,
+      'a system directory on PATH would let the host answer a removed double')
+    // Measured, not assumed: every control command must resolve INSIDE the box.
+    for (const command of ['sudo', 'setfacl', 'getfacl', 'namei', 'userdel', 'iptables',
+      'ip6tables', 'node', 'id', 'install', 'sha256sum', 'mktemp', 'pkill', 'pgrep', 'rm']) {
+      const resolved = spawnSync('/bin/bash', ['-c', `command -v ${command}`],
+        { encoding: 'utf8', env: { PATH: path } })
+      assert.equal(resolved.status, 0, `${command} does not resolve in the harness`)
+      assert.ok(resolved.stdout.trim().startsWith(box.bin),
+        `${command} resolved to ${resolved.stdout.trim()}, outside the box`)
+    }
+    // And removing one really removes it, on this host, now.
+    for (const command of ['setfacl', 'namei']) {
+      rmSync(join(box.bin, command))
+      const resolved = spawnSync('/bin/bash', ['-c', `command -v ${command}`],
+        { encoding: 'utf8', env: { PATH: path } })
+      assert.notEqual(resolved.status, 0,
+        `${command} still resolves to ${resolved.stdout.trim()} after its double was removed`)
+    }
   } finally { rmSync(box.base, { recursive: true, force: true }) }
 })
 

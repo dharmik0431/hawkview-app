@@ -732,29 +732,78 @@ jobs:
             # removing it needs: a widening would then outlive the account it
             # was granted to. Only the components the probe itself named are
             # touched.
+            #
+            # OWNERSHIP IS THREE-VALUED: present, verified absent, or UNKNOWN.
+            # A `getfacl | grep` condition cannot tell a successful read with no
+            # match from a read that FAILED -- a missing utility, an I/O error,
+            # an unresolvable path all produce the same false -- and an earlier
+            # version spent that ambiguity on `userdel`, which would delete the
+            # only name that can remove the entry. So inspection is classified
+            # explicitly, and ONLY a successful read showing no entry, or an
+            # object root can positively show is gone, releases ownership.
+            # Everything else is unknown: it fails the teardown and keeps the
+            # identity and the record.
+            acl_state() {
+              local directory="$1" output rc parent
+              if ! command -v getfacl >/dev/null 2>&1; then
+                printf 'unknown:getfacl-unavailable'; return 0
+              fi
+              output="$(sudo getfacl -p -- "${directory}" 2>/dev/null)"
+              rc=$?
+              if [ "${rc}" -eq 0 ]; then
+                case "${output}" in
+                  *user:haw70witness:*) printf 'present' ;;
+                  *) printf 'absent-entry' ;;
+                esac
+                return 0
+              fi
+              # The read itself failed, so absence has to be demonstrated
+              # rather than inferred from the failure. As root, an object under
+              # a directory root can stat that cannot itself be stat-ed is
+              # gone; anything else is unknown.
+              if sudo test -e "${directory}"; then
+                printf 'unknown:getfacl-status-%s' "${rc}"
+                return 0
+              fi
+              parent="$(dirname "${directory}")"
+              if sudo test -d "${parent}"; then printf 'absent-object'
+              else printf 'unknown:unresolvable-path'; fi
+            }
             revoked=1
             if [ -n "${HAW70_WITNESS_ACL_GRANTS:-}" ]; then
               IFS=':' read -r -a granted <<< "${HAW70_WITNESS_ACL_GRANTS}"
               for directory in "${granted[@]}"; do
                 [ -n "${directory}" ] || continue
-                if [ ! -e "${directory}" ]; then
-                  echo "the granted component ${directory} no longer exists; nothing to revoke"
-                  continue
-                fi
-                # The record is written before the grant, so it can name a
-                # component that never received an entry. That is not a
-                # failure, and `setfacl -x` is attempted only where an entry
-                # is actually present.
-                if sudo getfacl -p "${directory}" 2>/dev/null | grep -qF 'user:haw70witness'; then
-                  sudo setfacl -x 'u:haw70witness' "${directory}" || status=1
-                else
-                  echo "no traversal grant is present on ${directory}"
-                fi
-                if sudo getfacl -p "${directory}" 2>/dev/null | grep -qF 'user:haw70witness'; then
-                  echo "the traversal grant on ${directory} survived teardown"
-                  revoked=0
-                  status=1
-                fi
+                before="$(acl_state "${directory}")"
+                case "${before}" in
+                  present)
+                    if ! sudo setfacl -x 'u:haw70witness' -- "${directory}"; then
+                      echo "the revocation of ${directory} FAILED; its grant is not released"
+                      revoked=0; status=1; continue
+                    fi
+                    after="$(acl_state "${directory}")"
+                    case "${after}" in
+                      absent-entry|absent-object)
+                        echo "the traversal grant on ${directory} was revoked and verified absent" ;;
+                      present)
+                        echo "the traversal grant on ${directory} survived teardown"
+                        revoked=0; status=1 ;;
+                      *)
+                        echo "the state of ${directory} after revocation is UNKNOWN (${after});"
+                        echo 'it is not released'
+                        revoked=0; status=1 ;;
+                    esac ;;
+                  absent-entry)
+                    # The record is written before the grant, so it can name a
+                    # component that never received an entry. A SUCCESSFUL read
+                    # showing none is a verified absence, not a failure.
+                    echo "no traversal grant is present on ${directory}" ;;
+                  absent-object)
+                    echo "the granted component ${directory} is gone; nothing to revoke" ;;
+                  *)
+                    echo "the state of ${directory} is UNKNOWN (${before}); it is not released"
+                    revoked=0; status=1 ;;
+                esac
               done
             fi
             if [ "${revoked}" -eq 1 ]; then
