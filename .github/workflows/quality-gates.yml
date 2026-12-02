@@ -389,135 +389,139 @@ jobs:
       - name: Backend standalone script tests
         run: node --test scripts/*.test.mjs
       # -----------------------------------------------------------------------
-      # HAW-70 MIXED-VERSION WITNESS, under kernel-enforced egress restriction.
+      # HAW-70 MIXED-VERSION WITNESS, under kernel-enforced confinement.
       #
-      # Process-level transport substitution cannot be the boundary, and that is
-      # measured rather than assumed: an ESM named import of a builtin function
-      # is a snapshot binding, so reassigning the module object never reaches
-      # it, and a grandchild process is outside the process entirely. So the
-      # witness runs as its OWN uid and the kernel restricts that uid's egress.
+      # Process-level substitution cannot be the boundary, and that is measured:
+      # an ESM named import of a builtin is a snapshot binding, so reassigning
+      # the module object never reaches it, and a grandchild is outside the
+      # process entirely. So the witness runs as its OWN uid and the kernel
+      # confines that uid.
       #
-      # Restricting by owner rather than job-wide is deliberate: the runner
-      # keeps its control-plane and artifact-upload access, which a job-wide
-      # rule would break.
+      # By owner rather than job-wide, deliberately: the runner keeps its
+      # control-plane and artifact-upload access, which a job-wide rule breaks.
       #
-      # THE POLICY IS EXACT, NOT "ALL OF LOOPBACK". Accepting -o lo wholesale
-      # would permit every local port, which is not the stated boundary. Only
-      # the fixture database port and the witness HTTP port are accepted, and
-      # the published database may be reached through Docker's nat OUTPUT
-      # redirection rather than lo at all, so the accept rules are written by
-      # destination port and the bridge path is covered too.
+      # THE POLICY IS BY EFFECTIVE DESTINATION, NOT BY PORT ALONE. A bare
+      # `--dport 5432` accept admits that port at ANY address, and the published
+      # service port is reached through Docker's nat OUTPUT redirection, so the
+      # filter table sees the container address rather than loopback. Both facts
+      # are handled: the DNAT target is discovered at run time and accepted
+      # explicitly, and every accept is address-scoped.
       #
-      # AND THE POLICY PROVES ITSELF AT RUN TIME. A TCP failure to one Internet
-      # address is not evidence that a REJECT rule fired -- it could fail for
-      # any reason -- so the step requires the rule's own packet counter to
-      # increment, and requires positive controls to SUCCEED: a connect that
-      # must work alongside connects that must not.
+      # REPLIES MUST FLOW. A dport-only policy blocked the witness HTTP
+      # server's replies, which leave for the client's ephemeral port. An
+      # ESTABLISHED,RELATED accept carries them.
       # -----------------------------------------------------------------------
-      - name: Restrict the HAW-70 witness process tree to its exact targets
+      - name: Confine the HAW-70 witness process tree to its exact destinations
         id: haw70-egress
         if: github.event_name == 'workflow_dispatch' && inputs.migration_profile != 'haw70-upgrade'
         shell: bash
         env:
-          HAW70_WITNESS_HTTP_PORT: '38080'
+          HAW70_WITNESS_API_PORT: '38080'
+          HAW70_WITNESS_JWKS_PORT: '38081'
         run: |
           set -euo pipefail
           sudo useradd --system --no-create-home --shell /usr/sbin/nologin haw70witness
           uid="$(id -u haw70witness)"
-          echo "witness uid ${uid}; fixture port 5432; witness http port ${HAW70_WITNESS_HTTP_PORT}"
+          # THE EFFECTIVE DATABASE DESTINATION, discovered rather than assumed.
+          dnat="$(sudo iptables -t nat -S 2>/dev/null \
+            | grep -oE '\-\-to-destination [0-9.]+:5432' | awk '{print $2}' | cut -d: -f1 | head -1 || true)"
+          echo "witness uid ${uid}; api ${HAW70_WITNESS_API_PORT}; jwks ${HAW70_WITNESS_JWKS_PORT}"
+          echo "effective database destination: 127.0.0.1 ${dnat:-(no DNAT rule found)}"
 
-          # Exact effective-target policy, by destination port, for both the
-          # loopback path and the Docker bridge path a published service port
-          # can be redirected onto.
           for command in iptables ip6tables; do
             sudo "${command}" -N HAW70_WITNESS_OUT
-            sudo "${command}" -A HAW70_WITNESS_OUT -p tcp --dport 5432 -j ACCEPT
-            sudo "${command}" -A HAW70_WITNESS_OUT -p tcp --dport "${HAW70_WITNESS_HTTP_PORT}" -j ACCEPT
+            # Replies to already-accepted conversations, so the witness HTTP
+            # server can answer on the client's ephemeral port.
+            sudo "${command}" -A HAW70_WITNESS_OUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+          done
+          # Address-scoped accepts: loopback for the two declared endpoints and
+          # the fixture database, plus the discovered DNAT destination.
+          sudo iptables -A HAW70_WITNESS_OUT -o lo -d 127.0.0.1 -p tcp --dport 5432 -j ACCEPT
+          sudo iptables -A HAW70_WITNESS_OUT -o lo -d 127.0.0.1 -p tcp \
+            --dport "${HAW70_WITNESS_API_PORT}" -j ACCEPT
+          sudo iptables -A HAW70_WITNESS_OUT -o lo -d 127.0.0.1 -p tcp \
+            --dport "${HAW70_WITNESS_JWKS_PORT}" -j ACCEPT
+          if [ -n "${dnat}" ]; then
+            sudo iptables -A HAW70_WITNESS_OUT -d "${dnat}" -p tcp --dport 5432 -j ACCEPT
+          fi
+          sudo ip6tables -A HAW70_WITNESS_OUT -o lo -d ::1 -p tcp --dport 5432 -j ACCEPT
+          for command in iptables ip6tables; do
             sudo "${command}" -A HAW70_WITNESS_OUT -j REJECT --reject-with icmp-port-unreachable \
               2>/dev/null || sudo "${command}" -A HAW70_WITNESS_OUT -j REJECT
             sudo "${command}" -I OUTPUT -m owner --uid-owner "${uid}" -j HAW70_WITNESS_OUT
           done
 
-          # CAUSAL PROOF, not an inference from a failed connect.
-          counter_before="$(sudo iptables -L HAW70_WITNESS_OUT -vxn \
-            | awk '/REJECT/ {print $1; exit}')"
-          denied=0
-          sudo -u haw70witness timeout 10 bash -c 'exec 3<>/dev/tcp/93.184.216.34/443' 2>/dev/null \
-            || denied=1
-          test "${denied}" -eq 1
-          counter_after="$(sudo iptables -L HAW70_WITNESS_OUT -vxn \
-            | awk '/REJECT/ {print $1; exit}')"
-          echo "REJECT packet counter ${counter_before} -> ${counter_after}"
-          # The rule itself must have matched. Without this, any unrelated
-          # network failure would have been read as enforcement.
-          test "${counter_after}" -gt "${counter_before}"
+          rejected () { sudo iptables -L HAW70_WITNESS_OUT -vxn | awk '/REJECT/ {print $1; exit}'; }
+          probe () {
+            local label="$1" target="$2" before after
+            before="$(rejected)"
+            sudo -u haw70witness timeout 10 bash -c "exec 3<>/dev/tcp/${target}" 2>/dev/null || true
+            after="$(rejected)"
+            echo "  ${label} (${target}): REJECT counter ${before} -> ${after}"
+            test "${after}" -gt "${before}"
+          }
+          # CAUSAL REJECTION CONTROLS. A failed connect proves nothing on its
+          # own, so each requires the REJECT rule's own counter to advance.
+          probe 'internet address' '93.184.216.34:443'
+          probe 'unlisted loopback port' '127.0.0.1:9'
+          # THE SAME PORT AT A REMOTE ADDRESS must be rejected, which is what
+          # distinguishes an address-scoped policy from a port-only one.
+          probe 'remote same-port' '93.184.216.34:5432'
 
-          # POSITIVE CONTROL: the fixture database must still be reachable from
-          # the restricted uid, or the policy is wrong in the other direction
-          # and the witness could not run at all.
+          # POSITIVE CONTROL: the fixture database must remain reachable.
           allowed=0
-          sudo -u haw70witness timeout 10 bash -c 'exec 3<>/dev/tcp/127.0.0.1/5432' 2>/dev/null \
-            && allowed=1
+          sudo -u haw70witness timeout 10 bash -c 'exec 3<>/dev/tcp/127.0.0.1/5432' 2>/dev/null && allowed=1
           test "${allowed}" -eq 1
-
-          # NEGATIVE CONTROL on a LOCAL port: an unlisted loopback port must be
-          # refused, which is what distinguishes an exact policy from "all of
-          # loopback". Proven by the counter again, so a closed port cannot be
-          # mistaken for a rejected one.
-          local_before="${counter_after}"
-          sudo -u haw70witness timeout 10 bash -c 'exec 3<>/dev/tcp/127.0.0.1/9' 2>/dev/null || true
-          local_after="$(sudo iptables -L HAW70_WITNESS_OUT -vxn | awk '/REJECT/ {print $1; exit}')"
-          echo "unlisted loopback port counter ${local_before} -> ${local_after}"
-          test "${local_after}" -gt "${local_before}"
+          echo '  fixture database reachable from the confined uid'
 
           sudo iptables -L HAW70_WITNESS_OUT -vn
           echo "uid=${uid}" >> "$GITHUB_OUTPUT"
           echo 'enforced=1' >> "$GITHUB_OUTPUT"
-      - name: HAW-70 mixed-version witness, old and new applications on one schema
+      - name: HAW-70 mixed-version witness, old and candidate on one schema
         if: github.event_name == 'workflow_dispatch' && inputs.migration_profile != 'haw70-upgrade'
         shell: bash
         run: |
           set -euo pipefail
-          # The guard requires an exact profile value. `--preserve-env` cannot
-          # CREATE a variable, and a fresh dispatch never sets this one, so it
-          # is set here explicitly rather than forwarded.
           scratch="$(mktemp -d /tmp/haw70-witness-XXXXXX)"
-          chmod 0710 "${scratch}"
+          echo "HAW70_SCRATCH=${scratch}" >> "$GITHUB_ENV"
           sudo chown haw70witness "${scratch}"
-          # A scoped Git configuration inside the scratch directory: a
-          # --no-create-home uid has no writable HOME, so `git config --global`
-          # is unreliable. GIT_CONFIG_GLOBAL names the file explicitly.
+          sudo chmod 0700 "${scratch}"
           printf '[safe]\n\tdirectory = %s\n' "$GITHUB_WORKSPACE" \
             | sudo -u haw70witness tee "${scratch}/gitconfig" >/dev/null
           node_bin="$(command -v node)"
-          sudo -u haw70witness --preserve-env=GITHUB_WORKSPACE \
-            env -i \
-              PATH=/usr/bin:/bin:/usr/local/bin \
-              HOME="${scratch}" \
-              GIT_CONFIG_GLOBAL="${scratch}/gitconfig" \
-              GIT_CONFIG_NOSYSTEM=1 \
-              HAW70_WITNESS_SCRATCH="${scratch}" \
-              HAW70_WITNESS_HTTP_PORT=38080 \
-              CI="$CI" GITHUB_ACTIONS="$GITHUB_ACTIONS" \
-              RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" RUNNER_OS="$RUNNER_OS" \
-              GITHUB_REPOSITORY="$GITHUB_REPOSITORY" GITHUB_SERVER_URL="$GITHUB_SERVER_URL" \
-              GITHUB_API_URL="$GITHUB_API_URL" GITHUB_WORKFLOW="$GITHUB_WORKFLOW" \
-              GITHUB_JOB="$GITHUB_JOB" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" \
-              GITHUB_REF_TYPE="$GITHUB_REF_TYPE" GITHUB_REF="$GITHUB_REF" \
-              GITHUB_WORKFLOW_REF="$GITHUB_WORKFLOW_REF" GITHUB_RUN_ID="$GITHUB_RUN_ID" \
-              GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" GITHUB_SHA="$GITHUB_SHA" \
-              GITHUB_WORKFLOW_SHA="$GITHUB_WORKFLOW_SHA" \
-              DATABASE_URL="$DATABASE_URL" \
-              HAWKVIEW_CI_MIGRATION_PROFILE=fresh \
-              HAWKVIEW_CI_DISPOSABLE_POSTGRES=1 \
-              HAWKVIEW_RUN_DATABASE_INTEGRATION_TESTS=1 \
-              HAWKVIEW_HAW70_MIXED_VERSION_WITNESS=1 \
-              HAWKVIEW_HAW70_EGRESS_ENFORCED='${{ steps.haw70-egress.outputs.enforced }}' \
-              HAWKVIEW_HAW70_RELEASED_COMMIT=8acedbf42fffa9e9933d454280a7567589c33507 \
-              TZ=UTC JITI_FS_CACHE=false TSX_DISABLE_CACHE=1 \
-              "${node_bin}" --import tsx --test --test-concurrency=1 \
-              src/tenants/tenant-health-mixed-version.database-integration.test.ts
-      - name: Remove the HAW-70 witness egress restriction
+          # `env -i` creates nothing, so every value the guard and the driver
+          # require is set EXPLICITLY -- including GITHUB_WORKSPACE, which the
+          # driver uses to derive the actual checkout, and the migration profile,
+          # which a fresh dispatch never sets.
+          sudo -u haw70witness env -i \
+            PATH=/usr/bin:/bin:/usr/local/bin \
+            HOME="${scratch}" \
+            GIT_CONFIG_GLOBAL="${scratch}/gitconfig" \
+            GIT_CONFIG_NOSYSTEM=1 \
+            GITHUB_WORKSPACE="$GITHUB_WORKSPACE" \
+            HAW70_WITNESS_SCRATCH="${scratch}" \
+            HAW70_WITNESS_API_PORT=38080 \
+            HAW70_WITNESS_JWKS_PORT=38081 \
+            CI="$CI" GITHUB_ACTIONS="$GITHUB_ACTIONS" \
+            RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" RUNNER_OS="$RUNNER_OS" \
+            GITHUB_REPOSITORY="$GITHUB_REPOSITORY" GITHUB_SERVER_URL="$GITHUB_SERVER_URL" \
+            GITHUB_API_URL="$GITHUB_API_URL" GITHUB_WORKFLOW="$GITHUB_WORKFLOW" \
+            GITHUB_JOB="$GITHUB_JOB" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" \
+            GITHUB_REF_TYPE="$GITHUB_REF_TYPE" GITHUB_REF="$GITHUB_REF" \
+            GITHUB_WORKFLOW_REF="$GITHUB_WORKFLOW_REF" GITHUB_RUN_ID="$GITHUB_RUN_ID" \
+            GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" GITHUB_SHA="$GITHUB_SHA" \
+            GITHUB_WORKFLOW_SHA="$GITHUB_WORKFLOW_SHA" \
+            DATABASE_URL="$DATABASE_URL" \
+            HAWKVIEW_CI_MIGRATION_PROFILE=fresh \
+            HAWKVIEW_CI_DISPOSABLE_POSTGRES=1 \
+            HAWKVIEW_RUN_DATABASE_INTEGRATION_TESTS=1 \
+            HAWKVIEW_HAW70_MIXED_VERSION_WITNESS=1 \
+            HAWKVIEW_HAW70_EGRESS_ENFORCED='${{ steps.haw70-egress.outputs.enforced }}' \
+            HAWKVIEW_HAW70_RELEASED_COMMIT=8acedbf42fffa9e9933d454280a7567589c33507 \
+            TZ=UTC JITI_FS_CACHE=false TSX_DISABLE_CACHE=1 \
+            "${node_bin}" --import tsx --test --test-concurrency=1 \
+            src/tenants/tenant-health-mixed-version.database-integration.test.ts
+      - name: Release the HAW-70 witness confinement
         if: always() && github.event_name == 'workflow_dispatch' && inputs.migration_profile != 'haw70-upgrade'
         shell: bash
         run: |
@@ -525,19 +529,17 @@ jobs:
           status=0
           uid="$(id -u haw70witness 2>/dev/null || true)"
           if [ -n "${uid}" ]; then
-            # REAP FIRST. Lifting the restriction while a witness process is
-            # still alive would hand an unrestricted network to whatever is
-            # running, which is the opposite of the boundary's purpose.
             sudo pkill -TERM -u "${uid}" || true
-            for _ in $(seq 1 20); do
-              sudo pgrep -u "${uid}" >/dev/null || break
-              sleep 1
-            done
+            for _ in $(seq 1 20); do sudo pgrep -u "${uid}" >/dev/null || break; sleep 1; done
             sudo pkill -KILL -u "${uid}" || true
-            sleep 1
+            sleep 2
             if sudo pgrep -u "${uid}" >/dev/null; then
-              echo 'witness processes survived termination'
-              status=1
+              # A SURVIVOR KEEPS THE RESTRICTION. Lifting it here would hand a
+              # live process an unrestricted network, which is the opposite of
+              # the boundary's purpose. The chain stays and the step fails.
+              echo 'witness processes survived termination; confinement RETAINED'
+              sudo pgrep -alu "${uid}" || true
+              exit 1
             fi
             for command in iptables ip6tables; do
               sudo "${command}" -D OUTPUT -m owner --uid-owner "${uid}" -j HAW70_WITNESS_OUT || status=1
@@ -546,15 +548,13 @@ jobs:
             done
             sudo userdel haw70witness || status=1
           fi
-          sudo rm -rf /tmp/haw70-witness-* || status=1
-          # VERIFY the cleanup instead of suppressing its failures: no chain, no
-          # jump, no surviving uid. A teardown that silently failed would leave
-          # the next step restricted.
+          # INVOCATION-SCOPED cleanup: this run's directory, not every match of
+          # a glob that a concurrent job could also own.
+          if [ -n "${HAW70_SCRATCH:-}" ]; then sudo rm -rf "${HAW70_SCRATCH}" || status=1; fi
           for command in iptables ip6tables; do
             if sudo "${command}" -S | grep -q 'HAW70_WITNESS_OUT'; then
               echo "${command}: witness rules survived teardown"; status=1
             fi
-            sudo "${command}" -S OUTPUT || status=1
           done
           if id -u haw70witness >/dev/null 2>&1; then echo 'witness uid survived'; status=1; fi
           exit "${status}"

@@ -19,6 +19,7 @@ import test from 'node:test';
 const backend = resolve(import.meta.dirname, '..');
 const read = (relative) => readFileSync(join(backend, relative), 'utf8');
 const driver = read('scripts/haw70-released-app-driver.mjs');
+const workflow = readFileSync(resolve(backend, '..', '.github', 'workflows', 'quality-gates.yml'), 'utf8');
 const witness = read('src/tenants/tenant-health-mixed-version.database-integration.test.ts');
 const strip = (source) => source
   .replace(/\/\*[\s\S]*?\*\//g, '')
@@ -162,15 +163,34 @@ test('endpoint responses are per endpoint, and an undeclared endpoint refuses by
   assert.match(code.driver, /entry\.prefix\.length > best\.prefix\.length/);
 });
 
-test('the application is owned before it listens, and close is shared and restores the observer', () => {
+test('owned before listen, close is shared, and confinement is retained through termination', () => {
   const owned = code.driver.indexOf('state.app = app;');
   const listen = code.driver.indexOf('app.listen(topology.apiPort');
   assert.ok(owned > 0 && listen > owned,
     'a listen failure must still leave the application owned and closable');
   assert.match(code.driver, /if \(state\.closing\)/, 'concurrent shutdowns share one close');
-  assert.match(code.driver, /observer restore/,
-    'the observer is process-global, so its restore cannot depend on the application closing');
-  assert.match(code.driver, /denial\.restore\?\.\(\)/);
+  // CORRECTED: observation must be RETAINED through termination. Restoring the
+  // transports after a failed or timed-out close would hand a possibly-live
+  // application its network back exactly when the boundary matters most.
+  assert.match(code.driver, /if \(problems\.length === 0\) \{\s*\n\s*await bounded\('observer restore'/,
+    'the observer is restored ONLY after a clean close');
+  assert.match(code.driver, /observerRestored: problems\.length === 0/,
+    'and the response must say whether it was actually restored');
+  // Asserted against the RAW source, because the rationale lives in a comment
+  // and the stripped view deliberately drops comments.
+  assert.match(driver, /RETAINED THROUGH TERMINATION/);
+  assert.equal(/await bounded\('observer restore'[\s\S]{0,40}\n\s*finish\(\)/.test(code.driver), false,
+    'the restore must not be unconditional');
+});
+
+test('the PostgreSQL fixture client is closed independently of the child', () => {
+  // THE CLEANUP THAT WAS ACTUALLY MEANT. `f.end()` sat after `old.stop()` in
+  // one finally block, so a throwing stop skipped it and leaked the fixture
+  // connection. Each is now closed on its own.
+  assert.match(code.witness, /finally \{[\s\S]*?await f\.end\(\)/,
+    'the fixture client must be closed even when the child stop throws');
+  const finallyBlock = /\} finally \{([\s\S]*?)\n  \}\)/.exec(code.witness)?.[1] ?? '';
+  assert.match(finallyBlock, /try/, 'the two closes must not share one unguarded sequence');
 });
 
 test('the witness declares its scenario and names what is still undeclared', () => {
@@ -180,4 +200,39 @@ test('the witness declares its scenario and names what is still undeclared', () 
     'the witness must read back what was requested and what was undeclared');
   assert.match(code.witness, /unmapped/,
     'an undeclared endpoint must fail the witness with its URL, not pass silently');
+});
+
+test('the CI confinement is by effective destination, and its rejections are causal', () => {
+  // A bare --dport accept admits that port at ANY address, and the published
+  // service port is reached through Docker's nat redirection, so the filter
+  // table sees the container address rather than loopback.
+  assert.match(workflow, /-d 127\.0\.0\.1 -p tcp --dport 5432 -j ACCEPT/,
+    'the database accept must be address-scoped');
+  assert.match(workflow, /to-destination [^\n]*5432/,
+    'the DNAT destination must be discovered rather than assumed');
+  assert.match(workflow, /ctstate ESTABLISHED,RELATED -j ACCEPT/,
+    'replies leave for the client ephemeral port and must be carried');
+  // Each rejection control requires the REJECT rule's own counter to advance.
+  assert.match(workflow, /REJECT counter/);
+  for (const control of ['internet address', 'unlisted loopback port', 'remote same-port']) {
+    assert.ok(workflow.includes(`probe '${control}'`), `missing causal control: ${control}`);
+  }
+  assert.match(workflow, /fixture database reachable from the confined uid/,
+    'a positive control must prove the policy is not wrong in the other direction');
+});
+
+test('the confined invocation declares what env -i cannot create, and cleanup is scoped', () => {
+  // `env -i` creates nothing: the driver derives the checkout from
+  // GITHUB_WORKSPACE, and a fresh dispatch never sets the migration profile.
+  assert.match(workflow, /GITHUB_WORKSPACE="\$GITHUB_WORKSPACE"/);
+  assert.match(workflow, /HAWKVIEW_CI_MIGRATION_PROFILE=fresh/);
+  assert.match(workflow, /HAW70_WITNESS_API_PORT=38080/);
+  assert.match(workflow, /HAW70_WITNESS_JWKS_PORT=38081/);
+  // A survivor keeps the restriction rather than being handed a network.
+  assert.match(workflow, /confinement RETAINED/);
+  assert.match(workflow, /exit 1/);
+  // Cleanup is this invocation's directory, not a glob a concurrent job shares.
+  assert.match(workflow, /rm -rf "\$\{HAW70_SCRATCH\}"/);
+  assert.equal(/rm -rf \/tmp\/haw70-witness-\*/.test(workflow), false,
+    'a glob can remove another invocation\'s scratch directory');
 });

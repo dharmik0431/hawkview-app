@@ -461,18 +461,24 @@ const operations = {
       await bounded('jwks close', () => new Promise((resolveClose, reject) =>
         state.identity.jwksServer.close((error) => error ? reject(error) : resolveClose())), 15_000);
     }
-    // THE OBSERVER IS CLEANED UP INDEPENDENTLY of the application, because its
-    // substitutions are process globals: an application that failed to close
-    // must not leave them installed, and restoring them must not be skipped
-    // because an earlier stage failed.
-    await bounded('observer restore', () => denial.restore?.(), 5_000);
+    // OBSERVATION AND RESTRICTION ARE RETAINED THROUGH TERMINATION.
+    //
+    // I had this backwards. Restoring the transports unconditionally after a
+    // failed or timed-out `app.close()` hands a live application its network
+    // back at exactly the moment the boundary matters most. The confinement
+    // outlives the process: it is only released when the application has
+    // actually closed and nothing else failed, and the privileged CI
+    // restriction is retained for any survivor regardless.
+    if (problems.length === 0) {
+      await bounded('observer restore', () => denial.restore?.(), 5_000);
+    }
     finish();
     state.closing = null;
     if (problems.length > 0) {
       state.closeFailure = new Error(`HAW70_SHUTDOWN_INCOMPLETE: ${problems.join('; ')}`);
       throw state.closeFailure;
     }
-    return { shutdown: true, drained: true, observerRestored: true };
+    return { shutdown: true, drained: true, observerRestored: problems.length === 0 };
   },
 };
 

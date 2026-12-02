@@ -387,7 +387,21 @@ test('HAW-70 mixed-version: the released application and the candidate share one
       }
       context.diagnostic(`outbound attempts observed: ${outbound.attempts.length}`)
     } finally {
-      await old.stop()
-      await f.end()
+      // INDEPENDENT CLOSES. These shared one sequence, so a throwing
+      // `old.stop()` -- which is exactly what a failed drain does -- skipped
+      // `f.end()` and leaked the PostgreSQL fixture connection. The child's
+      // failure is still propagated, after the fixture client is closed.
+      let stopFailure: unknown
+      try {
+        await old.stop()
+      } catch (error) {
+        stopFailure = error
+      }
+      try {
+        await f.end()
+      } catch (error) {
+        if (stopFailure === undefined) stopFailure = error
+      }
+      if (stopFailure !== undefined) throw stopFailure
     }
   })
