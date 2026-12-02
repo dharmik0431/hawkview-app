@@ -34,7 +34,6 @@ const RUN = process.env.HAWKVIEW_RUN_DATABASE_INTEGRATION_TESTS === '1'
 // if DATABASE_URL said otherwise.
 const URL_ = RUN ? assertDisposableTestDatabase().toString() : undefined
 const RELEASED = process.env.HAWKVIEW_HAW70_RELEASED_COMMIT ?? ''
-const HTTP_PORT = Number(process.env.HAW70_WITNESS_HTTP_PORT ?? 38080)
 const SCRATCH = process.env.HAW70_WITNESS_SCRATCH ?? '/tmp'
 const repositoryRoot = resolve(import.meta.dirname, '..', '..', '..')
 
@@ -69,28 +68,36 @@ class ReleasedApplication {
       { cwd: appRoot, stdio: ['pipe', 'pipe', 'pipe'],
         env: { ...process.env, SCHEDULER_SHARED_SECRET: schedulerSecret } }) as ChildProcessWithoutNullStreams
     const application = new ReleasedApplication(child)
-    createInterface({ input: child.stdout }).on('line', (line) => application.receive(line))
-    const stderr: string[] = []
-    child.stderr.on('data', (chunk) => { stderr.push(String(chunk)) })
-    // THE EXIT IS LATCHED FROM SPAWN. Attaching a close listener inside stop()
-    // misses a child that had already exited, and a child that closes DURING
-    // the awaited shutdown. The outcome is recorded whenever it happens and
-    // stop() consumes the latch rather than racing it. Nothing here claims an
-    // ordering between the synchronous stdin.end() and listener setup, because
-    // the latch is already in place before either.
-    child.once('close', (code, signal) => {
-      application.exit = { code, signal, stderr: stderr.join('').slice(-1200) }
-      application.exitLatch?.()
-      for (const waiter of application.pending.values()) {
-        waiter.reject(new Error(`released application closed ${code}/${signal}: ${
-          stderr.join('').slice(-900)}`))
-      }
-      application.pending.clear()
-    })
-    child.once('error', (error) => {
-      application.spawnError = error
-      application.exitLatch?.()
-    })
+    // ANY THROW AFTER THE SPAWN KILLS THE CHILD IT CREATED. Otherwise a
+    // failure here leaves a confined process alive with no handle on it, and
+    // the teardown would report it as a survivor with nothing able to stop it.
+    try {
+      createInterface({ input: child.stdout }).on('line', (line) => application.receive(line))
+      const stderr: string[] = []
+      child.stderr.on('data', (chunk) => { stderr.push(String(chunk)) })
+      // THE EXIT IS LATCHED FROM SPAWN. Attaching a close listener inside stop()
+      // misses a child that had already exited, and a child that closes DURING
+      // the awaited shutdown. The outcome is recorded whenever it happens and
+      // stop() consumes the latch rather than racing it. Nothing here claims an
+      // ordering between the synchronous stdin.end() and listener setup, because
+      // the latch is already in place before either.
+      child.once('close', (code, signal) => {
+        application.exit = { code, signal, stderr: stderr.join('').slice(-1200) }
+        application.exitLatch?.()
+        for (const waiter of application.pending.values()) {
+          waiter.reject(new Error(`released application closed ${code}/${signal}: ${
+            stderr.join('').slice(-900)}`))
+        }
+        application.pending.clear()
+      })
+      child.once('error', (error) => {
+        application.spawnError = error
+        application.exitLatch?.()
+      })
+    } catch (error) {
+      child.kill('SIGKILL')
+      throw error
+    }
     return application
   }
 
@@ -227,11 +234,15 @@ async function fixture(context: { diagnostic: (message: string) => void }) {
    *  statement has actually returned. */
   const release = async () => {
     const failures: unknown[] = []
+    /** Returns the statement's result, or undefined if it failed -- an
+     *  ownership decision needs to know WHICH it was, not only that something
+     *  broke. */
     const attempt = async (label: string, action: () => Promise<unknown>) => {
-      try { await action() } catch (error) {
+      try { return await action() } catch (error) {
         failures.push(error)
         context.diagnostic(`fixture release failed at ${label}: ${
           error instanceof Error ? error.message : String(error)}`)
+        return undefined
       }
     }
     // Deleting the organization cascades its tenants, connections and
@@ -251,14 +262,36 @@ async function fixture(context: { diagnostic: (message: string) => void }) {
     if (owned.revisions.length > 0 && observer !== undefined) {
       const client = observer
       const revisions = [...owned.revisions]
-      await attempt('authority singleton', () => client.query(
+      // ALL THREE STATEMENTS ARE SCOPED TO THIS FIXTURE'S OWN RANDOM
+      // REVISIONS, so none of them can remove another owner's row. That is
+      // structural, and the contract suite binds it rather than trusting it.
+      const singleton = await attempt('authority singleton', () => client.query(
         "DELETE FROM platform_microsoft_connectors WHERE id='default' AND configuration_revision=ANY($1::uuid[])",
         [revisions]))
-      await attempt('authority ledger', () => client.query(
+      const ledger = await attempt('authority ledger', () => client.query(
         'DELETE FROM managed_connector_authority_revisions WHERE revision=ANY($1::uuid[])', [revisions]))
-      await attempt('authority secret', () => client.query(
+      const secret = await attempt('authority secret', () => client.query(
         'DELETE FROM encrypted_secrets WHERE id=ANY($1::uuid[])', [revisions]))
-      owned.revisions.length = 0
+      // SUPERSESSION IS ITS OWN OUTCOME, not a silent success. A zero-match
+      // singleton delete means the installed row no longer carries this
+      // fixture's revision, so another publication superseded it. The ledger
+      // and secret rows this fixture owns are still released by revision, and
+      // the supersession is reported rather than averaged into "released".
+      if (singleton !== undefined
+        && (singleton as { rowCount: number | null }).rowCount === 0) {
+        context.diagnostic('fixture release: the authority singleton no longer carries this'
+          + " fixture's revision, so it was superseded; the owned ledger and secret rows"
+          + ' were still released by revision')
+      }
+      // OWNERSHIP IS RETAINED UNLESS IT WAS ACTUALLY RELEASED. Clearing the
+      // tracked revisions after a FAILED statement discards the only handle on
+      // those rows, so a later end() or retry could no longer release them.
+      if (singleton !== undefined && ledger !== undefined && secret !== undefined) {
+        owned.revisions.length = 0
+      } else {
+        context.diagnostic(`fixture release: ${owned.revisions.length} revision(s) remain`
+          + ' owned, because a release statement did not complete')
+      }
     }
     return failures
   }
@@ -400,9 +433,16 @@ test('HAW-70 mixed-version: the released application and the candidate share one
 
     const schedulerSecret = `haw70-mixed-${randomUUID()}${randomUUID()}`.slice(0, 48)
     const f = await fixture(context)
-    const old = await ReleasedApplication.start(materialization.appRoot,
-      join(materialization.outputRoot, 'receipt.json'), schedulerSecret)
+    // CHILD STARTUP IS INSIDE THE GUARDED REGION. It used to sit between the
+    // fixture acquisition and the try, so a throw from start() -- or from
+    // anything before the first await inside it -- left the fixture's rows and
+    // its two PostgreSQL clients behind. The handle is declared first so the
+    // finally can stop a child that WAS started, and `f.end()` now runs
+    // whether or not the application ever came up.
+    let old: ReleasedApplication | undefined
     try {
+      old = await ReleasedApplication.start(materialization.appRoot,
+        join(materialization.outputRoot, 'receipt.json'), schedulerSecret)
       const ready = await old.send('ready')
       const topology = ready.topology
       assert.equal(topology.apiPort, Number(process.env.HAW70_WITNESS_API_PORT))
@@ -577,10 +617,12 @@ test('HAW-70 mixed-version: the released application and the candidate share one
       // `f.end()` and leaked the PostgreSQL fixture connection. The child's
       // failure is still propagated, after the fixture client is closed.
       let stopFailure: unknown
-      try {
-        await old.stop()
-      } catch (error) {
-        stopFailure = error
+      if (old !== undefined) {
+        try {
+          await old.stop()
+        } catch (error) {
+          stopFailure = error
+        }
       }
       try {
         await f.end()

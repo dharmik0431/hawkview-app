@@ -174,6 +174,15 @@ export function materializeHaw70ReleasedApp(input) {
     cwd: appRoot, encoding: 'utf8', timeout: 300_000,
     env: { PATH: '/usr/bin:/bin', HOME: process.env.HOME ?? '/tmp', TZ: 'UTC', LANG: 'C', LC_ALL: 'C',
       DOTENV_CONFIG_PATH: '/dev/null',
+      // THE UPDATE CHECK IS DISABLED EXPLICITLY. This closed environment drops
+      // CI and GITHUB_ACTIONS, and the CLI suppresses its own version check
+      // only when it detects one of them -- so under egress confinement it
+      // would attempt an outbound call that the witness chain REJECTs. The CLI
+      // treats that check as best-effort, so the cost is latency rather than a
+      // certain failure, but `generated.status` is a hard gate and this is not
+      // worth leaving to chance. NOT a claim about network behaviour: it
+      // removes an attempt rather than measuring one.
+      CHECKPOINT_DISABLE: '1', PRISMA_HIDE_UPDATE_MESSAGE: 'true', CI: 'true',
       DATABASE_URL: 'postgresql://generate-only:generate-only@127.0.0.1:1/generate_only?schema=public' },
   });
   // The generator's own output is RETAINED, so the generation is auditable

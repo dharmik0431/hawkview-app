@@ -63,6 +63,15 @@ const strip = (source) => source
   .split('\n').filter((line) => !/^\s*(\/\/|\*)/.test(line)).join('\n');
 const code = { driver: strip(driver), witness: strip(witness) };
 
+/**
+ * A COMMENT-STRIPPED VIEW OF THE WORKFLOW. The step below deliberately
+ * EXPLAINS in prose why it refuses `chmod o+x`, so a forbidden-token search
+ * over the raw file would match its own denial. Only full-line comments are
+ * removed, so nothing inside a shell string is touched.
+ */
+const yamlCode = workflow.split('\n')
+  .filter((line) => !/^\s*#/.test(line)).join('\n');
+
 test('the one-shot observer is installed exactly once, before the application', () => {
   const installs = [...code.driver.matchAll(/installHaw70NetworkDenial\(/g)];
   assert.equal(installs.length, 1,
@@ -429,4 +438,203 @@ test('the rollback oracle asserts the exact persisted outer state', () => {
   assert.match(code.witness, /assert\.equal\(outer\.status, 'FAILED'/,
     'accepting any surviving row would pass on the wrong outcome');
   assert.ok(enumMembers.has('FAILED'), 'FAILED must be a real SyncStateStatus member');
+});
+
+// ---------------------------------------------------------------------------
+// THE LAUNCH BOUNDARY. Run 46931409864 reached the witness step and died on
+// `Could not find 'src/tenants/...'`, which node prints identically for a
+// missing path, an unsearchable ancestor and a loader it never resolved. These
+// cases bind the measurement that replaces that guess -- and they are source
+// assertions, not evidence that any of it runs.
+// ---------------------------------------------------------------------------
+
+test('the launch boundary is measured as the confined uid before the witness starts', () => {
+  const measure = yamlCode.indexOf('Measure the HAW-70 witness launch boundary');
+  const run = yamlCode.indexOf('HAW-70 mixed-version witness, old and candidate on one schema');
+  assert.ok(measure > 0, 'the launch boundary must be measured');
+  assert.ok(measure < run, 'the measurement must precede the witness, not explain it afterwards');
+  assert.match(yamlCode,
+    /sudo -u haw70witness env -i[\s\S]{0,600}?"\$\{scratch\}\/launch-boundary\.mjs"/,
+    'the probe must run as the confined uid under the same closed environment');
+  assert.match(yamlCode, /scripts\/haw70-witness-launch-boundary\.mjs/,
+    'and it must come from the reviewed source in this commit');
+  // Both steps state the directory they depend on rather than inheriting it
+  // silently from the job default.
+  const steps = yamlCode.slice(measure, run + 4000);
+  assert.equal((steps.match(/working-directory: backend/g) ?? []).length >= 2, true,
+    'the measurement and the witness must each declare their working directory');
+});
+
+test('the workflow branches on the probe verdict the module actually defines', async () => {
+  // A number copied into YAML drifts from the module that produces it. This
+  // compares them instead of trusting the comment.
+  const { VERDICTS } = await import('./haw70-witness-launch-boundary.mjs');
+  assert.equal(VERDICTS.traverse, 11);
+  assert.match(yamlCode, /if \[ "\$\{verdict\}" -ne 11 \]/,
+    'only the traversal verdict may be answerable by a grant');
+  assert.match(yamlCode, /exit "\$\{verdict\}"/,
+    'every other verdict must propagate, not be absorbed');
+  for (const [name, code] of Object.entries(VERDICTS)) {
+    if (name === 'reachable' || name === 'traverse') continue;
+    assert.equal(yamlCode.includes(`-eq ${code} `), false,
+      `${name} must not get its own permission branch in the workflow`);
+  }
+});
+
+test('the grant is per-uid, search-only, bounded, and never a broad widening', () => {
+  assert.match(yamlCode, /sudo setfacl -m 'u:haw70witness:--x'/,
+    'the grant must name the one uid and give search only');
+  for (const widening of ['chmod o+x', 'chmod -R', 'setfacl -R', 'chown -R',
+    'chmod 0777', 'usermod -aG']) {
+    assert.equal(yamlCode.includes(widening), false,
+      `${widening} widens beyond the witness and must not appear`);
+  }
+  assert.match(yamlCode, /command -v setfacl[\s\S]{0,200}?exit 11/,
+    'a missing setfacl must fail closed rather than fall back to a wider change');
+  assert.match(yamlCode, /for round in 1 2 3 4; do/, 'the grant loop must be bounded');
+  assert.match(yamlCode, /did not converge in three rounds/,
+    'an unconverged grant must be reported, not retried forever');
+});
+
+test('the grant targets the shallowest denial, because access resolves the whole path', () => {
+  // The probe prints the components root-first, so the first DENIED line IS
+  // the shallowest; granting the deepest would change nothing.
+  assert.match(yamlCode, /\$1=="search" && \$2=="DENIED" \{print \$3; exit\}/,
+    'the blocker must be read as the first, shallowest denial');
+  assert.match(yamlCode, /reported a traversal fault without naming a component/,
+    'a traversal verdict with no named component must refuse rather than guess');
+});
+
+test('every grant is revoked and its removal verified, before the uid is deleted', () => {
+  const revoke = yamlCode.indexOf("setfacl -x 'u:haw70witness'");
+  const userdel = yamlCode.indexOf('userdel haw70witness');
+  assert.ok(revoke > 0, 'the grants must be revoked in the release step');
+  assert.ok(userdel > 0);
+  assert.ok(revoke < userdel,
+    'a grant must be removed while the account still exists, not left behind it');
+  assert.match(yamlCode, /the traversal grant on \$\{directory\} survived teardown/,
+    'the removal must be verified rather than assumed');
+  assert.match(yamlCode, /HAW70_WITNESS_ACL_GRANTS=\$\{granted\}/,
+    'the revoke must act on exactly what was granted, recorded at grant time');
+});
+
+test('the confined invocation pins its working directory and fails closed', () => {
+  assert.match(yamlCode, /cd '\$\{GITHUB_WORKSPACE\}\/backend' \|\| exit 64/,
+    'the witness must stand where it was measured, and refuse if it cannot');
+  assert.match(yamlCode, /exec '\$\{node_bin\}'/,
+    'the shell must hand over to node rather than wrap it');
+  // The suite stays RELATIVE: that is the form the probe validated, and the
+  // form node resolves against the directory just pinned. An absolute path
+  // would move the cwd dependency to `--import tsx`, which only resolves from
+  // backend/node_modules.
+  assert.match(yamlCode,
+    /src\/tenants\/tenant-health-mixed-version\.database-integration\.test\.ts"/,
+    'the suite path must stay relative to the pinned directory');
+});
+
+test('an absent namei cannot abort the measurement', () => {
+  assert.match(yamlCode, /namei -mol "\$\{PWD\}\/\$\{suite\}" \|\| echo/,
+    'namei ships in util-linux-extra and is not guaranteed, so it must be guarded');
+});
+
+// ---------------------------------------------------------------------------
+// OWNERSHIP, FROM ACQUISITION THROUGH STARTUP TO CLEANUP OUTCOME.
+// ---------------------------------------------------------------------------
+
+test('ownership is retained unless every release statement actually completed', () => {
+  const clears = [...code.witness.matchAll(/owned\.revisions\.length = 0/g)];
+  assert.equal(clears.length, 1, 'there must be exactly one place that drops ownership');
+  const guard = code.witness.indexOf(
+    'if (singleton !== undefined && ledger !== undefined && secret !== undefined) {');
+  assert.ok(guard > 0, 'the three release statements must be checked individually');
+  assert.ok(guard < clears[0].index,
+    'ownership may only be dropped inside the branch where all three succeeded');
+  assert.match(code.witness, /revision\(s\) remain/,
+    'retained ownership after a failed release must be reported');
+});
+
+test('a superseded authority singleton is its own reported outcome', () => {
+  assert.match(code.witness, /rowCount === 0/,
+    'a zero-match singleton delete must be detected, not averaged into success');
+  assert.match(code.witness, /so it was superseded/);
+  // The ledger and secret are keyed on this fixture's own revisions, so a
+  // supersession does not stop them being released.
+  const supersede = code.witness.indexOf('rowCount === 0');
+  const ledger = code.witness.indexOf("DELETE FROM managed_connector_authority_revisions");
+  assert.ok(ledger < supersede,
+    'the owned ledger row must be released before supersession is evaluated');
+});
+
+test('child startup is inside the region that guarantees fixture cleanup', () => {
+  const declare = code.witness.indexOf('let old: ReleasedApplication | undefined');
+  const open = code.witness.indexOf('try {', declare);
+  const start = code.witness.indexOf('old = await ReleasedApplication.start(');
+  assert.ok(declare > 0, 'the handle must exist before the guarded region');
+  assert.ok(open > declare && start > open,
+    'startup must happen inside the try, so a throw still reaches f.end()');
+  assert.equal(code.witness.includes('const old = await ReleasedApplication.start('), false,
+    'startup must not sit between the fixture acquisition and the try');
+  assert.match(code.witness, /if \(old !== undefined\) \{\s*\n\s*try \{\s*\n\s*await old\.stop\(\)/,
+    'the finally must stop a child that was started and skip one that never was');
+  const fin = code.witness.indexOf('await f.end()', start);
+  assert.ok(fin > start, 'the fixture must still be released after the child is stopped');
+});
+
+test('a failure after the spawn kills the child it created', () => {
+  const spawn = code.witness.indexOf('const application = new ReleasedApplication(child)');
+  const kill = code.witness.indexOf("child.kill('SIGKILL')", spawn);
+  const ret = code.witness.indexOf('return application', spawn);
+  assert.ok(spawn > 0 && kill > spawn && kill < ret,
+    'a throw during listener attachment must not leave a confined process with no handle');
+});
+
+test('the witness reads no port the workflow does not declare', () => {
+  assert.equal(code.witness.includes('HAW70_WITNESS_HTTP_PORT'), false,
+    'that name was never set by any step and silently defaulted onto the API port');
+  for (const name of ['HAW70_WITNESS_API_PORT', 'HAW70_WITNESS_JWKS_PORT']) {
+    assert.ok(code.witness.includes(name), `${name} must be read from the declared topology`);
+    assert.ok(yamlCode.includes(name), `${name} must be declared by the workflow`);
+  }
+});
+
+test('the generator cannot attempt an outbound update check inside the confinement', () => {
+  const materializer = strip(read('scripts/haw70-released-app-materializer.mjs'));
+  assert.match(materializer, /CHECKPOINT_DISABLE: '1'/,
+    'the CLI suppresses its version check only when it detects CI, and this env drops CI');
+  assert.match(materializer, /CI: 'true'/);
+  const env = materializer.indexOf("DOTENV_CONFIG_PATH: '/dev/null'");
+  const checkpoint = materializer.indexOf("CHECKPOINT_DISABLE: '1'");
+  assert.ok(env > 0 && checkpoint > env,
+    'the setting must be inside the closed generator environment, not elsewhere');
+});
+
+test('the probe is staged outside the tree it tests, bound to the reviewed bytes', () => {
+  // If traversal into the checkout is exactly what is denied, a probe READ
+  // from the checkout could not load either, and the step would report node's
+  // module error instead of the verdict it exists to produce.
+  assert.match(yamlCode, /sudo install -o haw70witness[\s\S]{0,160}?launch-boundary\.mjs/,
+    'the probe must be staged into the witness-owned scratch');
+  assert.match(yamlCode, /-m 0500/, 'the staged copy must not be writable by the witness');
+  assert.match(yamlCode, /the staged probe does not match the reviewed source/,
+    'the staged copy must be bound by hash to the source this commit carries');
+  assert.match(yamlCode, /"\$\{node_bin\}" "\$\{scratch\}\/launch-boundary\.mjs"/,
+    'the staged copy, not the in-tree path, is what runs');
+  // Staging only works because the probe needs nothing from node_modules.
+  const probe = read('scripts/haw70-witness-launch-boundary.mjs');
+  const specifiers = [...probe.matchAll(/(?:^import .*? from|await import\()\s*'([^']+)'/gm)]
+    .map((match) => match[1]);
+  assert.ok(specifiers.length >= 3, 'the probe should have imports to check');
+  for (const specifier of specifiers) {
+    assert.ok(specifier.startsWith('node:'),
+      `${specifier} is not a builtin, so the staged probe could not resolve it from /tmp`);
+  }
+});
+
+test('the measurement and the witness pin the same released identity', () => {
+  const literals = new Set(
+    [...yamlCode.matchAll(/HAWKVIEW_HAW70_RELEASED_COMMIT=([0-9a-f]{40})/g)].map((m) => m[1]));
+  assert.equal(literals.size, 1,
+    `the boundary and the witness must validate one released commit, found ${[...literals].join(', ')}`);
+  assert.equal((yamlCode.match(/HAWKVIEW_HAW70_RELEASED_COMMIT=[0-9a-f]{40}/g) ?? []).length, 2,
+    'both the measurement and the witness must pin it explicitly');
 });

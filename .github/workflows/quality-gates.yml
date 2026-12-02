@@ -553,17 +553,106 @@ jobs:
           echo "uid=${uid}" >> "$GITHUB_OUTPUT"
           echo "service_ip=${service_ip}" >> "$GITHUB_OUTPUT"
           echo 'enforced=1' >> "$GITHUB_OUTPUT"
-      - name: HAW-70 mixed-version witness, old and candidate on one schema
+      # Run 46931409864 died here with one line -- `Could not find
+      # 'src/tenants/...'` -- and that line is unactionable: node's test runner
+      # stats the path through a dirent cache that is `try { lstatSync(p) }
+      # catch { return null }`, so a missing path, an unsearchable ANCESTOR and
+      # a loader it never reached all print the same thing. This step measures
+      # the boundary instead, AS THE CONFINED UID, and names the fault.
+      - name: Measure the HAW-70 witness launch boundary and grant only what it names
+        id: haw70-boundary
         if: github.event_name == 'workflow_dispatch' && inputs.migration_profile != 'haw70-upgrade'
         shell: bash
+        working-directory: backend
         run: |
           set -euo pipefail
+          # The scratch is created HERE, and exported before anything can fail,
+          # so the teardown's invocation-scoped removal covers it even if this
+          # step is the one that breaks.
           scratch="$(mktemp -d /tmp/haw70-witness-XXXXXX)"
           echo "HAW70_SCRATCH=${scratch}" >> "$GITHUB_ENV"
           sudo chown haw70witness "${scratch}"
           sudo chmod 0700 "${scratch}"
           printf '[safe]\n\tdirectory = %s\n' "$GITHUB_WORKSPACE" \
             | sudo -u haw70witness tee "${scratch}/gitconfig" >/dev/null
+          node_bin="$(command -v node)"
+          suite=src/tenants/tenant-health-mixed-version.database-integration.test.ts
+          # THE PROBE CANNOT LIVE IN THE TREE IT IS TESTING. If traversal into
+          # the checkout is exactly what is denied, a probe read from the
+          # checkout could not be loaded either, and the step would report
+          # node's own module error instead of the verdict. So it is STAGED
+          # into the witness-owned scratch -- which is under /tmp and always
+          # reachable -- and BOUND to the reviewed bytes by hash, so the staged
+          # copy cannot drift from the source this commit carries. It imports
+          # node: builtins only, so it needs nothing from node_modules.
+          probe_source=scripts/haw70-witness-launch-boundary.mjs
+          probe_sha="$(sha256sum "${probe_source}" | cut -d' ' -f1)"
+          sudo install -o haw70witness -g "$(id -gn haw70witness)" -m 0500 \
+            "${probe_source}" "${scratch}/launch-boundary.mjs"
+          staged_sha="$(sudo sha256sum "${scratch}/launch-boundary.mjs" | cut -d' ' -f1)"
+          [ "${probe_sha}" = "${staged_sha}" ] \
+            || { echo 'the staged probe does not match the reviewed source'; exit 1; }
+          echo "probe staged from ${probe_source} sha256 ${probe_sha}"
+          # Modes and owners for the record, as the runner, which can traverse.
+          # Guarded: `namei` lives in util-linux-extra and is not guaranteed on
+          # this image, and an absent tool must not abort the measurement.
+          namei -mol "${PWD}/${suite}" || echo 'namei unavailable; relying on the probe'
+          probe() {
+            sudo -u haw70witness env -i \
+              PATH=/usr/bin:/bin \
+              HOME="${scratch}" \
+              GIT_CONFIG_GLOBAL="${scratch}/gitconfig" \
+              GIT_CONFIG_NOSYSTEM=1 \
+              GITHUB_WORKSPACE="$GITHUB_WORKSPACE" \
+              GITHUB_SHA="$GITHUB_SHA" \
+              HAWKVIEW_HAW70_RELEASED_COMMIT=8acedbf42fffa9e9933d454280a7567589c33507 \
+              TZ=UTC \
+              "${node_bin}" "${scratch}/launch-boundary.mjs"
+          }
+          granted=''
+          for round in 1 2 3 4; do
+            set +e
+            output="$(probe 2>&1)"
+            verdict=$?
+            set -e
+            printf '%s\n' "${output}"
+            [ "${verdict}" -eq 0 ] && break
+            # 11 is the traversal verdict, and ONLY that one is answerable by a
+            # grant. Every other code -- wrong directory, unreadable suite,
+            # missing dependency, git identity -- is a real defect and must not
+            # be papered over with a permission change.
+            if [ "${verdict}" -ne 11 ]; then
+              echo "launch boundary refused with verdict ${verdict}; not a traversal fault, so nothing is granted"
+              exit "${verdict}"
+            fi
+            if [ "${round}" -eq 4 ]; then
+              echo 'the traversal grant did not converge in three rounds'; exit 11
+            fi
+            # The SHALLOWEST denial, because access(2) resolves the whole path:
+            # a block high up denies everything beneath it, so granting the
+            # deepest would change nothing.
+            blocker="$(printf '%s\n' "${output}" | awk '$1=="search" && $2=="DENIED" {print $3; exit}')"
+            if [ -z "${blocker}" ]; then echo 'the probe reported a traversal fault without naming a component'; exit 11; fi
+            # SEARCH ONLY, FOR THIS ONE UID. No read bit, so the directory
+            # still cannot be listed; no chown, no recursion, and no `chmod o+x`
+            # fallback, which would widen traversal for every account on the
+            # runner. If setfacl is unavailable this fails closed.
+            command -v setfacl >/dev/null \
+              || { echo 'setfacl is unavailable, and widening with chmod is not an acceptable substitute'; exit 11; }
+            echo "granting search on ${blocker} to haw70witness only"
+            sudo setfacl -m 'u:haw70witness:--x' "${blocker}"
+            granted="${granted}${granted:+:}${blocker}"
+            sudo getfacl -p "${blocker}" 2>/dev/null | grep -F 'user:haw70witness' || true
+          done
+          echo "HAW70_WITNESS_ACL_GRANTS=${granted}" >> "$GITHUB_ENV"
+          if [ -n "${granted}" ]; then echo "traversal granted on: ${granted}"; else echo 'no permission change was needed'; fi
+      - name: HAW-70 mixed-version witness, old and candidate on one schema
+        if: github.event_name == 'workflow_dispatch' && inputs.migration_profile != 'haw70-upgrade'
+        shell: bash
+        working-directory: backend
+        run: |
+          set -euo pipefail
+          scratch="${HAW70_SCRATCH}"
           node_bin="$(command -v node)"
           # `env -i` creates nothing, so every value the guard and the driver
           # require is set EXPLICITLY -- including GITHUB_WORKSPACE, which the
@@ -595,8 +684,9 @@ jobs:
             HAWKVIEW_HAW70_EGRESS_ENFORCED='${{ steps.haw70-egress.outputs.enforced }}' \
             HAWKVIEW_HAW70_RELEASED_COMMIT=8acedbf42fffa9e9933d454280a7567589c33507 \
             TZ=UTC JITI_FS_CACHE=false TSX_DISABLE_CACHE=1 \
-            "${node_bin}" --import tsx --test --test-concurrency=1 \
-            src/tenants/tenant-health-mixed-version.database-integration.test.ts
+            /bin/sh -c "cd '${GITHUB_WORKSPACE}/backend' || exit 64; exec '${node_bin}' \
+              --import tsx --test --test-concurrency=1 \
+              src/tenants/tenant-health-mixed-version.database-integration.test.ts"
       - name: Release the HAW-70 witness confinement
         if: always() && github.event_name == 'workflow_dispatch' && inputs.migration_profile != 'haw70-upgrade'
         shell: bash
@@ -622,7 +712,27 @@ jobs:
               sudo "${command}" -F HAW70_WITNESS_OUT || status=1
               sudo "${command}" -X HAW70_WITNESS_OUT || status=1
             done
+            # REVOKE EXACTLY WHAT WAS GRANTED, WHILE THE ACCOUNT STILL EXISTS.
+            # After `userdel` the entry can no longer be removed by name, so a
+            # widening would outlive the uid it was granted to. Only the
+            # components the probe itself named are touched.
+            if [ -n "${HAW70_WITNESS_ACL_GRANTS:-}" ]; then
+              IFS=':' read -r -a granted <<< "${HAW70_WITNESS_ACL_GRANTS}"
+              for directory in "${granted[@]}"; do
+                [ -n "${directory}" ] || continue
+                sudo setfacl -x 'u:haw70witness' "${directory}" || status=1
+                if sudo getfacl -p "${directory}" 2>/dev/null | grep -qF 'user:haw70witness'; then
+                  echo "the traversal grant on ${directory} survived teardown"; status=1
+                fi
+              done
+            fi
             sudo userdel haw70witness || status=1
+          elif [ -n "${HAW70_WITNESS_ACL_GRANTS:-}" ]; then
+            # Grants were recorded but the account is already gone, so they can
+            # no longer be removed by name. Reported, not absorbed.
+            echo "traversal grants ${HAW70_WITNESS_ACL_GRANTS} cannot be revoked by name:"
+            echo 'the witness account no longer exists'
+            status=1
           fi
           # INVOCATION-SCOPED cleanup: this run's directory, not every match of
           # a glob that a concurrent job could also own.
