@@ -61,7 +61,13 @@ const witness = read('src/tenants/tenant-health-mixed-version.database-integrati
 const strip = (source) => source
   .replace(/\/\*[\s\S]*?\*\//g, '')
   .split('\n').filter((line) => !/^\s*(\/\/|\*)/.test(line)).join('\n');
-const code = { driver: strip(driver), witness: strip(witness) };
+const startupLifecycle = read('scripts/haw70-startup-lifecycle.mjs');
+const protocolClient = read('scripts/haw70-released-app-client.mjs');
+const lifecycleControls = read('scripts/haw70-startup-lifecycle.test.mjs');
+const code = {
+  driver: strip(driver), witness: strip(witness),
+  lifecycle: strip(startupLifecycle), client: strip(protocolClient),
+};
 
 /**
  * A COMMENT-STRIPPED VIEW OF THE WORKFLOW. The step below deliberately
@@ -167,20 +173,23 @@ test('the scheduled fixture is eligible and due', () => {
 });
 
 test('shutdown is one-shot, does not double-drain, and failure propagates', () => {
-  assert.match(code.driver, /if \(state\.closed\)/, 'close must be idempotent');
-  assert.match(code.driver, /state\.closeFailure/, 'the first failure must be preserved');
-  assert.match(code.driver, /HAW70_SHUTDOWN_INCOMPLETE/);
+  // The sequence moved into the lifecycle contract, which is where it is now
+  // also driven by executable controls rather than only read.
+  assert.match(code.lifecycle, /if \(closed\) \{/, 'close must be idempotent');
+  assert.match(code.lifecycle, /closeFailure = new Error/, 'the first failure must be preserved');
+  assert.match(code.lifecycle, /HAW70_SHUTDOWN_INCOMPLETE/);
+  assert.match(code.lifecycle, /if \(closeFailure !== null\) throw closeFailure/,
+    'a repeat call must re-throw the first failure, not retry its way to success');
   // app.close() already runs the module destroy hooks; calling them again is
   // not independent drain evidence.
-  const afterClose = code.driver.slice(code.driver.indexOf('nest close'));
-  assert.equal(/onModuleDestroy/.test(afterClose), false,
+  assert.equal(/onModuleDestroy/.test(code.driver), false,
     'the pool is drained once, by app.close()');
   // The child must not exit 0 after a failed shutdown.
   assert.match(code.driver, /process\.exit\(70\)/);
   // The parent must not swallow it either, and must await a real close.
-  assert.match(code.witness, /if \(failure\) throw failure/);
-  assert.match(code.witness, /once\('close'/);
-  assert.equal(/catch\(\(\) => undefined\)[\s\S]{0,40}this\.child\.stdin\.end/.test(code.witness), false,
+  assert.match(code.client, /if \(failure !== undefined\) throw failure/);
+  assert.match(code.client, /once\('close'/);
+  assert.equal(/catch\(\(\) => undefined\)[\s\S]{0,40}this\.#child\.stdin\.end/.test(code.client), false,
     'the parent must not suppress the shutdown error');
 });
 
@@ -212,22 +221,23 @@ test('endpoint responses are per endpoint, and an undeclared endpoint refuses by
 });
 
 test('owned before listen, close is shared, and confinement is retained through termination', () => {
-  const owned = code.driver.indexOf('state.app = app;');
+  const owned = code.driver.indexOf("adopt('nest-app'");
   const listen = code.driver.indexOf('app.listen(topology.apiPort');
   assert.ok(owned > 0 && listen > owned,
     'a listen failure must still leave the application owned and closable');
-  assert.match(code.driver, /if \(state\.closing\)/, 'concurrent shutdowns share one close');
-  // CORRECTED: observation must be RETAINED through termination. Restoring the
-  // transports after a failed or timed-out close would hand a possibly-live
-  // application its network back exactly when the boundary matters most.
-  assert.match(code.driver, /if \(problems\.length === 0\) \{\s*\n\s*await bounded\('observer restore'/,
+  assert.match(code.lifecycle, /if \(closingPromise !== null\)/, 'concurrent shutdowns share one close');
+  // Observation must be RETAINED through termination. Restoring the transports
+  // after a failed or timed-out close would hand a possibly-live application
+  // its network back exactly when the boundary matters most.
+  assert.match(code.lifecycle,
+    /if \(problems\.length === 0\) \{\s*\n\s*const problem = await bounded\('observer restore'/,
     'the observer is restored ONLY after a clean close');
-  assert.match(code.driver, /observerRestored: problems\.length === 0/,
+  assert.match(code.lifecycle, /observerRestored: restoreObserved === true/,
     'and the response must say whether it was actually restored');
   // Asserted against the RAW source, because the rationale lives in a comment
   // and the stripped view deliberately drops comments.
-  assert.match(driver, /RETAINED THROUGH TERMINATION/);
-  assert.equal(/await bounded\('observer restore'[\s\S]{0,40}\n\s*finish\(\)/.test(code.driver), false,
+  assert.match(startupLifecycle, /RESTORED LAST, AND ONLY ON A PROVED DRAIN/);
+  assert.equal(/await bounded\('observer restore'[\s\S]{0,40}\n\s*finish\(\)/.test(code.lifecycle), false,
     'the restore must not be unconditional');
 });
 
@@ -326,13 +336,14 @@ test('declared endpoints are proven by a round trip, not a connect', () => {
 test('the child exit is latched from spawn and the reap is bounded', () => {
   // Attaching a close listener inside stop() misses a child that already
   // exited, and one that closes during the awaited shutdown.
-  assert.match(code.witness, /child\.once\('close'/);
-  assert.match(code.witness, /child\.once\('error'/);
-  assert.match(code.witness, /application\.exit = \{/, 'the outcome is recorded whenever it happens');
-  assert.match(code.witness, /if \(!this\.exit\)/, 'a closed child is not asked to shut down');
-  assert.match(code.witness, /kill\('SIGTERM'\)[\s\S]{0,200}kill\('SIGKILL'\)/,
+  assert.match(code.client, /child\.once\('close'/);
+  assert.match(code.client, /child\.once\('error'/);
+  assert.match(code.client, /this\.exit = this\.#exitRecord\(/,
+    'the outcome is recorded whenever it happens');
+  assert.match(code.client, /if \(this\.exit === undefined\)/, 'a closed child is not asked to shut down');
+  assert.match(code.client, /kill\('SIGTERM'\)[\s\S]{0,200}kill\('SIGKILL'\)/,
     'terminate, then kill, then wait for the actual close');
-  assert.match(code.witness, /never closed within its bound/);
+  assert.match(code.client, /never closed within its bound/);
 });
 
 test('the causal controls do not depend on an external route or a name cache', () => {
@@ -353,9 +364,9 @@ test('the causal controls do not depend on an external route or a name cache', (
 });
 
 test('a command to a dead child is refused, not left to time out', () => {
-  assert.match(code.witness, /has already closed/);
-  assert.match(code.witness, /input is closed, so \$\{op\} cannot be sent/);
-  assert.match(code.witness, /if \(this\.spawnError\) return Promise\.reject/);
+  assert.match(code.client, /has already closed/);
+  assert.match(code.client, /input is closed, so \$\{op\} cannot be sent/);
+  assert.match(code.client, /if \(this\.spawnError !== undefined\) return Promise\.reject/);
 });
 
 test('every SQL table the witness names exists in the checked-in schema', () => {
@@ -690,24 +701,32 @@ test('a superseded authority singleton is its own reported outcome', () => {
 });
 
 test('child startup is inside the region that guarantees fixture cleanup', () => {
-  const declare = code.witness.indexOf('let old: ReleasedApplication | undefined');
+  const declare = code.witness.indexOf('let old: Haw70ReleasedAppClient | undefined');
   const open = code.witness.indexOf('try {', declare);
-  const start = code.witness.indexOf('old = await ReleasedApplication.start(');
+  const start = code.witness.indexOf('old = await Haw70ReleasedAppClient.start(');
   assert.ok(declare > 0, 'the handle must exist before the guarded region');
   assert.ok(open > declare && start > open,
     'startup must happen inside the try, so a throw still reaches f.end()');
-  assert.equal(code.witness.includes('const old = await ReleasedApplication.start('), false,
+  assert.equal(code.witness.includes('const old = await Haw70ReleasedAppClient.start('), false,
     'startup must not sit between the fixture acquisition and the try');
-  assert.match(code.witness, /if \(old !== undefined\) \{\s*\n\s*try \{\s*\n\s*await old\.stop\(\)/,
+  assert.match(code.witness,
+    /if \(old !== undefined\) \{\s*\n\s*try \{\s*\n\s*const drain = await old\.stop\(\)/,
     'the finally must stop a child that was started and skip one that never was');
+  // AND THE EVIDENCE COMES FIRST. Emitting it after the close would lose the
+  // liveness and the last phase of the child whose silence is being explained,
+  // which is what made run 46969192306 undiagnosable.
+  const evidenceAt = code.witness.indexOf('const evidence = old.evidence()');
+  const stopAt = code.witness.indexOf('await old.stop()');
+  assert.ok(evidenceAt > 0, 'the finally must read the client evidence');
+  assert.ok(evidenceAt < stopAt, 'the evidence must be emitted before anything is closed');
   const fin = code.witness.indexOf('await f.end()', start);
   assert.ok(fin > start, 'the fixture must still be released after the child is stopped');
 });
 
 test('a failure after the spawn kills the child it created', () => {
-  const spawn = code.witness.indexOf('const application = new ReleasedApplication(child)');
-  const kill = code.witness.indexOf("child.kill('SIGKILL')", spawn);
-  const ret = code.witness.indexOf('return application', spawn);
+  const spawn = code.client.indexOf('const application = new Haw70ReleasedAppClient(child');
+  const kill = code.client.indexOf("child.kill('SIGKILL')", spawn);
+  const ret = code.client.indexOf('return application', spawn);
   assert.ok(spawn > 0 && kill > spawn && kill < ret,
     'a throw during listener attachment must not leave a confined process with no handle');
 });
@@ -797,4 +816,226 @@ test('the production image build can resolve everything the witness imports', ()
   ], 'the runtime image must keep taking exactly the three scripts it executes');
   assert.equal(/^COPY\s+scripts\s/m.test(runtime), false,
     'the whole scripts directory must not be shipped in the runtime image');
+});
+
+// ===========================================================================
+// THE STARTUP/SHUTDOWN OWNERSHIP CONTRACT.
+//
+// Run 46969192306 measured the failure these bind. `ready` timed out, the
+// parent called `stop()`, and that shutdown SUCCEEDED -- it found nothing
+// registered on the driver's state object, answered `drained: true`, restored
+// the transport observer and exited 0, while `construct()` was still suspended
+// inside the child. These are source bindings; the executable controls in
+// `haw70-startup-lifecycle.test.mjs` drive the same code.
+// ===========================================================================
+
+test('every startup acquisition goes through one funnel, and nothing else can own', () => {
+  // The two closable resources are adopted, and the listener is sealed.
+  assert.match(code.driver, /adopt\('jwks-server',/);
+  assert.match(code.driver, /adopt\('nest-app',/);
+  assert.match(code.driver, /undoIfClosing\('http-listener',/);
+  // `adopt` either registers or hands the resource back to its acquirer to
+  // close. There is no third branch and no way round it.
+  assert.match(code.lifecycle, /const adopt = \(kind, resource, closer\) => \{[\s\S]{0,400}?undoIfClosing\(kind, \(\) => closer\(resource\)\)[\s\S]{0,200}?owned\.push/,
+    'adopt must consult the late path before it can register anything');
+  assert.match(code.lifecycle, /was undone by its acquirer, not adopted/);
+  // And the driver must not close either resource behind the registry's back.
+  const closers = code.driver.match(/\.close\(/g) ?? [];
+  assert.ok(closers.length > 0);
+  for (const stray of [/state\.app\.close\(/, /state\.identity\?\.jwksServer\.close\(/]) {
+    assert.equal(stray.test(code.driver), false,
+      'the driver must not close an owned resource outside its registered closer');
+  }
+});
+
+test('shutdown joins the startup before it closes or restores anything', () => {
+  const join_ = code.lifecycle.indexOf('const joined = await joinInflight(bounds.join)');
+  const closeLoop = code.lifecycle.indexOf('for (const entry of [...owned].reverse())');
+  const restore = code.lifecycle.indexOf("await bounded('observer restore'");
+  assert.ok(join_ > 0, 'the shutdown must join the in-flight startup');
+  assert.ok(join_ < closeLoop, 'the join must precede the closes');
+  assert.ok(closeLoop < restore, 'the restore must follow every close');
+  assert.match(code.lifecycle, /startup not joined/,
+    'an unjoined startup must be named as a problem');
+  // REVERSE ALLOCATION ORDER, so a listener is released before its application.
+  assert.match(code.lifecycle, /\[\.\.\.owned\]\.reverse\(\)/);
+  // A drain that cannot be proved must FAIL rather than answer drained.
+  assert.match(code.lifecycle, /if \(problems\.length > 0\) \{[\s\S]{0,200}?throw closeFailure/);
+  assert.equal(/drained: true[\s\S]{0,80}joinedStartup: joined\.joined/.test(code.lifecycle), false,
+    'drained must never be reported alongside an unproved join');
+});
+
+test('a fired bound reports but does not cancel, so the work stays tracked', () => {
+  // Nothing cancels a promise. Every phase and the startup itself are tracked,
+  // and the join awaits those tracked promises rather than the raced ones.
+  assert.match(code.lifecycle, /track\(name, work\)/);
+  assert.match(code.lifecycle, /track\('startup', work\)/);
+  assert.match(code.lifecycle, /Promise\.allSettled\(pending\.map\(\(entry\) => entry\.promise\)\)/);
+  assert.match(startupLifecycle, /JOIN, never race-and-forget/);
+  // A phase whose bound fired must stop any LATER phase from acquiring more.
+  assert.match(code.lifecycle, /if \(exceeded && abandonedReason === null\) abandonedReason = `phase-exceeded:\$\{name\}`/);
+  assert.match(code.lifecycle, /const assertAcquirable = \(phase\) => \{[\s\S]{0,400}?abandonedReason !== null/);
+});
+
+test('ready is answered only by a listening application with its providers', () => {
+  const listen = code.driver.indexOf("lifecycle.phase('listen'");
+  const providers = code.driver.indexOf("lifecycle.phase('providers'");
+  const refuse = code.driver.indexOf('ready refused:');
+  const answer = code.driver.indexOf('listening: true');
+  assert.ok(listen > 0 && providers > listen, 'providers are acquired after the listen');
+  assert.ok(refuse > providers && answer > refuse,
+    'the truthful-ready check must sit between the last phase and the answer');
+  assert.match(code.driver, /providersAcquired: \['prisma', 'sync'\]/);
+  // And the parent checks it rather than trusting the label.
+  assert.match(code.witness, /assert\.equal\(ready\.listening, true/);
+  assert.match(code.witness, /assert\.deepEqual\(ready\.providersAcquired, \['prisma', 'sync'\]\)/);
+  // A startup that finishes DURING a shutdown must not be reported as ready.
+  assert.match(code.lifecycle, /reason: 'late-ready'/);
+  assert.match(code.lifecycle, /startup completed after shutdown began, so ready is not reported/);
+});
+
+test('the marker vocabulary is fixed, and the parent refuses anything outside it', () => {
+  // Fixed names, integers and milliseconds. Nothing else can be emitted, so no
+  // caller can route a token or a fixture row into a progress marker.
+  assert.match(code.lifecycle, /export const HAW70_STARTUP_PHASES = Object\.freeze\(\[/);
+  assert.match(code.lifecycle, /export const HAW70_LIFECYCLE_EVENTS = Object\.freeze\(\[/);
+  assert.match(code.lifecycle, /if \(!HAW70_LIFECYCLE_EVENTS\.includes\(event\)\) throw new Error/);
+  assert.match(code.lifecycle, /if \(!PHASE_SET\.has\(name\)\) throw new Error\(`unknown startup phase/);
+  assert.match(code.lifecycle, /if \(!RESOURCE_SET\.has\(kind\)\) throw new Error\(`unknown resource kind/);
+  // The parent validates every field and drops the message otherwise.
+  assert.match(code.client, /export function readHaw70Marker\(message\)/);
+  assert.match(code.client, /if \(!EVENTS\.has\(message\.event\)\) return null/);
+  assert.match(code.client, /if \(!PHASES\.has\(message\.phase\)\) return null/);
+  assert.match(code.client, /if \(!KINDS\.has\(message\.kind\)\) return null/);
+  assert.match(code.client, /if \(!Number\.isFinite\(message\[field\]\)\) return null/);
+  // The driver's emitter spreads a lifecycle event and adds nothing of its own.
+  assert.match(code.driver,
+    /emit: \(event\) => out\(\{ haw70: 'lifecycle', request: markerRequest, \.\.\.event \}\)/);
+});
+
+test('every byte of child output leaves through the instance redaction', () => {
+  // A secret handed to the client is scrubbed by IDENTITY, because no pattern
+  // can recognise an arbitrary opaque string as sensitive.
+  assert.match(code.client, /text = text\.split\(secret\)\.join\('\[redacted-known-secret\]'\)/);
+  assert.match(code.client,
+    /new Haw70ReleasedAppClient\(child, now, \[schedulerSecret, \.\.\.secrets\]\)/);
+  // Nothing inside the class may call the bare function: the scrub list would
+  // not be applied.
+  const body = code.client.slice(code.client.indexOf('export class Haw70ReleasedAppClient'));
+  const bare = body.match(/(?<!function )\bredactHaw70Text\(/g) ?? [];
+  assert.equal(bare.length, 1, 'only #redact may call the module-level redaction');
+  for (const field of ['stderrTail: this.#redact', 'const redacted = this.#redact']) {
+    assert.ok(body.includes(field), `${field} must go through the instance redaction`);
+  }
+  // Bearer must be matched BEFORE the keyword rule, or the token survives.
+  const bearer = code.client.search(/\[\/\\bBearer/);
+  const keyword = code.client.search(/authorization\|bearer\|password/);
+  assert.ok(bearer > 0 && bearer < keyword,
+    'the keyword rule consumes the separator and leaves the token behind');
+});
+
+test('the parent bounds are unchanged, and the child bounds fit inside them', () => {
+  // NO TIMEOUT INFLATION. A longer parent bound would hide the stall instead of
+  // localising it, so the child was tightened and the parent was not touched.
+  assert.match(code.lifecycle, /readyTimeoutMs: 120_000/);
+  assert.match(code.lifecycle, /shutdownTimeoutMs: 60_000/);
+  assert.match(code.lifecycle, /export const HAW70_DEFAULT_BOUNDS = Object\.freeze\(\{/);
+  // The arithmetic is checked, not remembered, and it is checked AT LOAD.
+  assert.match(code.lifecycle, /export function haw70ShutdownWorstCaseMs/);
+  assert.match(code.lifecycle, /export function assertHaw70BoundsFitParent/);
+  assert.match(code.driver, /assertHaw70BoundsFitParent\(HAW70_PARENT_BOUNDS\);/);
+  const bounds = startupLifecycle.match(/startup: (\d+_?\d*),/);
+  assert.ok(bounds, 'the startup bound must be declared');
+  assert.ok(Number(bounds[1].replace(/_/g, '')) < 120_000,
+    'the child must fail before the parent reports an anonymous timeout');
+});
+
+test('the command protocol stays concurrent, so a held transaction stays parked', () => {
+  // DELIBERATELY NOT SERIALIZED. A parked transaction must remain parked while
+  // the parent issues further commands; a protocol-wide mutex would deadlock
+  // the overlap scenario this witness exists to observe.
+  assert.match(driver, /Deliberately concurrent/);
+  assert.match(code.driver,
+    /Promise\.resolve\(\)\s*\n?\s*\.then\(\(\) => handler\(command\)\)/,
+    'each command must be dispatched without waiting for the previous one');
+  assert.equal(/await (?:queue|mutex|inFlight|previous)/.test(code.driver), false,
+    'the dispatcher must not serialize the protocol');
+  assert.match(startupLifecycle, /WHAT IS DELIBERATELY NOT SERIALIZED/);
+  // The hold's own park-and-wait is untouched.
+  assert.match(code.driver, /await hold\.promise;/);
+  assert.match(code.driver, /hold\.announceParked\(\);/);
+});
+
+test('the timeout rejection carries the phase, liveness, write outcome and tails', () => {
+  // THE OLD REJECTION WAS THE OP NAME AND THE BOUND, AND NOTHING ELSE.
+  const timeout = code.client.indexOf('did not answer ${op} within ${timeoutMs} ms');
+  assert.ok(timeout > 0);
+  // The timeout settles through the one funnel, and the funnel renders the
+  // same evidence as every other failure.
+  assert.match(code.client, /setTimeout\(\(\) => this\.#rejectPending\(id,\s*`released application did not answer/,
+    'the timeout must settle through the one funnel');
+  assert.match(code.client, /waiter\.reject\(this\.#failure\(headline, waiter\.op, waiter\.sentAt\)\)/,
+    'the funnel must render the same evidence as every other failure');
+  for (const field of ['last phase marker:', 'child: pid', 'command writes:',
+    'non-protocol stdout (redacted):', 'stderr (redacted tail):']) {
+    assert.ok(code.client.includes(field), `the failure rendering omits ${field}`);
+  }
+  assert.match(code.client, /error\.evidence = evidence/, 'the evidence must be machine-readable too');
+  // Non-protocol output is retained rather than dropped by a bare catch.
+  assert.match(code.client, /this\.#counts\.unparsable \+= 1/);
+  assert.match(code.client, /this\.#counts\.unmatched \+= 1/);
+  assert.equal(/catch \{ return \}/.test(code.client), false,
+    'a line the protocol did not expect is exactly what a stall looks like');
+  // The command write's own outcome is a different fact from a silent child,
+  // and backpressure is a different fact from a failed write.
+  assert.match(code.client, /const flowing = this\.#child\.stdin\.write\(/);
+  assert.match(code.client, /flowing === false \? 'backpressure' : 'buffered'/);
+  // THE PROTOCOL BOUNDARY. The envelope is validated before any field is read,
+  // a refusal leaves through redaction, and one funnel settles each command.
+  const envelopeAt = code.client.indexOf('const envelope = readHaw70Envelope(message)');
+  assert.ok(envelopeAt > 0 && envelopeAt < code.client.indexOf('this.#pending.get(envelope.id)'),
+    'the envelope must be validated before the pending lookup');
+  assert.equal(/message\.id/.test(code.client.slice(code.client.indexOf('#receive(line)'))), false,
+    'no field of an unvalidated message may be read');
+  assert.equal(/new Error\(String\(message\.error\)\)/.test(code.client), false,
+    'raw child error text must not become a rejection');
+  assert.match(code.client, /refused \$\{waiter\.op\}: \$\{this\.#redact\(envelope\.error, 240\)\}/);
+  assert.match(code.client, /child\.stdin\.on\('error'/, 'an unlistened stream error crashes the parent');
+  assert.equal((code.client.match(/waiter\.reject\(/g) ?? []).length, 1,
+    'every rejection must go through the one funnel');
+});
+
+test('the executed startup controls are present and drive the real modules', () => {
+  // A source contract cannot observe a race. These bind the existence of the
+  // controls that do, and that they import the production modules rather than
+  // a replica of them.
+  assert.match(lifecycleControls, /from '\.\/haw70-startup-lifecycle\.mjs'/);
+  assert.match(lifecycleControls, /from '\.\/haw70-released-app-client\.mjs'/);
+  assert.equal(/class Haw70ReleasedAppClient/.test(lifecycleControls), false,
+    'the controls must not re-implement the client they are meant to exercise');
+  for (const control of [
+    'a startup still running cannot be called drained, and the observer is retained',
+    'a startup that settles inside the join bound is joined, then closed, then restored',
+    'a phase that outruns its bound names itself, and no later phase may acquire',
+    'the whole-startup bound names the phase that was running when it fired',
+    'an acquisition after a completed shutdown is closed on the spot and refused',
+    'two concurrent shutdowns run the sequence once; the repeat says so',
+    'a close that fails is preserved and re-thrown on every later call',
+    'a parked hold is released before the join, and still reported as a problem',
+    'the ready timeout carries the phase, the liveness, the write and the tails',
+    'unparsable and unmatched child output is counted and retained, never dropped',
+    'the secret the client is given never reaches its evidence',
+    'a null, primitive, array or malformed envelope is stray output and settles nothing',
+    'a refusal is redacted and bounded, including the secrets the client was given',
+    'a write that throws settles its command at once, exactly once',
+    'an errored write callback settles its command once, whichever event wins the race',
+    'backpressure is not a failure: the command stays queued and is answered',
+    'the input stream error event is recorded, never thrown',
+  ]) {
+    assert.ok(lifecycleControls.includes(`test('${control}'`), `the control ${control} is missing`);
+  }
+  // And at least one negative control, so the assertions above are known to be
+  // able to fail.
+  assert.ok(lifecycleControls.includes("test('NEGATIVE CONTROL"),
+    'a suite with no negative control cannot show that it discriminates');
 });

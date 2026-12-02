@@ -52,7 +52,7 @@
  */
 
 import { constants } from 'node:fs'
-import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 
 /** One verdict per fault class, so the caller is never left guessing. */
 export const VERDICTS = Object.freeze({
@@ -113,7 +113,13 @@ export function importSpecifiers(source) {
   const out = []
   const push = (specifier) => { if (specifier && !out.includes(specifier)) out.push(specifier) }
   const patterns = [
-    /(?:^|[\n;])\s*(?:import|export)\b[^\n]*?\bfrom\s*'([^']+)'/g,
+    // THE CLAUSE MAY SPAN LINES. With `[^\n]*?` here, the multi-line
+    // `import {\n  A, B,\n} from './x.mjs'` form was missed entirely, and the
+    // module only showed up through the fail-closed `unaccountedLiterals` path
+    // -- reachable, but reported as something the derivation could not account
+    // for. Quotes and semicolons are still excluded, so the span cannot run
+    // away past the end of one import clause.
+    /(?:^|[\n;])\s*(?:import|export)\b[^'";]*?\bfrom\s*'([^']+)'/g,
     /(?:^|[\n;])\s*import\s*'([^']+)'/g,
     /\bimport\s*\(\s*'([^']+)'\s*\)/g,
   ]
@@ -158,6 +164,90 @@ export function unaccountedLiterals(source, claimed) {
     const basename = literal.split('/').pop()
     if (basenames.has(basename) || out.includes(literal)) continue
     out.push(literal)
+  }
+  return out
+}
+
+/**
+ * Paths a script builds from its OWN directory, as `join(import.meta.dirname,
+ * '<name>')`. This is how the dynamic imports in the driver and the spawn in
+ * the protocol client are written, and `importSpecifiers` cannot see them
+ * because the specifier is a call, not a literal.
+ */
+export function dirnameJoinedPaths(source, directory) {
+  const out = []
+  const pattern = /join\(\s*import\.meta\.dirname\s*,\s*((?:'[^']+'\s*,\s*)*'[^']+')\s*\)/g
+  let match
+  while ((match = pattern.exec(source)) !== null) {
+    const segments = [...match[1].matchAll(/'([^']+)'/g)].map((segment) => segment[1])
+    if (segments.length === 0) continue
+    const path = join(directory, ...segments)
+    if (!out.includes(path)) out.push(path)
+  }
+  return out
+}
+
+/**
+ * THE SPAWNED CHILD'S OWN CLOSURE, derived from its bytes.
+ *
+ * WHY THIS WAS ADDED. The derivation above reads the SUITE's source, so it
+ * proved the driver file itself was readable and stopped there. The driver then
+ * imports four sibling scripts and the `jose` package before it can answer
+ * `ready` -- none of which the measurement had ever looked at. That is the same
+ * contract-versus-real-boundary gap as the invented `client.js`, one level
+ * further out: a reachability verdict that does not cover what the child
+ * actually loads.
+ *
+ * DELIBERATELY BOUNDED. Only files under `backend/scripts` are walked, and only
+ * what their own bytes name is followed -- relative specifiers, directory-
+ * joined literals and bare packages. The released application's own modules are
+ * NOT walked: they live under a materialized root that does not exist yet when
+ * this measurement runs, and inventing paths for them is what the previous
+ * version of this file got wrong.
+ */
+export function scriptClosureDependencies(startPaths, repositoryRoot, fs) {
+  const scripts = join(repositoryRoot, 'backend', 'scripts')
+  const modules = join(repositoryRoot, 'backend', 'node_modules')
+  const out = []
+  const visited = new Set()
+  const queue = [...startPaths]
+  while (queue.length > 0) {
+    const path = queue.shift()
+    if (visited.has(path)) continue
+    visited.add(path)
+    if (!path.startsWith(`${scripts}${sep}`)) continue
+    let source = null
+    try { source = fs.readFileSync(path, 'utf8') } catch {
+      out.push({ label: `unreadable closure script ${basename(path)}`, path, access: 'r' })
+      continue
+    }
+    const directory = dirname(path)
+    const claimed = []
+    for (const specifier of importSpecifiers(source)) {
+      if (specifier.startsWith('node:')) continue
+      if (specifier.startsWith('.') || isAbsolute(specifier)) {
+        const candidates = moduleCandidates(resolve(directory, specifier))
+        const found = candidates.find((candidate) => fs.existsSync(candidate))
+        claimed.push(...candidates)
+        const target = found ?? candidates[0]
+        out.push({ label: `closure ${basename(path)} -> ${specifier}`,
+          path: target, access: 'r', candidates })
+        queue.push(target)
+        continue
+      }
+      const name = packageOf(specifier)
+      out.push({ label: `closure package ${name}`,
+        path: join(modules, ...name.split('/'), 'package.json'), access: 'r' })
+    }
+    for (const joined of dirnameJoinedPaths(source, directory)) {
+      claimed.push(joined)
+      out.push({ label: `closure ${basename(path)} -> ${basename(joined)}`, path: joined, access: 'r' })
+      queue.push(joined)
+    }
+    for (const literal of unaccountedLiterals(source, claimed)) {
+      out.push({ label: `unaccounted closure literal in ${basename(path)}: ${literal}`,
+        path: resolve(directory, literal), access: 'r', unaccounted: true })
+    }
   }
   return out
 }
@@ -270,6 +360,20 @@ export function launchDependencies(input) {
     // rather than guessed at from a layout this file invented.
     out.push({ label: `unaccounted script literal ${literal}`,
       path: resolve(suiteDir, literal), access: 'r', unaccounted: true })
+  }
+
+  // THE SPAWNED CHILD'S CLOSURE, from the scripts the suite actually reaches.
+  // The suite no longer spawns the driver itself: it constructs the protocol
+  // client, and the client names the driver from its own directory. So the
+  // walk starts at every script this suite imports and follows their bytes.
+  const scriptsDirectory = join(backend, 'scripts')
+  const closureStarts = out
+    .filter((dependency) => typeof dependency.path === 'string'
+      && dependency.path.startsWith(`${scriptsDirectory}${sep}`)
+      && dependency.path.endsWith('.mjs'))
+    .map((dependency) => dependency.path)
+  for (const dependency of scriptClosureDependencies(closureStarts, repositoryRoot, fs)) {
+    out.push(dependency)
   }
 
   for (const dependency of gitStoreDependencies(repositoryRoot, fs)) out.push(dependency)

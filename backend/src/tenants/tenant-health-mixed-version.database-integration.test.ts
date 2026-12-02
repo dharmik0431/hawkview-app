@@ -1,7 +1,5 @@
 import assert from 'node:assert/strict'
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { createInterface } from 'node:readline'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
 import pg from 'pg'
@@ -10,6 +8,7 @@ import { PrismaClient } from '../generated/prisma/client.js'
 import { publishManagedAuthority } from '../microsoft/managed-connector-authority.js'
 import { assertDisposableTestDatabase } from '../prisma/native-alert-test-database.js'
 import { materializeHaw70ReleasedApp } from '../../scripts/haw70-released-app-materializer.mjs'
+import { Haw70ReleasedAppClient } from '../../scripts/haw70-released-app-client.mjs'
 
 /**
  * OLD AND NEW APPLICATIONS, ONE MIGRATED SCHEMA.
@@ -48,137 +47,16 @@ const ENTRY_POINTS = [
   'backend/src/tenants/tenants.module.ts',
 ]
 
-/** How the released application ended, however it ended. */
-type ReleasedExit = { code: number | null; signal: string | null; stderr: string }
-
-/** One line-protocol conversation with the released application. */
-class ReleasedApplication {
-  private readonly pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void }>()
-  private next = 1
-  /** Recorded whenever the child ends, however it ends. */
-  exit: ReleasedExit | undefined
-  spawnError: Error | undefined
-  exitLatch: (() => void) | undefined
-  private constructor(private readonly child: ChildProcessWithoutNullStreams) {}
-
-  static async start(appRoot: string, receiptPath: string, schedulerSecret: string) {
-    const child = spawn(process.execPath,
-      ['--import', 'tsx', join(repositoryRoot, 'backend', 'scripts', 'haw70-released-app-driver.mjs'),
-        '--app-root', appRoot, '--receipt', receiptPath],
-      { cwd: appRoot, stdio: ['pipe', 'pipe', 'pipe'],
-        env: { ...process.env, SCHEDULER_SHARED_SECRET: schedulerSecret } }) as ChildProcessWithoutNullStreams
-    const application = new ReleasedApplication(child)
-    // ANY THROW AFTER THE SPAWN KILLS THE CHILD IT CREATED. Otherwise a
-    // failure here leaves a confined process alive with no handle on it, and
-    // the teardown would report it as a survivor with nothing able to stop it.
-    try {
-      createInterface({ input: child.stdout }).on('line', (line) => application.receive(line))
-      const stderr: string[] = []
-      child.stderr.on('data', (chunk) => { stderr.push(String(chunk)) })
-      // THE EXIT IS LATCHED FROM SPAWN. Attaching a close listener inside stop()
-      // misses a child that had already exited, and a child that closes DURING
-      // the awaited shutdown. The outcome is recorded whenever it happens and
-      // stop() consumes the latch rather than racing it. Nothing here claims an
-      // ordering between the synchronous stdin.end() and listener setup, because
-      // the latch is already in place before either.
-      child.once('close', (code, signal) => {
-        application.exit = { code, signal, stderr: stderr.join('').slice(-1200) }
-        application.exitLatch?.()
-        for (const waiter of application.pending.values()) {
-          waiter.reject(new Error(`released application closed ${code}/${signal}: ${
-            stderr.join('').slice(-900)}`))
-        }
-        application.pending.clear()
-      })
-      child.once('error', (error) => {
-        application.spawnError = error
-        application.exitLatch?.()
-      })
-    } catch (error) {
-      child.kill('SIGKILL')
-      throw error
-    }
-    return application
-  }
-
-  private receive(line: string) {
-    let message: { id?: number; ok?: boolean; result?: unknown; error?: string }
-    try { message = JSON.parse(line) } catch { return }
-    const waiter = typeof message.id === 'number' ? this.pending.get(message.id) : undefined
-    if (!waiter) return
-    this.pending.delete(message.id as number)
-    if (message.ok) waiter.resolve(message.result)
-    else waiter.reject(new Error(String(message.error)))
-  }
-
-  /**
-   * Bounded, and REFUSED OUTRIGHT once the child is gone. A command written to
-   * a closed stdin would otherwise sit until its timeout and report a hang,
-   * when the real cause -- the child already ended, with its own status and
-   * stderr -- is already known.
-   */
-  send(op: string, payload: Record<string, unknown> = {}, timeoutMs = 120_000): Promise<any> {
-    if (this.spawnError) return Promise.reject(this.spawnError)
-    if (this.exit) {
-      return Promise.reject(new Error(`the released application has already closed ${
-        this.exit.code}/${this.exit.signal}, so ${op} cannot be answered: ${this.exit.stderr}`))
-    }
-    if (this.child.stdin.destroyed || this.child.stdin.writableEnded) {
-      return Promise.reject(new Error(`the released application's input is closed, so ${op} cannot be sent`))
-    }
-    const id = this.next++
-    const promise = new Promise<any>((resolveValue, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id)
-        reject(new Error(`released application did not answer ${op} within ${timeoutMs} ms`))
-      }, timeoutMs)
-      this.pending.set(id, {
-        resolve: (value) => { clearTimeout(timer); resolveValue(value) },
-        reject: (error) => { clearTimeout(timer); reject(error) },
-      })
-    })
-    this.child.stdin.write(`${JSON.stringify({ id, op, ...payload })}\n`)
-    return promise
-  }
-
-  /**
-   * Bounded close that PROPAGATES failure. Suppressing the child's shutdown
-   * error and resolving straight after SIGKILL turned an incomplete drain into
-   * a pass, and a kill signal is not observed drain.
-   */
-  async stop() {
-    if (this.spawnError) throw this.spawnError
-    let failure: Error | undefined
-    // A child that has already closed cannot answer, and asking is not a
-    // failure of the drain.
-    if (!this.exit) {
-      try {
-        await this.send('shutdown', {}, 60_000)
-      } catch (error) {
-        failure = error instanceof Error ? error : new Error(String(error))
-      }
-    }
-    const ended: ReleasedExit | undefined = this.exit
-      ?? await new Promise<ReleasedExit | undefined>((resolveExit) => {
-      if (this.exit) { resolveExit(this.exit); return }
-      this.child.stdin.end()
-      // BOUNDED REAP: terminate, then kill, then wait for the ACTUAL close
-      // rather than resolving on having sent a signal.
-      const term = setTimeout(() => this.child.kill('SIGTERM'), 20_000)
-      const kill = setTimeout(() => this.child.kill('SIGKILL'), 40_000)
-      const give = setTimeout(() => resolveExit(this.exit), 60_000)
-      this.exitLatch = () => { clearTimeout(term); clearTimeout(kill); clearTimeout(give)
-        resolveExit(this.exit) }
-    })
-    if (this.spawnError) throw this.spawnError
-    if (failure) throw failure
-    assert.ok(ended, 'the released application never closed within its bound')
-    assert.equal(ended.code, 0,
-      `the released application closed ${ended.code}/${ended.signal} rather than draining cleanly: ${
-        ended.stderr}`)
-    return ended
-  }
-}
+/**
+ * THE PROTOCOL CLIENT IS NOT DEFINED HERE ANY MORE.
+ *
+ * It used to be, and that is part of why run 46969192306 could say nothing
+ * about a two-minute silence: the only code that held the child's stderr, its
+ * stray stdout and its liveness lived inside this `.test.ts` file, where no
+ * test could drive it. It is now `haw70-released-app-client.mjs`, exercised
+ * directly by `haw70-startup-lifecycle.test.mjs` with a fake child over real
+ * streams, and every failure it raises carries bounded redacted evidence.
+ */
 
 /**
  * ACTUAL requests, against the topology the driver reports, through the real
@@ -439,11 +317,24 @@ test('HAW-70 mixed-version: the released application and the candidate share one
     // its two PostgreSQL clients behind. The handle is declared first so the
     // finally can stop a child that WAS started, and `f.end()` now runs
     // whether or not the application ever came up.
-    let old: ReleasedApplication | undefined
+    let old: Haw70ReleasedAppClient | undefined
     try {
-      old = await ReleasedApplication.start(materialization.appRoot,
-        join(materialization.outputRoot, 'receipt.json'), schedulerSecret)
+      old = await Haw70ReleasedAppClient.start({
+        appRoot: materialization.appRoot,
+        receiptPath: join(materialization.outputRoot, 'receipt.json'),
+        schedulerSecret,
+      })
       const ready = await old.send('ready')
+      // TRUTHFUL READY IS CHECKED, NOT ASSUMED. `listening` and the acquired
+      // providers are facts the driver can only report after its listen and
+      // provider phases completed, so an early or optimistic ready fails here
+      // rather than letting the scenario run against a half-built application.
+      assert.equal(ready.listening, true, 'ready claimed without a listening application')
+      assert.deepEqual(ready.providersAcquired, ['prisma', 'sync'])
+      // The per-phase timings are what discriminate a slow cold boot from a
+      // stall, so they are recorded on the PASSING path too.
+      context.diagnostic(`startup phases: ${(ready.phases ?? [])
+        .map((phase: any) => `${phase.phase}=${phase.elapsedMs}ms`).join(' ')}`)
       const topology = ready.topology
       assert.equal(topology.apiPort, Number(process.env.HAW70_WITNESS_API_PORT))
       assert.equal(topology.jwksPort, Number(process.env.HAW70_WITNESS_JWKS_PORT))
@@ -612,6 +503,33 @@ test('HAW-70 mixed-version: the released application and the candidate share one
       }
       context.diagnostic(`outbound attempts observed: ${outbound.attempts.length}`)
     } finally {
+      // THE EVIDENCE IS EMITTED BEFORE ANYTHING IS CLOSED, and on every path.
+      // Run 46969192306 produced one line about a two-minute silence because
+      // the parent held the child's phase markers, stray stdout and stderr and
+      // then threw them away. These diagnostics are bounded and redacted by
+      // the client itself, so they are safe in a public CI log.
+      if (old !== undefined) {
+        const evidence = old.evidence()
+        context.diagnostic(`child: pid ${evidence.child.pid} alive ${evidence.child.alive}`
+          + ` exit ${evidence.child.exitCode}/${evidence.child.signalCode}`
+          + ` ${evidence.sinceSpawnMs} ms after spawn`)
+        context.diagnostic(`last phase marker: ${evidence.lastPhase === null ? 'none'
+          : `${evidence.lastPhase.phase}/${evidence.lastPhase.event}`}`
+          + `; markers ${evidence.counts.markers}`
+          + `, unparsable ${evidence.counts.unparsable}`
+          + `, unmatched ${evidence.counts.unmatched}`
+          + `, stderr bytes ${evidence.counts.stderrBytes}`)
+        context.diagnostic(`phase markers: ${evidence.markers
+          .map((marker) => `${marker.phase ?? marker.kind ?? ''}:${marker.event}`
+            + `${marker.elapsedMs === undefined ? '' : `=${marker.elapsedMs}ms`}`)
+          .join(' ') || 'none'}`)
+        for (const line of evidence.strayStdout) context.diagnostic(`child stdout: ${line}`)
+        if (evidence.stderrTail !== null && evidence.stderrTail.length > 0) {
+          for (const line of evidence.stderrTail.split('\n').slice(-12)) {
+            if (line.trim().length > 0) context.diagnostic(`child stderr: ${line}`)
+          }
+        }
+      }
       // INDEPENDENT CLOSES. These shared one sequence, so a throwing
       // `old.stop()` -- which is exactly what a failed drain does -- skipped
       // `f.end()` and leaked the PostgreSQL fixture connection. The child's
@@ -619,7 +537,8 @@ test('HAW-70 mixed-version: the released application and the candidate share one
       let stopFailure: unknown
       if (old !== undefined) {
         try {
-          await old.stop()
+          const drain = await old.stop()
+          context.diagnostic(`child drained: exit ${drain.code}/${drain.signal}`)
         } catch (error) {
           stopFailure = error
         }

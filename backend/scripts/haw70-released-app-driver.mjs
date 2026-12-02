@@ -27,6 +27,9 @@ import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
+import {
+  assertHaw70BoundsFitParent, createHaw70StartupLifecycle, HAW70_PARENT_BOUNDS,
+} from './haw70-startup-lifecycle.mjs';
 
 const argument = (name) => {
   const index = process.argv.indexOf(`--${name}`);
@@ -123,8 +126,38 @@ function matchGraphResponse(url) {
 let hold = null;
 const state = {
   app: null, prisma: null, sync: null, identity: null, seams: [],
-  graphCalls: [], unmapped: [], started: false, closed: false, closing: null, closeFailure: null,
+  graphCalls: [], unmapped: [], started: false,
 };
+
+/**
+ * SECRET-FREE PROTOCOL OUTPUT. A function declaration rather than a const so
+ * the lifecycle's marker sink below can reference it from a closure that runs
+ * long after load, without depending on declaration order.
+ */
+function out(message) { process.stdout.write(`${JSON.stringify(message)}\n`); }
+
+/**
+ * THE OWNERSHIP CONTRACT FOR STARTUP AND SHUTDOWN.
+ *
+ * Run 46969192306 measured why this is needed. `ready` timed out, the parent's
+ * `finally` called `stop()`, and that shutdown SUCCEEDED: it found nothing
+ * registered on the state object, answered `drained: true`, restored the
+ * transport observer and exited 0 -- while `construct()` was still suspended
+ * inside the child. A false drain and a premature restore actually happened.
+ *
+ * So acquisitions are funnelled through `adopt`, which closes anything
+ * acquired after shutdown began, and shutdown JOINS the startup instead of
+ * racing it. The bounds are held against the parent's own numbers at load, so
+ * a child that could not answer inside the parent's timeouts fails before it
+ * starts rather than producing another anonymous silence.
+ */
+assertHaw70BoundsFitParent(HAW70_PARENT_BOUNDS);
+/** The request the current markers belong to, so the parent can correlate. */
+let markerRequest = 0;
+const lifecycle = createHaw70StartupLifecycle({
+  restore: () => denial.restore?.() ?? false,
+  emit: (event) => out({ haw70: 'lifecycle', request: markerRequest, ...event }),
+});
 
 /**
  * Park ONE identified write, in the application's own client.
@@ -188,29 +221,22 @@ function installHold(prisma) {
 }
 
 /**
- * Offline identity material. Real RS256 keys, generated here, served from a
- * loopback JWKS endpoint so the RELEASED `IdentityTokenVerifier` performs its
- * actual `createRemoteJWKSet` verification against them. Only the key material
- * and its transport are fixture-local: the signature check, the `authenticated`
+ * OFFLINE IDENTITY MATERIAL, IN TWO SEPARATELY BOUNDED AND SEPARATELY OWNED
+ * STEPS. Real RS256 keys, generated here, served from a loopback JWKS endpoint
+ * so the RELEASED `IdentityTokenVerifier` performs its actual
+ * `createRemoteJWKSet` verification against them. Only the key material and
+ * its transport are fixture-local: the signature check, the `authenticated`
  * audience, the issuer, the MFA assurance rule, the console-session handling
  * and the organization resolution are all the application's own.
+ *
+ * STEP ONE is key material only. It is split from the endpoint below because a
+ * keypair costs CPU and a listener costs a declared port, and when startup
+ * stalls it matters which of the two it stalled in.
  */
-async function identityMaterial(declaredPort) {
+async function identityKeys(declaredPort) {
   const { exportJWK, generateKeyPair, SignJWT } = await import('jose');
   const { publicKey, privateKey } = await generateKeyPair('RS256', { extractable: true });
   const jwk = { ...(await exportJWK(publicKey)), kid: 'haw70-witness', alg: 'RS256', use: 'sig' };
-  const jwksServer = createServer((request, response) => {
-    if (request.url !== '/auth/v1/.well-known/jwks.json') {
-      response.writeHead(404).end('{}');
-      return;
-    }
-    response.writeHead(200, { 'content-type': 'application/json' });
-    response.end(JSON.stringify({ keys: [jwk] }));
-  });
-  await new Promise((resolveListen, reject) => {
-    jwksServer.once('error', reject);
-    jwksServer.listen(declaredPort, '127.0.0.1', resolveListen);
-  });
   const issuer = `http://127.0.0.1:${declaredPort}/auth/v1`;
   /** A REAL signed token, with the claims the released guard actually checks. */
   // THE CLAIMS THE RELEASED VALIDATOR ACTUALLY REQUIRES, read from source:
@@ -237,16 +263,58 @@ async function identityMaterial(declaredPort) {
     .setIssuedAt()
     .setExpirationTime('10m')
     .sign(privateKey);
-  return { jwksServer, jwksPort: declaredPort, issuer, mint };
+  return { jwk, jwksPort: declaredPort, issuer, mint, jwksServer: null };
 }
 
+/**
+ * STEP TWO: the loopback JWKS endpoint, so the RELEASED
+ * `IdentityTokenVerifier` performs its actual `createRemoteJWKSet`
+ * verification against the keys above. Resolves with the bound server so the
+ * caller can take ownership of it in the same tick it comes into existence.
+ */
+function listenJwks(identity) {
+  const jwk = identity.jwk;
+  const jwksServer = createServer((request, response) => {
+    if (request.url !== '/auth/v1/.well-known/jwks.json') {
+      response.writeHead(404).end('{}');
+      return;
+    }
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({ keys: [jwk] }));
+  });
+  return new Promise((resolveListen, reject) => {
+    jwksServer.once('error', reject);
+    jwksServer.listen(identity.jwksPort, '127.0.0.1', () => resolveListen(jwksServer));
+  });
+}
+
+/**
+ * THE STARTUP, AS OWNED PHASES.
+ *
+ * Every phase has its own bound and its own fixed marker, so a stall names
+ * itself instead of consuming the parent's whole `ready` timeout anonymously.
+ * Every resource is taken through `adopt`, so one acquired during a
+ * concurrent shutdown is closed by this function rather than orphaned.
+ * The ORDER is unchanged from the version that reached the runner: the
+ * provider-facing prototypes are imported and patched before anything
+ * constructs the Nest module graph.
+ */
 async function construct() {
   if (state.started) throw new Error('startup is one-shot');
   state.started = true;
 
   // 1. Identity material and its endpoint FIRST, because the released
   //    `IdentityTokenVerifier` reads SUPABASE_URL in its constructor.
-  const identity = await identityMaterial(topology.jwksPort);
+  const identity = await lifecycle.phase('identity-keys', () => identityKeys(topology.jwksPort));
+  await lifecycle.phase('identity-endpoint', async ({ adopt }) => {
+    const server = await listenJwks(identity);
+    // OWNED IN THE SAME TICK IT EXISTS. A server bound and then abandoned by a
+    // concurrent shutdown holds a declared port with nobody left to close it.
+    adopt('jwks-server', server, (bound) => new Promise((resolveClose, reject) => {
+      bound.close((error) => (error ? reject(error) : resolveClose()));
+    }));
+    identity.jwksServer = server;
+  });
   process.env.SUPABASE_URL = `http://127.0.0.1:${identity.jwksPort}`;
   state.identity = identity;
 
@@ -271,70 +339,114 @@ async function construct() {
   // page. That refusal is the point: it names the exact URL the scenario still
   // needs, which is a single honest runtime result instead of a dozen payloads
   // guessed by inspection.
-  const { MicrosoftConsentService } = await released('microsoft/microsoft-consent.service.js');
-  const { TenantSyncService: SyncClass } = await released('tenants/tenant-sync.service.js');
-  state.seams = [];
-  const token = 'synthetic-witness-access-token';
-  MicrosoftConsentService.prototype.getCapturedManagedAccessToken = async (authority, microsoftTenantId) => {
-    state.seams.push({ seam: 'getCapturedManagedAccessToken', microsoftTenantId });
-    return token;
-  };
-  MicrosoftConsentService.prototype.getTenantAccessToken = async (input) => {
-    state.seams.push({ seam: 'getTenantAccessToken', microsoftTenantId: input?.microsoftTenantId ?? null });
-    return token;
-  };
-  SyncClass.prototype.fetchGraphPage = async function fetchGraphPage(url, suppliedToken, label) {
-    state.graphCalls.push({ url, label, tokenMatched: suppliedToken === token });
-    if (!url.startsWith('https://graph.microsoft.com/')) {
-      throw new Error(`unexpected provider URL reached the seam: ${url}`);
-    }
-    const declared = matchGraphResponse(url);
-    if (!declared) {
-      state.unmapped.push({ url, label });
-      throw new Error(`HAW70_GRAPH_RESPONSE_NOT_DECLARED:${label}:${url}`);
-    }
-    return new Response(JSON.stringify(declared.body), {
-      status: declared.status ?? 200,
-      headers: { 'content-type': 'application/json' },
-    });
-  };
+  const { MicrosoftConsentService, SyncClass } = await lifecycle.phase('released-imports', async () => ({
+    MicrosoftConsentService:
+      (await released('microsoft/microsoft-consent.service.js')).MicrosoftConsentService,
+    SyncClass: (await released('tenants/tenant-sync.service.js')).TenantSyncService,
+  }));
+  await lifecycle.phase('seams', async () => {
+    state.seams = [];
+    const token = 'synthetic-witness-access-token';
+    MicrosoftConsentService.prototype.getCapturedManagedAccessToken = async (authority, microsoftTenantId) => {
+      state.seams.push({ seam: 'getCapturedManagedAccessToken', microsoftTenantId });
+      return token;
+    };
+    MicrosoftConsentService.prototype.getTenantAccessToken = async (input) => {
+      state.seams.push({ seam: 'getTenantAccessToken', microsoftTenantId: input?.microsoftTenantId ?? null });
+      return token;
+    };
+    SyncClass.prototype.fetchGraphPage = async function fetchGraphPage(url, suppliedToken, label) {
+      state.graphCalls.push({ url, label, tokenMatched: suppliedToken === token });
+      if (!url.startsWith('https://graph.microsoft.com/')) {
+        throw new Error(`unexpected provider URL reached the seam: ${url}`);
+      }
+      const declared = matchGraphResponse(url);
+      if (!declared) {
+        state.unmapped.push({ url, label });
+        throw new Error(`HAW70_GRAPH_RESPONSE_NOT_DECLARED:${label}:${url}`);
+      }
+      return new Response(JSON.stringify(declared.body), {
+        status: declared.status ?? 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+  });
 
-  const { createHawkviewApp } = await released('bootstrap.js');
-  const { buildHaw70WitnessModule } = await import(join(import.meta.dirname, 'haw70-released-app-module.mjs'));
-  const { Haw70WitnessModule } = await buildHaw70WitnessModule(released, {});
-  const app = await createHawkviewApp(Haw70WitnessModule);
-  // OWNED BEFORE IT LISTENS. If `listen` throws -- a port already taken, for
-  // instance -- the application is still constructed and still holds a pool, so
-  // recording ownership afterwards leaked it on exactly the failure path that
-  // most needs closing.
-  state.app = app;
+  const { createHawkviewApp, Haw70WitnessModule } =
+    await lifecycle.phase('module-construction', async () => {
+      const bootstrap = await released('bootstrap.js');
+      const { buildHaw70WitnessModule } =
+        await import(join(import.meta.dirname, 'haw70-released-app-module.mjs'));
+      const built = await buildHaw70WitnessModule(released, {});
+      return { createHawkviewApp: bootstrap.createHawkviewApp,
+        Haw70WitnessModule: built.Haw70WitnessModule };
+    });
+
+  const app = await lifecycle.phase('nest-factory', async ({ adopt }) => {
+    const created = await createHawkviewApp(Haw70WitnessModule);
+    // OWNED BEFORE IT LISTENS. If `listen` throws -- a port already taken, for
+    // instance -- the application is still constructed and still holds a pool,
+    // so recording ownership afterwards leaked it on exactly the failure path
+    // that most needs closing.
+    adopt('nest-app', created, (instance) => instance.close());
+    state.app = created;
+    return created;
+  });
+
   // The DECLARED port, so the observer and the CI restriction already describe
   // this endpoint rather than being widened to match it afterwards.
-  await app.listen(topology.apiPort, '127.0.0.1');
+  await lifecycle.phase('listen', async ({ undoIfClosing }) => {
+    await app.listen(topology.apiPort, '127.0.0.1');
+    // A LISTEN THAT COMPLETES AFTER SHUTDOWN BEGAN HAS NO OWNER: the app was
+    // already closed in reverse order, so this socket would stay bound to a
+    // declared port. Undone here, by its acquirer, and recorded as late.
+    undoIfClosing('http-listener', () => new Promise((resolveClose) => {
+      const server = app.getHttpServer?.();
+      if (!server || typeof server.close !== 'function') { resolveClose(); return; }
+      server.close(() => resolveClose());
+    }));
+  });
 
   // 3. The single provider-network seam, applied to the CONTAINER's own
-  //    instance so dependency injection stays real.
-  // THE HOLD WRAPS THE CONTAINER'S OWN CLIENT. Previously it wrapped a client
-  // this driver constructed, which the application never used once DI became
-  // real. Patching the injected instance keeps one client for everything.
-  const { PrismaService } = await released('prisma/prisma.service.js');
-  const prisma = app.get(PrismaService);
-  installHold(prisma);
-  state.prisma = prisma;
+  //    instance so dependency injection stays real. THE HOLD WRAPS THE
+  //    CONTAINER'S OWN CLIENT: previously it wrapped a client this driver
+  //    constructed, which the application never used once DI became real.
+  await lifecycle.phase('providers', async () => {
+    const { PrismaService } = await released('prisma/prisma.service.js');
+    const prisma = app.get(PrismaService);
+    installHold(prisma);
+    state.prisma = prisma;
+    state.sync = app.get(SyncClass);
+  });
 
-  const sync = app.get(SyncClass);
-  state.sync = sync;
-
+  // TRUTHFUL READY, not a label. The only path to this return runs after the
+  // listen phase and after both providers were acquired, and it still checks
+  // rather than asserting its own success: an answer of `ready` means the
+  // released application is listening with its providers in hand.
+  if (state.app === null || state.prisma === null || state.sync === null) {
+    throw new Error('ready refused: the application is not listening with its providers acquired');
+  }
   return {
     topology: { ...topology, issuer: identity.issuer },
     target: { candidateCommit: target.candidateCommit, releasedCommit: target.releasedCommit },
     oldClientFileCount: receipt.generatedClient.fileCount,
     denialScope: denial.scope,
+    listening: true,
+    providersAcquired: ['prisma', 'sync'],
+    phases: lifecycle.evidence().completed,
   };
 }
 
 const operations = {
-  async ready() { return construct(); },
+  /**
+   * ONE startup, owned. The returned promise may reject on the startup bound
+   * while the work underneath it continues -- nothing cancels a promise -- so
+   * that work stays tracked and `shutdown` awaits it before claiming a drain.
+   */
+  async ready(command) {
+    markerRequest = Number.isFinite(command?.id) ? command.id : 0;
+    return lifecycle.startup(construct);
+  },
   /**
    * Declare the synthetic response for one or more endpoints. The scenario is
    * built from these rather than from one shared payload.
@@ -403,86 +515,37 @@ const operations = {
     return { outcome: outcome === 'rollback' ? 'rollback' : 'commit' };
   },
   async outboundAttempts() { return { attempts: denial.attempts(), denied: denial.denied() }; },
-  /** Bounded cleanup, safe to call after any failure. */
   /**
-   * Bounded drain that cannot report success on failure. Suppressing the Prisma
-   * disconnect left a live pool behind while answering `shutdown: true`.
-   */
-  /**
-   * ONE-SHOT, IDEMPOTENT CLOSE that preserves the FIRST failure.
+   * ONE-SHOT, IDEMPOTENT, AND HONEST, delegated to the lifecycle contract.
    *
-   * Three things were wrong before. It called `PrismaService.onModuleDestroy`
-   * after `app.close()`, which already invokes it -- a second call is not
-   * independent drain evidence. It could be run twice, once by an explicit
-   * command and once by stdin end. And a failure was reported as a successful
-   * response label rather than failing the witness.
+   * What it now does that the previous version did not: it JOINS the in-flight
+   * startup before closing anything, closes owned resources in reverse
+   * allocation order, and restores the transport observer only when the join
+   * and every close succeeded. When the drain cannot be proved the observer
+   * stays installed, the confinement is retained and this call FAILS -- it
+   * does not answer `drained: true` over a startup that is still running,
+   * which is exactly what was measured in run 46969192306.
    *
-   * Resources are closed in the order they were allocated, each exactly once,
-   * each with its own bound, and the first failure is kept and re-thrown on
-   * every later call so a caller cannot retry its way to success.
+   * The first failure is preserved and re-thrown on every later call, so a
+   * caller cannot retry its way to success.
    */
   async shutdown() {
-    // A SHARED in-flight close. Two concurrent shutdowns previously ran the
-    // whole sequence twice, closing each resource from two callers.
-    if (state.closing) {
-      await state.closing;
-      if (state.closeFailure) throw state.closeFailure;
-      return { shutdown: true, drained: true, repeated: true };
-    }
-    if (state.closed) {
-      if (state.closeFailure) throw state.closeFailure;
-      return { shutdown: true, drained: true, repeated: true };
-    }
-    let finish;
-    state.closing = new Promise((resolveClosing) => { finish = resolveClosing; });
-    state.closing.catch(() => undefined);
-    state.closed = true;
-    const problems = [];
-    const bounded = async (label, action, ms) => {
-      let timer;
-      try {
-        await Promise.race([
-          Promise.resolve().then(action),
-          new Promise((_resolve, reject) => { timer = setTimeout(() => reject(new Error('timeout')), ms); }),
-        ]);
-      } catch (error) {
-        problems.push(`${label}: ${String(error?.message ?? error).slice(0, 180)}`);
-      } finally { clearTimeout(timer); }
-    };
-    if (hold) {
-      const settle = hold.settle; hold = null;
-      settle.reject(new Error('HAW70_SHUTDOWN'));
-      problems.push('a held transaction was still parked at shutdown');
-    }
-    // `app.close()` runs the module destroy hooks, which is where the pool is
-    // drained. It is therefore the ONE place that happens.
-    if (state.app) await bounded('nest close', () => state.app.close(), 30_000);
-    if (state.identity?.jwksServer) {
-      await bounded('jwks close', () => new Promise((resolveClose, reject) =>
-        state.identity.jwksServer.close((error) => error ? reject(error) : resolveClose())), 15_000);
-    }
-    // OBSERVATION AND RESTRICTION ARE RETAINED THROUGH TERMINATION.
-    //
-    // I had this backwards. Restoring the transports unconditionally after a
-    // failed or timed-out `app.close()` hands a live application its network
-    // back at exactly the moment the boundary matters most. The confinement
-    // outlives the process: it is only released when the application has
-    // actually closed and nothing else failed, and the privileged CI
-    // restriction is retained for any survivor regardless.
-    if (problems.length === 0) {
-      await bounded('observer restore', () => denial.restore?.(), 5_000);
-    }
-    finish();
-    state.closing = null;
-    if (problems.length > 0) {
-      state.closeFailure = new Error(`HAW70_SHUTDOWN_INCOMPLETE: ${problems.join('; ')}`);
-      throw state.closeFailure;
-    }
-    return { shutdown: true, drained: true, observerRestored: problems.length === 0 };
+    return lifecycle.shutdown({
+      beforeJoin: () => {
+        // A PARKED HOLD BLOCKS THE JOIN. `app.close()` cannot drain a pool
+        // whose transaction is still parked, and the startup cannot finish
+        // either, so the hold is released BEFORE anything is awaited. Its
+        // presence is still reported as a problem rather than absorbed.
+        if (!hold) return;
+        const settle = hold.settle;
+        hold = null;
+        settle.reject(new Error('HAW70_SHUTDOWN'));
+        throw new Error('a held transaction was still parked at shutdown');
+      },
+    });
   },
 };
 
-const out = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
 createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', (line) => {
   const text = line.trim();
   if (text.length === 0) return;

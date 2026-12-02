@@ -31,8 +31,9 @@ import { basename, dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { VERDICTS, components, gitStoreDependencies, importSpecifiers, launchDependencies,
-  measureLaunchBoundary, moduleCandidates, spawnedScriptPaths, unaccountedLiterals }
+import { VERDICTS, components, dirnameJoinedPaths, gitStoreDependencies, importSpecifiers,
+  launchDependencies, measureLaunchBoundary, moduleCandidates, scriptClosureDependencies,
+  spawnedScriptPaths, unaccountedLiterals }
   from './haw70-witness-launch-boundary.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -256,11 +257,78 @@ test('THE REAL-LAYOUT QUALIFICATION: the derivation is anchored to the real chec
     'module ../microsoft/managed-connector-authority.js',
     'module ../prisma/native-alert-test-database.js',
     'module ../../scripts/haw70-released-app-materializer.mjs',
-    'spawned script haw70-released-app-driver.mjs']) {
+    'module ../../scripts/haw70-released-app-client.mjs',
+    'closure haw70-released-app-client.mjs -> haw70-released-app-driver.mjs',
+    'closure haw70-released-app-client.mjs -> ./haw70-startup-lifecycle.mjs',
+    'closure haw70-released-app-driver.mjs -> haw70-mixed-version-target.mjs',
+    'closure haw70-released-app-driver.mjs -> haw70-network-denial.mjs',
+    'closure haw70-released-app-driver.mjs -> haw70-released-app-module.mjs',
+    'closure package jose']) {
     assert.ok(byLabel.has(label), `${label} is not in the derived set`)
   }
   assert.ok(dependencies.some((dependency) => dependency.label === 'git object database'),
     'the object store the materializer reads is not probed')
+})
+
+test('THE SPAWNED CHILD CLOSURE is derived from its own bytes, against the real checkout', () => {
+  // THE GAP THIS CLOSES. The derivation read the SUITE's bytes, so it proved
+  // the driver file was readable and stopped there -- while the driver itself
+  // imports four sibling scripts and `jose` before it can answer `ready`. That
+  // is the invented-`client.js` mistake one level further out: a reachability
+  // verdict that does not cover what the child actually loads.
+  const dependencies = derive(REAL_ROOT)
+  const names = dependencies.map((dependency) => basename(dependency.path))
+  for (const expected of ['haw70-released-app-driver.mjs', 'haw70-startup-lifecycle.mjs',
+    'haw70-mixed-version-target.mjs', 'haw70-network-denial.mjs',
+    'haw70-released-app-module.mjs']) {
+    assert.ok(names.includes(expected), `${expected} is not measured; the child loads it`)
+  }
+  assert.ok(dependencies.some((dependency) => dependency.label === 'closure package jose'),
+    'the driver mints identities with jose, and it was never measured')
+  for (const dependency of dependencies) {
+    assert.doesNotThrow(() => fs.accessSync(dependency.path,
+      dependency.access === 'x' ? fs.constants.X_OK : fs.constants.R_OK),
+    `${dependency.label} at ${dependency.path} is not reachable`)
+  }
+  // DELIBERATELY BOUNDED. The released application's own modules live under a
+  // materialized root that does not exist when this measurement runs, so the
+  // walk must not have invented paths for them -- that is exactly the class of
+  // error this file was rewritten to stop making.
+  for (const dependency of dependencies) {
+    assert.equal(/released-app\/|src\/bootstrap\./.test(dependency.path), false,
+      `${dependency.path} belongs to the materialized app, which cannot exist yet`)
+  }
+})
+
+test('a directory-joined literal is derived, and a multi-line import clause is seen', () => {
+  // `join(import.meta.dirname, '<name>')` is how both the client's spawn and
+  // the driver's dynamic imports are written; `importSpecifiers` cannot see
+  // them because the specifier is a call rather than a literal.
+  assert.deepEqual(
+    dirnameJoinedPaths("await import(join(import.meta.dirname, 'a.mjs'))", '/box'),
+    ['/box/a.mjs'])
+  assert.deepEqual(
+    dirnameJoinedPaths("spawn(join(import.meta.dirname, 'nested', 'b.mjs'))", '/box'),
+    ['/box/nested/b.mjs'])
+  assert.deepEqual(dirnameJoinedPaths("join(someOtherRoot, 'c.mjs')", '/box'), [])
+  // A MULTI-LINE IMPORT CLAUSE IS SEEN. With the previous single-line pattern
+  // the lifecycle module was missed and only surfaced through the fail-closed
+  // unaccounted path.
+  assert.deepEqual(importSpecifiers("import {\n  A,\n  B,\n} from './x.mjs'\n"), ['./x.mjs'])
+  assert.deepEqual(importSpecifiers("import solo from './y.mjs'\n"), ['./y.mjs'])
+  assert.deepEqual(importSpecifiers("const a = 1;\nimport x from './z.mjs'\n"), ['./z.mjs'])
+})
+
+test('the closure walk stays inside the scripts directory and names an unreadable member', () => {
+  const scripts = join(REAL_ROOT, 'backend', 'scripts')
+  // A start outside the scripts directory is not walked at all.
+  assert.deepEqual(scriptClosureDependencies([join(REAL_ROOT, 'backend', 'src', 'bootstrap.ts')],
+    REAL_ROOT, fs), [])
+  // An absent member is NAMED rather than dropped.
+  const absent = scriptClosureDependencies([join(scripts, 'haw70-not-a-real-script.mjs')],
+    REAL_ROOT, fs)
+  assert.equal(absent.length, 1)
+  assert.match(absent[0].label, /unreadable closure script haw70-not-a-real-script\.mjs/)
 })
 
 test('the candidate rule is the loader rule that was measured, in preference order', () => {
