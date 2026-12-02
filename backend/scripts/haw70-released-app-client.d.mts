@@ -107,6 +107,37 @@ export interface Haw70ClientStartInput {
   secrets?: readonly string[]
 }
 
+export interface Haw70WitnessCleanup {
+  readonly label: string
+  run(): unknown
+}
+export interface Haw70WitnessFailurePart {
+  readonly role: 'primary' | 'cleanup'
+  readonly label: string
+  /** Redacted and bounded; never the raw error. */
+  readonly text: string
+}
+/** Runs every cleanup, then re-throws the primary alone, or ONE
+ *  `Haw70WitnessFailure` naming the primary first and every cleanup failure,
+ *  each redacted and bounded at both ends. */
+export function settleHaw70Witness(input: {
+  primary?: { error: unknown }
+  cleanups: readonly Haw70WitnessCleanup[]
+  secrets?: readonly string[]
+}): Promise<void>
+
+/** What the stop cleanup needs of a started client. */
+export interface Haw70StoppableApp {
+  readonly exit: Haw70ExitRecord | undefined
+  stop(): Promise<Haw70ExitRecord>
+}
+/** The witness's stop cleanup: emits the observed close whether or not the
+ *  drain was proved, and skips a child that was never started. */
+export function haw70StopCleanup(
+  app: Haw70StoppableApp | undefined,
+  diagnostic: (line: string) => void,
+): Haw70WitnessCleanup
+
 export class Haw70ReleasedAppClient {
   constructor(child: Haw70ChildLike, now: () => number, secrets?: readonly string[])
   static start(input: Haw70ClientStartInput): Promise<Haw70ReleasedAppClient>

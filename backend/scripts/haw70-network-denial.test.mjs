@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import dns from 'node:dns';
+import dnsPromises from 'node:dns/promises';
 import { resolve } from 'node:path';
 import test from 'node:test';
 import { DNS_METHODS, decideHaw70Destination } from './haw70-network-denial.mjs';
@@ -47,7 +49,8 @@ test('the destination decision is pure, and every branch is named', () => {
 });
 
 /** Each case in its own process: installation mutates globals and is one-shot. */
-function run(body, { connection = CONNECTION, localHttpPorts = [38080], captureOriginals = false } = {}) {
+function run(body, { connection = CONNECTION, localHttpPorts = [38080], captureOriginals = false,
+  before = '' } = {}) {
   const source = `
     const net = await import('node:net')
     ${captureOriginals ? `
@@ -67,6 +70,7 @@ function run(body, { connection = CONNECTION, localHttpPorts = [38080], captureO
       catch (error) { return { label, outcome: error instanceof Haw70NetworkDenied ? 'DENIED' : 'OTHER',
         name: error?.name, message: String(error?.message).slice(0, 140) } }
     }
+    ${before}
     const denial = installHaw70NetworkDenial({ connection: ${JSON.stringify(connection)},
       localHttpPorts: ${JSON.stringify(localHttpPorts)} })
     const results = []
@@ -271,4 +275,421 @@ test('a denied attempt is distinguishable from an unrelated failure', () => {
   assert.equal(output.results[0].outcome, 'OTHER');
   assert.equal(output.results[0].name, 'TypeError');
   assert.deepEqual(output.denied, []);
+});
+
+// ===========================================================================
+// PERMITTED DNS COMPLETES. The earlier wrappers judged a permitted name and
+// then returned: a callback that was never called, a promise that resolved to
+// undefined. Node's `server.listen(port, '127.0.0.1')` binds only inside
+// `dns.lookup(address, { all: true }, cb)`, and the old module reproduces
+// NEVER_CALLED under the first control below. That this is what stalled run
+// 46986892168 at `identity-endpoint` is INFERRED from that source and the
+// run's phase marker; the run captured no trace inside the bind.
+//
+// STILL NO SOCKET AND NO DNS. Each "original" below is a DOUBLE installed
+// BEFORE the observer, so the observer captures it exactly as it would capture
+// Node's own function, and every permitted call lands on the double. The real
+// bind, listener and database remain the registered confined witness's job.
+// ===========================================================================
+
+// A callback that never arrives must read as NEVER_CALLED, not as a hang.
+const BOUNDED = `
+    const bounded = (promise, label) => {
+      let timer
+      return Promise.race([promise, new Promise((resolve) => {
+        timer = setTimeout(() => resolve({ never: label }), 2000)
+      })]).finally(() => clearTimeout(timer))
+    }`;
+
+const DOUBLES = `
+    const dns = await import('node:dns')
+    const dnsPromises = await import('node:dns/promises')
+    const util = await import('node:util')
+    const calls = []
+    const script = { lookup: 'ok', promise: 'ok' }
+    const doubleError = Object.assign(new Error('double failure'), { code: 'EDOUBLE' })
+    const returns = { lookup: { double: 'lookup-request' }, promise: null, resolverPromise: null }
+    const doubles = {
+      lookup: function lookupDouble(hostname, options, callback) {
+        calls.push({ family: 'dns.lookup', receiver: this, args: [...arguments] })
+        const done = typeof options === 'function' ? options : callback
+        setImmediate(() => {
+          if (script.lookup === 'error') return done(doubleError)
+          if (typeof options === 'object' && options !== null && options.all === true) {
+            return done(null, [{ address: '127.0.0.1', family: 4 }])
+          }
+          return done(null, '127.0.0.1', 4)
+        })
+        return returns.lookup
+      },
+      promisesLookup: function promisesLookupDouble(hostname, options) {
+        calls.push({ family: 'promises.lookup', receiver: this, args: [...arguments] })
+        returns.promise = script.promise === 'reject' ? Promise.reject(doubleError)
+          : Promise.resolve([{ address: '127.0.0.1', family: 4 }])
+        return returns.promise
+      },
+      resolve4: function resolve4Double(hostname, options, callback) {
+        calls.push({ family: 'Resolver.resolve4', receiver: this, args: [...arguments] })
+        const done = typeof options === 'function' ? options : callback
+        setImmediate(() => done(null, [{ address: '127.0.0.1', ttl: 0 }]))
+        return undefined
+      },
+      resolveTxt: function resolveTxtDouble(hostname) {
+        calls.push({ family: 'promisesResolver.resolveTxt', receiver: this, args: [...arguments] })
+        returns.resolverPromise = Promise.resolve([['v=double']])
+        return returns.resolverPromise
+      },
+    }
+    dns.default.lookup = doubles.lookup
+    dnsPromises.default.lookup = doubles.promisesLookup
+    dns.Resolver.prototype.resolve4 = doubles.resolve4
+    dnsPromises.Resolver.prototype.resolveTxt = doubles.resolveTxt
+    ${BOUNDED}`;
+
+test('PERMITTED DNS COMPLETES: a callback lookup is delegated with its receiver, options, callback and results', () => {
+  const { status, output, stderr } = run(`
+    const options = { all: true }
+    let returned = null
+    let synchronous = null
+    const first = await bounded(new Promise((resolve) => {
+      let afterCall = false
+      const callback = (error, addresses) => {
+        synchronous = !afterCall
+        resolve({ error, addresses, callback })
+      }
+      returned = dns.default.lookup('127.0.0.1', options, callback)
+      afterCall = true
+    }), 'all-true lookup')
+    results.push({ label: 'all-true', outcome: first.never ? 'NEVER_CALLED'
+      : JSON.stringify({ error: first.error ?? null, addresses: first.addresses }) })
+    results.push({ label: 'delegated-once', outcome: String(calls.length) })
+    results.push({ label: 'receiver', outcome: calls[0]?.receiver === dns.default ? 'MODULE' : 'OTHER' })
+    results.push({ label: 'options-identity', outcome: calls[0]?.args[1] === options ? 'SAME' : 'DIFFERENT' })
+    results.push({ label: 'callback-identity', outcome: calls[0]?.args[2] === first.callback ? 'SAME' : 'DIFFERENT' })
+    results.push({ label: 'arity', outcome: String(calls[0]?.args.length) })
+    results.push({ label: 'returned', outcome: returned === returns.lookup ? 'ORIGINAL_RESULT' : 'OTHER' })
+    results.push({ label: 'asynchronous', outcome: synchronous === false ? 'ASYNC' : String(synchronous) })
+
+    const twoArgument = await bounded(new Promise((resolve) => {
+      dns.default.lookup('localhost', (error, address, family) => resolve({ error, address, family }))
+    }), 'two-argument lookup')
+    results.push({ label: 'two-argument', outcome: twoArgument.never ? 'NEVER_CALLED'
+      : JSON.stringify({ error: twoArgument.error ?? null, address: twoArgument.address, family: twoArgument.family }) })
+    results.push({ label: 'two-argument-arity', outcome: String(calls[1]?.args.length) })
+
+    script.lookup = 'error'
+    const failed = await bounded(new Promise((resolve) => {
+      dns.default.lookup('::1', { family: 6 }, (error) => resolve({ error }))
+    }), 'failing lookup')
+    results.push({ label: 'error-identity', outcome: failed.never ? 'NEVER_CALLED'
+      : failed.error === doubleError ? 'SAME_ERROR' : String(failed.error) })`, { before: DOUBLES });
+  assert.equal(status, 0, stderr?.slice(0, 700));
+  const outcome = Object.fromEntries(output.results.map((r) => [r.label, r.outcome]));
+  assert.equal(outcome['all-true'], JSON.stringify({ error: null, addresses: [{ address: '127.0.0.1', family: 4 }] }),
+    'the explicit-host bind path: lookup(address, { all: true }, callback) must call back with the real result');
+  assert.equal(outcome['delegated-once'], '1');
+  assert.equal(outcome.receiver, 'MODULE');
+  assert.equal(outcome['options-identity'], 'SAME');
+  assert.equal(outcome['callback-identity'], 'SAME');
+  assert.equal(outcome.arity, '3');
+  assert.equal(outcome.returned, 'ORIGINAL_RESULT');
+  assert.equal(outcome.asynchronous, 'ASYNC');
+  assert.equal(outcome['two-argument'], JSON.stringify({ error: null, address: '127.0.0.1', family: 4 }));
+  assert.equal(outcome['two-argument-arity'], '2', 'no argument may be invented or dropped');
+  assert.equal(outcome['error-identity'], 'SAME_ERROR', 'the original error reaches the caller unchanged');
+  assert.deepEqual(output.allowed.map((a) => [a.transport, a.target]),
+    [['dns', '127.0.0.1'], ['dns', 'localhost'], ['dns', '::1']], 'permitted calls are still recorded');
+  assert.deepEqual(output.denied, []);
+});
+
+test('PERMITTED DNS COMPLETES: a promise lookup returns the original promise, result and rejection', () => {
+  const { status, output, stderr } = run(`
+    const options = { all: true }
+    const returned = dnsPromises.default.lookup('localhost', options)
+    results.push({ label: 'same-promise', outcome: returned === returns.promise ? 'SAME' : 'DIFFERENT' })
+    const value = await bounded(returned, 'promise lookup')
+    results.push({ label: 'value', outcome: JSON.stringify(value) })
+    results.push({ label: 'receiver', outcome: calls[0]?.receiver === dnsPromises.default ? 'MODULE' : 'OTHER' })
+    results.push({ label: 'options-identity', outcome: calls[0]?.args[1] === options ? 'SAME' : 'DIFFERENT' })
+    results.push({ label: 'module-object-spelling', outcome: dns.default.promises.lookup === dnsPromises.default.lookup ? 'SAME' : 'DIFFERENT' })
+    script.promise = 'reject'
+    let rejection = 'NOT_REJECTED'
+    try { await bounded(dns.default.promises.lookup('127.0.0.1'), 'rejecting lookup') }
+    catch (error) { rejection = error === doubleError ? 'SAME_ERROR' : String(error) }
+    results.push({ label: 'rejection', outcome: rejection })`, { before: DOUBLES });
+  assert.equal(status, 0, stderr?.slice(0, 700));
+  const outcome = Object.fromEntries(output.results.map((r) => [r.label, r.outcome]));
+  assert.equal(outcome['same-promise'], 'SAME', 'the original promise itself is returned');
+  assert.equal(outcome.value, JSON.stringify([{ address: '127.0.0.1', family: 4 }]),
+    'a permitted promise must resolve to the real result, not undefined');
+  assert.equal(outcome.receiver, 'MODULE');
+  assert.equal(outcome['options-identity'], 'SAME');
+  assert.equal(outcome['module-object-spelling'], 'SAME');
+  assert.equal(outcome.rejection, 'SAME_ERROR');
+});
+
+test('PERMITTED DNS COMPLETES: both Resolver families keep their instance receiver and results', () => {
+  const { status, output, stderr } = run(`
+    const callbackResolver = new dns.Resolver()
+    const options = { ttl: true }
+    const answered = await bounded(new Promise((resolve) => {
+      callbackResolver.resolve4('localhost', options, (error, records) => resolve({ error, records }))
+    }), 'callback resolver')
+    results.push({ label: 'callback-resolver', outcome: answered.never ? 'NEVER_CALLED'
+      : JSON.stringify({ error: answered.error ?? null, records: answered.records }) })
+    results.push({ label: 'callback-receiver', outcome: calls[0]?.receiver === callbackResolver ? 'INSTANCE' : 'OTHER' })
+    results.push({ label: 'callback-options', outcome: calls[0]?.args[1] === options ? 'SAME' : 'DIFFERENT' })
+    const promiseResolver = new dnsPromises.Resolver()
+    const returned = promiseResolver.resolveTxt('localhost')
+    results.push({ label: 'promise-identity', outcome: returned === returns.resolverPromise ? 'SAME' : 'DIFFERENT' })
+    const records = await bounded(returned, 'promise resolver')
+    results.push({ label: 'promise-resolver', outcome: JSON.stringify(records) })
+    results.push({ label: 'promise-receiver', outcome: calls[1]?.receiver === promiseResolver ? 'INSTANCE' : 'OTHER' })`,
+  { before: DOUBLES });
+  assert.equal(status, 0, stderr?.slice(0, 700));
+  const outcome = Object.fromEntries(output.results.map((r) => [r.label, r.outcome]));
+  assert.equal(outcome['callback-resolver'], JSON.stringify({ error: null, records: [{ address: '127.0.0.1', ttl: 0 }] }));
+  assert.equal(outcome['callback-receiver'], 'INSTANCE', 'a Resolver method needs its own instance as receiver');
+  assert.equal(outcome['callback-options'], 'SAME');
+  assert.equal(outcome['promise-identity'], 'SAME');
+  assert.equal(outcome['promise-resolver'], JSON.stringify([['v=double']]));
+  assert.equal(outcome['promise-receiver'], 'INSTANCE');
+});
+
+test('a refused DNS name never reaches the original, on any of the four families', () => {
+  const { status, output, stderr } = run(`
+    let synchronous = null
+    const viaCallback = await bounded(new Promise((resolve) => {
+      let afterCall = false
+      dns.default.lookup('graph.microsoft.com', { all: true }, (error) => {
+        synchronous = !afterCall
+        resolve({ error })
+      })
+      afterCall = true
+    }), 'denied lookup')
+    results.push({ label: 'lookup', outcome: viaCallback.error instanceof Haw70NetworkDenied ? 'DENIED' : 'OTHER' })
+    results.push({ label: 'lookup-asynchronous', outcome: synchronous === false ? 'ASYNC' : String(synchronous) })
+    let returnedPromise = null
+    let thrownSynchronously = false
+    try { returnedPromise = dnsPromises.default.lookup('login.microsoftonline.com') } catch { thrownSynchronously = true }
+    results.push({ label: 'promise-not-thrown', outcome: thrownSynchronously ? 'THREW' : 'RETURNED_PROMISE' })
+    results.push(await attempt('promise-lookup', () => returnedPromise))
+    results.push(await attempt('callback-resolver', () => new Promise((resolve, reject) =>
+      new dns.Resolver().resolve4('example.com', (error) => error ? reject(error) : resolve()))))
+    results.push(await attempt('promise-resolver', () => new dnsPromises.Resolver().resolveTxt('example.com')))
+    results.push(await attempt('lookup-without-callback', () => dns.default.lookup('example.com')))
+    results.push({ label: 'delegations', outcome: String(calls.length) })`, { before: DOUBLES });
+  assert.equal(status, 0, stderr?.slice(0, 700));
+  const outcome = Object.fromEntries(output.results.map((r) => [r.label, r.outcome]));
+  assert.equal(outcome.lookup, 'DENIED');
+  assert.equal(outcome['lookup-asynchronous'], 'ASYNC', 'a refusal arrives the way a DNS callback does');
+  assert.equal(outcome['promise-not-thrown'], 'RETURNED_PROMISE', 'a promise API refuses by rejecting');
+  for (const label of ['promise-lookup', 'callback-resolver', 'promise-resolver', 'lookup-without-callback']) {
+    assert.equal(outcome[label], 'DENIED', label);
+  }
+  assert.equal(outcome.delegations, '0', 'a refused name must never reach the original');
+  assert.equal(output.denied.length, 5);
+  assert.deepEqual(output.allowed, []);
+});
+
+test('restore puts the captured originals back, on all four families', () => {
+  const { status, output, stderr } = run(`
+    const replaced = dns.default.lookup !== doubles.lookup
+      && dnsPromises.default.lookup !== doubles.promisesLookup
+      && dns.Resolver.prototype.resolve4 !== doubles.resolve4
+      && dnsPromises.Resolver.prototype.resolveTxt !== doubles.resolveTxt
+    results.push({ label: 'replaced-while-installed', outcome: replaced ? 'YES' : 'NO' })
+    results.push({ label: 'restore', outcome: String(denial.restore()) })
+    const back = dns.default.lookup === doubles.lookup
+      && dnsPromises.default.lookup === doubles.promisesLookup
+      && dns.Resolver.prototype.resolve4 === doubles.resolve4
+      && dnsPromises.Resolver.prototype.resolveTxt === doubles.resolveTxt
+    results.push({ label: 'originals-back', outcome: back ? 'YES' : 'NO' })`, { before: DOUBLES });
+  assert.equal(status, 0, stderr?.slice(0, 700));
+  const outcome = Object.fromEntries(output.results.map((r) => [r.label, r.outcome]));
+  assert.equal(outcome['replaced-while-installed'], 'YES');
+  assert.equal(outcome.restore, 'true');
+  assert.equal(outcome['originals-back'], 'YES');
+});
+
+test("a promisified lookup keeps Node's own { address, family } shape", () => {
+  // Node marks dns.lookup with an own symbol that tells util.promisify to
+  // resolve { address, family }. A wrapper that drops it silently changes
+  // every promisified caller. The double carries the REAL lookup's symbols and
+  // is installed BEFORE the observer, so the observer captures it.
+  const { status, output, stderr } = run(`
+    const promisified = util.promisify(dns.default.lookup)
+    const value = await bounded(promisified('localhost'), 'promisified lookup')
+    results.push({ label: 'promisified', outcome: JSON.stringify(value) })
+    results.push({ label: 'captured', outcome: delegated.length === 1 ? 'DOUBLE_REACHED' : String(delegated.length) })
+    results.push({ label: 'no-custom-bypass', outcome: util.promisify.custom in dns.default.lookup ? 'BYPASS' : 'JUDGED' })`,
+  { before: `
+    const dns = await import('node:dns')
+    const util = await import('node:util')
+    const realLookup = dns.default.lookup
+    const delegated = []
+    const marked = function markedLookupDouble(hostname, options, callback) {
+      delegated.push(hostname)
+      const done = typeof options === 'function' ? options : callback
+      setImmediate(() => done(null, '127.0.0.1', 4))
+    }
+    for (const symbol of Object.getOwnPropertySymbols(realLookup)) {
+      Object.defineProperty(marked, symbol, Object.getOwnPropertyDescriptor(realLookup, symbol))
+    }
+    dns.default.lookup = marked
+    ${BOUNDED}` });
+  assert.equal(status, 0, stderr?.slice(0, 700));
+  const outcome = Object.fromEntries(output.results.map((r) => [r.label, r.outcome]));
+  assert.equal(outcome.promisified, JSON.stringify({ address: '127.0.0.1', family: 4 }));
+  assert.equal(outcome.captured, 'DOUBLE_REACHED');
+  assert.equal(outcome['no-custom-bypass'], 'JUDGED');
+  assert.deepEqual(output.allowed.map((a) => [a.transport, a.target]), [['dns', 'localhost']]);
+});
+
+// Reflection only: nothing here is called. Walks each holder's prototype chain
+// so a method inherited from a base class is not missed.
+const DNS_HOLDERS = [['dns', dns], ['promises', dnsPromises],
+  ['Resolver', dns.Resolver.prototype], ['promisesResolver', dnsPromises.Resolver.prototype]];
+const resolverReaching = (holder) => {
+  const names = new Set();
+  for (let at = holder; at !== null && at !== Object.prototype; at = Object.getPrototypeOf(at)) {
+    for (const name of Object.getOwnPropertyNames(at)) {
+      if (/^(lookup|resolve|reverse)/.test(name) && typeof holder[name] === 'function') names.add(name);
+    }
+  }
+  return [...names].sort();
+};
+
+test('every resolver-reaching DNS method on all four families is in the covered set', () => {
+  const missing = [];
+  let seen = 0;
+  for (const [where, holder] of DNS_HOLDERS) {
+    for (const name of resolverReaching(holder)) {
+      seen += 1;
+      if (!DNS_METHODS.includes(name)) missing.push(`${where}.${name}`);
+    }
+  }
+  assert.ok(seen >= 4 * 10, `only ${seen} methods were found, so the walk itself is suspect`);
+  assert.deepEqual(missing, [], 'an unlisted method goes unjudged and unrecorded');
+});
+
+// Every covered method on every family, replaced BEFORE the observer by a
+// double that records being reached. A refusal must reach none of them.
+const ALL_DOUBLES = `
+    const dns = await import('node:dns')
+    const dnsPromises = await import('node:dns/promises')
+    const reached = []
+    const families = [['dns', dns.default, 'callback'], ['promises', dnsPromises.default, 'promise'],
+      ['Resolver', dns.Resolver.prototype, 'callback'],
+      ['promisesResolver', dnsPromises.Resolver.prototype, 'promise']]
+    for (const [where, holder, style] of families) {
+      for (const method of ${JSON.stringify(DNS_METHODS)}) {
+        if (typeof holder[method] !== 'function') continue
+        holder[method] = style === 'callback'
+          ? function callbackDouble(...args) {
+            reached.push(where + '.' + method)
+            const done = args.at(-1)
+            if (typeof done === 'function') setImmediate(done, null, 'from-double')
+          }
+          : function promiseDouble() {
+            reached.push(where + '.' + method)
+            return Promise.resolve('from-double')
+          }
+      }
+    }`;
+
+test('a refusal keeps each family\'s own shape: callbacks called back later, promises rejected', () => {
+  // The callback families refuse through the callback, never synchronously; the
+  // promise families refuse by REJECTING, never by throwing. A promise Resolver
+  // wrapped as a callback API would throw here, and nothing else would notice.
+  const { status, output, stderr } = run(`
+    const shapes = []
+    for (const [where, holder, style] of families) {
+      const receiver = where === 'Resolver' ? new dns.Resolver()
+        : where === 'promisesResolver' ? new dnsPromises.Resolver() : holder
+      for (const method of ${JSON.stringify(DNS_METHODS)}) {
+        if (typeof holder[method] !== 'function') continue
+        const target = method === 'lookupService' || method === 'reverse' ? '203.0.113.7' : 'example.com'
+        const extra = method === 'lookupService' ? [443] : []
+        let shape
+        if (style === 'callback') {
+          let afterCall = false
+          let returned
+          const answer = new Promise((resolve) => {
+            try {
+              returned = receiver[method](target, ...extra, (error) => resolve({ error, sync: !afterCall }))
+            } catch (error) { resolve({ threw: error }) }
+            afterCall = true
+          })
+          const got = await bounded(answer, method)
+          shape = got.never ? 'NEVER_CALLED' : got.threw ? 'THREW'
+            : got.sync ? 'CALLED_SYNCHRONOUSLY'
+            : !(got.error instanceof Haw70NetworkDenied) ? 'NOT_DENIED'
+            : returned !== undefined ? 'RETURNED_A_VALUE' : 'CALLED_BACK_DENIED'
+        } else {
+          let value
+          try { value = receiver[method](target, ...extra) } catch { shape = 'THREW' }
+          if (shape === undefined) {
+            if (!(value instanceof Promise)) shape = 'NOT_A_PROMISE'
+            else {
+              const got = await bounded(value.then(() => ({ resolved: true }), (error) => ({ error })), method)
+              shape = got.never ? 'NEVER_SETTLED' : got.resolved ? 'RESOLVED'
+                : got.error instanceof Haw70NetworkDenied ? 'REJECTED_DENIED' : 'REJECTED_OTHER'
+            }
+          }
+        }
+        shapes.push([where, method, shape])
+      }
+    }
+    results.push({ label: 'shapes', outcome: JSON.stringify(shapes) })
+    results.push({ label: 'reached', outcome: JSON.stringify(reached) })`,
+  { before: `${ALL_DOUBLES}\n${BOUNDED}` });
+  assert.equal(status, 0, stderr?.slice(0, 700));
+  const outcome = Object.fromEntries(output.results.map((r) => [r.label, r.outcome]));
+  const shapes = JSON.parse(outcome.shapes);
+  const expected = DNS_HOLDERS.flatMap(([where, holder]) => DNS_METHODS
+    .filter((method) => typeof holder[method] === 'function')
+    .map((method) => [where, method,
+      where === 'dns' || where === 'Resolver' ? 'CALLED_BACK_DENIED' : 'REJECTED_DENIED']));
+  assert.ok(expected.length >= 4 * 10, 'the families must actually have been walked');
+  assert.deepEqual(shapes, expected);
+  assert.deepEqual(JSON.parse(outcome.reached), [], 'a refused name must never reach the original');
+  assert.equal(output.denied.length, expected.length, 'every refusal is recorded');
+});
+
+test('util.promisify cannot reach a captured original\'s custom form around the judge', () => {
+  // The observer carries the original's own symbols, EXCEPT util.promisify.custom.
+  // Here the captured original DOES carry one: copied across, util.promisify
+  // would hand back that function itself and no call would ever be judged.
+  const { status, output, stderr } = run(`
+    const promisified = util.promisify(dns.default.lookup)
+    results.push(await attempt('refused', () => bounded(promisified('example.com'), 'refused')))
+    const value = await bounded(promisified('localhost'), 'permitted')
+    results.push({ label: 'permitted', outcome: JSON.stringify(value) })
+    results.push({ label: 'custom-carried', outcome: util.promisify.custom in dns.default.lookup ? 'YES' : 'NO' })
+    results.push({ label: 'custom-reached', outcome: JSON.stringify(customReached) })
+    results.push({ label: 'double-reached', outcome: JSON.stringify(doubleReached) })`,
+  { before: `
+    const dns = await import('node:dns')
+    const util = await import('node:util')
+    const customReached = []
+    const doubleReached = []
+    const original = function lookupWithCustom(hostname, options, callback) {
+      doubleReached.push(hostname)
+      const done = typeof options === 'function' ? options : callback
+      setImmediate(() => done(null, '127.0.0.1', 4))
+    }
+    Object.defineProperty(original, util.promisify.custom, {
+      value: async (hostname) => { customReached.push(hostname); return 'from-custom' },
+    })
+    dns.default.lookup = original
+    ${BOUNDED}` });
+  assert.equal(status, 0, stderr?.slice(0, 700));
+  const outcome = Object.fromEntries(output.results.map((r) => [r.label, r.outcome]));
+  assert.equal(outcome.refused, 'DENIED', 'a promisified call is judged like any other');
+  assert.equal(outcome['custom-carried'], 'NO');
+  assert.equal(outcome['custom-reached'], '[]', 'the custom form must never be reached');
+  assert.equal(outcome.permitted, JSON.stringify('127.0.0.1'), 'a permitted call still completes');
+  assert.equal(outcome['double-reached'], JSON.stringify(['localhost']));
+  assert.deepEqual(output.denied.map((a) => [a.transport, a.target]), [['dns', 'example.com']]);
 });

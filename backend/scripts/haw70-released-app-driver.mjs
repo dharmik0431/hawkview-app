@@ -139,11 +139,17 @@ function out(message) { process.stdout.write(`${JSON.stringify(message)}\n`); }
 /**
  * THE OWNERSHIP CONTRACT FOR STARTUP AND SHUTDOWN.
  *
- * Run 46969192306 measured why this is needed. `ready` timed out, the parent's
- * `finally` called `stop()`, and that shutdown SUCCEEDED: it found nothing
- * registered on the state object, answered `drained: true`, restored the
- * transport observer and exited 0 -- while `construct()` was still suspended
- * inside the child. A false drain and a premature restore actually happened.
+ * Why, at the strength it was observed. In run 46969192306 `ready` timed out
+ * and the test reported that timeout, not a shutdown failure (MEASURED). So the
+ * parent's `finally` called `stop()` and that shutdown returned normally
+ * (INFERRED from control flow): the old version closed only what was already
+ * registered on its state object, answered `drained: true` and restored the
+ * transport observer without ever joining `construct()` (INFERRED from its
+ * source). Whether `construct()` was still suspended then, at which stage and
+ * holding what, was NOT measured. The defect does not depend on it: a
+ * shutdown that cannot know whether a startup is in flight must not call
+ * itself drained. Run 46986892168 at 4c8a43e then measured this contract
+ * refusing exactly that, after identity-endpoint exceeded its bound.
  *
  * So acquisitions are funnelled through `adopt`, which closes anything
  * acquired after shutdown began, and shutdown JOINS the startup instead of
@@ -524,7 +530,8 @@ const operations = {
    * and every close succeeded. When the drain cannot be proved the observer
    * stays installed, the confinement is retained and this call FAILS -- it
    * does not answer `drained: true` over a startup that is still running,
-   * which is exactly what was measured in run 46969192306.
+   * which, inferred from run 46969192306's control flow and the old source,
+   * is what the previous version could do.
    *
    * The first failure is preserved and re-thrown on every later call, so a
    * caller cannot retry its way to success.

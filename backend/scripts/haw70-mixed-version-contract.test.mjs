@@ -245,10 +245,28 @@ test('the PostgreSQL fixture client is closed independently of the child', () =>
   // THE CLEANUP THAT WAS ACTUALLY MEANT. `f.end()` sat after `old.stop()` in
   // one finally block, so a throwing stop skipped it and leaked the fixture
   // connection. Each is now closed on its own.
-  assert.match(code.witness, /finally \{[\s\S]*?await f\.end\(\)/,
-    'the fixture client must be closed even when the child stop throws');
   const finallyBlock = /\} finally \{([\s\S]*?)\n  \}\)/.exec(code.witness)?.[1] ?? '';
-  assert.match(finallyBlock, /try/, 'the two closes must not share one unguarded sequence');
+  assert.match(finallyBlock, /await settleHaw70Witness\(\{\s*\n\s*primary,/,
+    'both closes are settled together, each run whatever the other did');
+  assert.match(finallyBlock, /haw70StopCleanup\(old, \(line\) => context\.diagnostic\(line\)\),/,
+    'the child stop is the client cleanup that reports the observed close');
+  assert.match(code.client, /label: 'released application stop',/);
+  assert.match(finallyBlock, /\{ label: 'fixture end', run: \(\) => f\.end\(\) \}/,
+    'the fixture client must be closed even when the child stop throws');
+});
+
+test('the primary failure is kept beside every cleanup failure, never replaced', () => {
+  // Run 46986892168's verdict read "refused shutdown" because the finally threw
+  // the stop failure over the ready failure, and a fixture-end failure was
+  // dropped whenever the stop had already failed.
+  assert.match(code.witness, /\} catch \(error\) \{[\s\S]{0,200}primary = \{ error \}\s*\n\s*\} finally \{/,
+    'the scenario failure must be captured, not left to be replaced');
+  assert.equal(/stopFailure/.test(code.witness), false, 'no single slot may hold the one failure reported');
+  assert.equal(/throw stopFailure/.test(code.witness), false);
+  assert.match(code.witness, /secrets: \[schedulerSecret\]/, 'the report scrubs the secret the witness holds');
+  assert.match(code.client, /if \(primary !== undefined\) throw primary\.error/,
+    'a primary alone is re-thrown as itself');
+  assert.match(code.client, /the primary first, then every cleanup failure in order/);
 });
 
 test('the witness declares its scenario and names what is still undeclared', () => {
@@ -709,18 +727,22 @@ test('child startup is inside the region that guarantees fixture cleanup', () =>
     'startup must happen inside the try, so a throw still reaches f.end()');
   assert.equal(code.witness.includes('const old = await Haw70ReleasedAppClient.start('), false,
     'startup must not sit between the fixture acquisition and the try');
-  assert.match(code.witness,
-    /if \(old !== undefined\) \{\s*\n\s*try \{\s*\n\s*const drain = await old\.stop\(\)/,
-    'the finally must stop a child that was started and skip one that never was');
+  assert.match(code.client,
+    /if \(app === undefined\) return\s*\n\s*try \{\s*\n\s*const drain = await app\.stop\(\)/,
+    'the stop cleanup must stop a child that was started and skip one that never was');
+  assert.match(code.client,
+    /\} finally \{\s*\n\s*diagnostic\(app\.exit === undefined \? 'child close: not observed'/,
+    'the observed close must be reported whether or not the drain was proved');
   // AND THE EVIDENCE COMES FIRST. Emitting it after the close would lose the
-  // liveness and the last phase of the child whose silence is being explained,
-  // which is what made run 46969192306 undiagnosable.
+  // liveness and the last phase of the child whose silence is being explained.
+  // Run 46969192306's timeout carried neither: by the 4ed4534 source, its child
+  // emitted no phase markers and its timeout message named only the command.
   const evidenceAt = code.witness.indexOf('const evidence = old.evidence()');
-  const stopAt = code.witness.indexOf('await old.stop()');
+  const stopAt = code.witness.indexOf('haw70StopCleanup(old,');
   assert.ok(evidenceAt > 0, 'the finally must read the client evidence');
   assert.ok(evidenceAt < stopAt, 'the evidence must be emitted before anything is closed');
-  const fin = code.witness.indexOf('await f.end()', start);
-  assert.ok(fin > start, 'the fixture must still be released after the child is stopped');
+  const fin = code.witness.indexOf("{ label: 'fixture end', run: () => f.end() }", start);
+  assert.ok(fin > stopAt, 'the fixture must still be released after the child is stopped');
 });
 
 test('a failure after the spawn kills the child it created', () => {
@@ -821,12 +843,13 @@ test('the production image build can resolve everything the witness imports', ()
 // ===========================================================================
 // THE STARTUP/SHUTDOWN OWNERSHIP CONTRACT.
 //
-// Run 46969192306 measured the failure these bind. `ready` timed out, the
-// parent called `stop()`, and that shutdown SUCCEEDED -- it found nothing
-// registered on the driver's state object, answered `drained: true`, restored
-// the transport observer and exited 0, while `construct()` was still suspended
-// inside the child. These are source bindings; the executable controls in
-// `haw70-startup-lifecycle.test.mjs` drive the same code.
+// Run 46969192306 timed out on `ready` and reported that timeout (measured).
+// By control-flow inference and the old source, the parent's `stop()` then
+// returned normally, after a shutdown that answered `drained: true` and
+// restored the transport observer without joining `construct()`; the
+// startup's actual state at that moment was not measured. These are source
+// bindings; the executable controls in `haw70-startup-lifecycle.test.mjs`
+// drive the same code.
 // ===========================================================================
 
 test('every startup acquisition goes through one funnel, and nothing else can own', () => {
@@ -1031,6 +1054,14 @@ test('the executed startup controls are present and drive the real modules', () 
     'an errored write callback settles its command once, whichever event wins the race',
     'backpressure is not a failure: the command stays queued and is answered',
     'the input stream error event is recorded, never thrown',
+    'cleanup ownership: nothing failed, so every cleanup runs and nothing is thrown',
+    'cleanup ownership: a primary failure alone is re-thrown as itself, after every cleanup ran',
+    'cleanup ownership: a cleanup failure alone is reported, and the later cleanup still ran',
+    'cleanup ownership: primary, child stop and fixture end all fail, and all three are reported',
+    'cleanup ownership: a long primary keeps its headline AND its tail beside a cleanup failure',
+    'stop cleanup: a refused drain still reports the close it observed, beside the primary',
+    'stop cleanup: a clean drain reports the drain and then the close',
+    'stop cleanup: no close observed is said so, and a child never started is skipped',
   ]) {
     assert.ok(lifecycleControls.includes(`test('${control}'`), `the control ${control} is missing`);
   }

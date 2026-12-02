@@ -1,16 +1,20 @@
 /**
  * ONE OWNERSHIP CONTRACT FOR STARTUP AND SHUTDOWN.
  *
- * WHY THIS EXISTS, as measured rather than supposed. In run 46969192306 the
- * witness timed out waiting for `ready`, and the parent's `finally` then called
- * `stop()`. That shutdown SUCCEEDED: the child answered `drained: true`,
- * restored the transport observer and exited 0 -- while `construct()` was still
- * suspended somewhere inside it, because the old shutdown closed only what was
- * already assigned to its state object and never joined the startup it was
- * racing. So a false drain and a premature observer restore actually happened,
- * on a real runner, and the suspended startup was free to resume afterwards and
- * acquire a JWKS server, a Nest application or a bound listener with nobody
- * left to close them.
+ * WHY THIS EXISTS, at the strength it was observed. In run 46969192306 the
+ * witness timed out waiting for `ready`, and the test reported that timeout
+ * rather than any shutdown failure (MEASURED). So the parent's `finally` called
+ * `stop()` and that shutdown returned normally (INFERRED from control flow): by
+ * the old source, it closed only what was already assigned to its state
+ * object, answered `drained: true` and restored the transport observer without
+ * ever joining the startup it was racing. Whether `construct()` was still
+ * suspended at that moment, at which stage and holding what, was NOT measured.
+ * The defect does not depend on it: a shutdown that cannot know whether a
+ * startup is in flight must not call itself drained, and a startup resuming
+ * afterwards could acquire a JWKS server, a Nest application or a bound
+ * listener with nobody left to close them. Run 46986892168 at 4c8a43e later
+ * MEASURED this contract doing the opposite: identity-endpoint exceeded its
+ * bound, the join could not complete, and shutdown refused to report a drain.
  *
  * THE TWO RULES THIS MODULE ENFORCES, and they are deliberately not symmetric:
  *

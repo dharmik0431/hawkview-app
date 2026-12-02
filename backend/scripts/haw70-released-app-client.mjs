@@ -130,6 +130,104 @@ export function readHaw70Marker(message) {
 }
 
 /**
+ * THE WITNESS'S FAILURE OWNERSHIP. Every cleanup runs, in order, whatever
+ * failed before it, and no failure is lost:
+ *
+ *  - nothing failed: returns.
+ *  - only the primary failed: the primary ITSELF is re-thrown, unchanged, so
+ *    the verdict shows its own report -- an assertion's diff, or a protocol
+ *    failure's evidence.
+ *  - any cleanup failed: ONE `Haw70WitnessFailure` names the primary first,
+ *    when there was one, then every cleanup failure in order, each redacted
+ *    (including the secrets handed in) and bounded at both ends, so the
+ *    headline of a long failure survives beside its tail.
+ *
+ * A cleanup failure thrown from a `finally` used to REPLACE the primary. Run
+ * 46986892168's verdict read "refused shutdown" while the startup phase that
+ * actually failed survived only in the markers, and a fixture-end failure was
+ * dropped whenever the stop had already failed.
+ *
+ * @param input.primary   `{ error }` when the scenario failed, else undefined.
+ * @param input.cleanups  `[{ label, run }]`, each run regardless of the others.
+ * @param input.secrets   values to scrub by identity from every reported text.
+ */
+export async function settleHaw70Witness({ primary, cleanups, secrets = [] }) {
+  if (!Array.isArray(cleanups) || cleanups.some((cleanup) =>
+    typeof cleanup?.label !== 'string' || typeof cleanup?.run !== 'function')) {
+    throw new TypeError('every cleanup needs a label and a run function')
+  }
+  const failures = []
+  for (const { label, run } of cleanups) {
+    try {
+      await run()
+    } catch (error) {
+      failures.push({ label, error })
+    }
+  }
+  if (failures.length === 0) {
+    if (primary !== undefined) throw primary.error
+    return
+  }
+  const describe = (error) => {
+    const name = error instanceof Error ? error.name : typeof error
+    const text = error instanceof Error ? error.message : String(error)
+    // REDACTED WHOLE, THEN BOUNDED AT BOTH ENDS. A tail-only bound kept the
+    // stderr end of a protocol failure and dropped its headline -- the command,
+    // the last phase and the liveness -- which is the primary this exists to
+    // keep. Redacting before cutting means no cut can expose part of a secret.
+    return `${name}: ${boundHaw70Report(redactHaw70Text(text, Number.POSITIVE_INFINITY, secrets) ?? '')}`
+  }
+  const parts = []
+  if (primary !== undefined) parts.push({ role: 'primary', label: 'scenario', text: describe(primary.error) })
+  for (const { label, error } of failures) parts.push({ role: 'cleanup', label, text: describe(error) })
+  const failure = new Error([
+    `${parts.length} failure${parts.length === 1 ? '' : 's'}: the primary first, then every cleanup failure in order`,
+    ...parts.map((part) => `${part.role === 'primary' ? 'primary' : `cleanup ${part.label}`}: ${part.text}`),
+  ].join('\n  '))
+  failure.name = 'Haw70WitnessFailure'
+  failure.failures = parts
+  throw failure
+}
+
+/** How much of one reported failure is kept from each end. */
+const HAW70_REPORT_HEAD = 600
+const HAW70_REPORT_TAIL = 600
+
+/** Keep the head AND the tail of already-redacted text, never only one end. */
+function boundHaw70Report(text) {
+  if (text.length <= HAW70_REPORT_HEAD + HAW70_REPORT_TAIL) return text
+  const omitted = text.length - HAW70_REPORT_HEAD - HAW70_REPORT_TAIL
+  return `${text.slice(0, HAW70_REPORT_HEAD)}[${omitted} middle characters omitted]`
+    + `${text.slice(-HAW70_REPORT_TAIL)}`
+}
+
+/**
+ * The witness's stop cleanup, here rather than inline so a nonconnecting
+ * control can drive it. THE CLOSE THAT WAS ACTUALLY OBSERVED is emitted
+ * whether or not the drain was proved: a failed stop throws, and without the
+ * `finally` the only close evidence would be lost with it. A child that was
+ * never started is skipped.
+ *
+ * @param app         the started client, or undefined if startup never got one.
+ * @param diagnostic  where each evidence line goes.
+ */
+export function haw70StopCleanup(app, diagnostic) {
+  return {
+    label: 'released application stop',
+    run: async () => {
+      if (app === undefined) return
+      try {
+        const drain = await app.stop()
+        diagnostic(`child drained: exit ${drain.code}/${drain.signal}`)
+      } finally {
+        diagnostic(app.exit === undefined ? 'child close: not observed'
+          : `child close observed: exit ${app.exit.code}/${app.exit.signal}`)
+      }
+    },
+  }
+}
+
+/**
  * THE ENVELOPE IS VALIDATED BEFORE ANY FIELD IS READ. The child's stdout is
  * arbitrary JSON: `null`, a number, a string or an array all parse, and reading
  * `.id` off `null` threw inside the line handler and took the parent down with

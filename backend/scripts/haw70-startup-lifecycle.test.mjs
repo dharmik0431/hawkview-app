@@ -9,7 +9,8 @@ import {
   HAW70_DEFAULT_BOUNDS, HAW70_PARENT_BOUNDS, HAW70_RESOURCE_KINDS, HAW70_STARTUP_PHASES,
 } from './haw70-startup-lifecycle.mjs';
 import {
-  Haw70ReleasedAppClient, readHaw70Marker, redactHaw70Text, HAW70_TAIL_LIMIT,
+  Haw70ReleasedAppClient, haw70StopCleanup, readHaw70Marker, redactHaw70Text, settleHaw70Witness,
+  HAW70_TAIL_LIMIT,
 } from './haw70-released-app-client.mjs';
 
 /**
@@ -21,10 +22,11 @@ import {
  * witness uses, given a fake child over real streams. Nothing is connected, no
  * application is booted, no database is touched and no provider is called.
  *
- * WHAT THEY ARE FOR. Run 46969192306 timed out on `ready`, and the shutdown
- * that followed answered `drained: true`, restored the transport observer and
- * exited 0 while `construct()` was still suspended. Every control below holds
- * one half of that: an acquisition that lands after shutdown began is undone by
+ * WHAT THEY ARE FOR. Run 46969192306 timed out on `ready` (measured); by
+ * control-flow inference and the old source, the shutdown that followed
+ * answered `drained: true` and restored the transport observer without joining
+ * a startup that may still have been in flight (its state was not measured).
+ * Every control below holds one half of that: an acquisition that lands after shutdown began is undone by
  * its acquirer, and a shutdown that cannot join the startup refuses to call the
  * drain proved.
  *
@@ -180,7 +182,9 @@ test('a startup still running cannot be called drained, and the observer is reta
   assert.match(drain.error.message, /startup not joined/);
   assert.match(drain.error.message, /nest-factory/);
   // THE OBSERVER STAYS INSTALLED. This is the half that matters most: handing
-  // the transports back while an acquisition is unresolved is what was measured.
+  // the transports back while an acquisition is unresolved is what the old
+  // source permitted. That run 46969192306 did so is inferred from that source
+  // and its control flow; neither the restore nor the acquisition was measured.
   assert.equal(h.restoreCalls, 0);
   assert.equal(h.order.includes('restore'), false);
 
@@ -831,4 +835,174 @@ test('the secret the client is given never reaches its evidence', async () => {
   const rendered = `${outcome.error.message}\n${JSON.stringify(outcome.error.evidence)}`;
   assert.equal(rendered.includes(secret), false, 'the scheduler secret reached the evidence');
   assert.match(rendered, /redacted-environment-value/);
+});
+
+// ===========================================================================
+// FAILURE OWNERSHIP FOR THE WITNESS'S CLEANUP. The real settleHaw70Witness,
+// driven with injected faults. Nothing here connects to anything.
+// ===========================================================================
+
+const cleanupFixture = (faults = {}) => {
+  const ran = [];
+  const make = (label) => ({ label, run: async () => {
+    ran.push(label);
+    await new Promise((resolve) => setImmediate(resolve));
+    if (faults[label] !== undefined) throw faults[label];
+  } });
+  return { ran, cleanups: [make('released application stop'), make('fixture end')] };
+};
+
+test('cleanup ownership: nothing failed, so every cleanup runs and nothing is thrown', async () => {
+  const { ran, cleanups } = cleanupFixture();
+  assert.equal(await settleHaw70Witness({ primary: undefined, cleanups }), undefined);
+  assert.deepEqual(ran, ['released application stop', 'fixture end']);
+});
+
+test('cleanup ownership: a primary failure alone is re-thrown as itself, after every cleanup ran', async () => {
+  const { ran, cleanups } = cleanupFixture();
+  const primary = new assert.AssertionError({ message: 'ready was refused', actual: 1, expected: 2 });
+  const outcome = await settled(settleHaw70Witness({ primary: { error: primary }, cleanups }));
+  assert.equal(outcome.state, 'rejected');
+  assert.equal(outcome.error, primary, 'the primary itself, so its own report is the verdict');
+  assert.deepEqual(ran, ['released application stop', 'fixture end']);
+});
+
+test('cleanup ownership: a cleanup failure alone is reported, and the later cleanup still ran', async () => {
+  const stop = new Error('HAW70_SHUTDOWN_INCOMPLETE: startup not joined: identity-endpoint still unresolved');
+  const { ran, cleanups } = cleanupFixture({ 'released application stop': stop });
+  const outcome = await settled(settleHaw70Witness({ primary: undefined, cleanups }));
+  assert.equal(outcome.state, 'rejected');
+  assert.equal(outcome.error.name, 'Haw70WitnessFailure');
+  assert.deepEqual(ran, ['released application stop', 'fixture end'], 'the fixture must still be ended');
+  assert.deepEqual(outcome.error.failures.map((part) => [part.role, part.label]),
+    [['cleanup', 'released application stop']]);
+  assert.match(outcome.error.message, /^1 failure: /);
+  assert.match(outcome.error.message, /cleanup released application stop: Error: HAW70_SHUTDOWN_INCOMPLETE/);
+});
+
+test('cleanup ownership: primary, child stop and fixture end all fail, and all three are reported', async () => {
+  const handed = 'haw70-mixed-handed-secret-value-0001';
+  const primary = new Error('released application did not answer ready: phase identity-endpoint');
+  const stop = new Error(`refused shutdown; SCHEDULER_SHARED_SECRET=${handed}; the child echoed ${handed}`);
+  const end = new Error(`Connection terminated: postgres://hawkview_ci:s3cr3t@127.0.0.1:5432/x ${'context '.repeat(400)}`);
+  const { ran, cleanups } = cleanupFixture({ 'released application stop': stop, 'fixture end': end });
+  const outcome = await settled(settleHaw70Witness({ primary: { error: primary }, cleanups, secrets: [handed] }));
+  assert.equal(outcome.state, 'rejected');
+  assert.deepEqual(ran, ['released application stop', 'fixture end'], 'every cleanup ran');
+  const error = outcome.error;
+  assert.equal(error.name, 'Haw70WitnessFailure');
+  assert.deepEqual(error.failures.map((part) => [part.role, part.label]), [
+    ['primary', 'scenario'], ['cleanup', 'released application stop'], ['cleanup', 'fixture end']]);
+  const lines = error.message.split('\n');
+  assert.match(lines[0], /^3 failures: the primary first/);
+  assert.match(lines[1], /primary: Error: released application did not answer ready: phase identity-endpoint/,
+    'the primary is reported FIRST, not replaced by the shutdown failure');
+  assert.match(lines[2], /cleanup released application stop: /);
+  assert.match(lines[3], /cleanup fixture end: /);
+  for (const leaked of [handed, 's3cr3t']) {
+    assert.equal(error.message.includes(leaked), false, `the report leaked ${leaked}`);
+    assert.equal(JSON.stringify(error.failures).includes(leaked), false);
+  }
+  // REDACTED, NOT MERELY CUT OFF. The credential sits at the START of a long
+  // message, inside the kept head, so its absence above is the redaction's
+  // doing; the marker proves the pattern ran.
+  assert.match(lines[3], /cleanup fixture end: Error: Connection terminated: \[redacted-url-with-authority\]/);
+  // The bare echo matches no pattern, so only the identity scrub removes it.
+  assert.match(lines[2], /the child echoed \[redacted-known-secret\]/, 'the handed secret is scrubbed by identity');
+  assert.match(lines[3], /\[\d+ middle characters omitted\]/);
+  assert.ok(lines[3].length < HAW70_TAIL_LIMIT + 200, 'every part is bounded');
+  assert.equal('cause' in error || 'errors' in error, false, 'no raw error rides along to be printed');
+});
+
+test('cleanup ownership: a long primary keeps its headline AND its tail beside a cleanup failure', async () => {
+  // The real client's own ready timeout, with a long stderr: the headline, the
+  // last phase and the liveness lead the message and the stderr tail ends it.
+  // A tail-only bound kept the stderr and dropped exactly what names the
+  // failure, whenever any cleanup also failed.
+  const child = fakeChild();
+  const client = await startClient(child);
+  const answer = settled(client.send('ready', {}, 40));
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  child.say(marker({ event: 'phase-begin', phase: 'identity-endpoint', index: 4 }));
+  child.complain(`${'nest is still listening for something. '.repeat(60)}LAST-STDERR-LINE\n`);
+  const primary = (await answer).error;
+  assert.equal(primary.name, 'Haw70ProtocolFailure');
+  assert.ok(primary.message.length > HAW70_TAIL_LIMIT + 100, 'the primary must be long enough to be cut');
+  const { cleanups } = cleanupFixture({ 'fixture end': new Error('Connection terminated') });
+  const outcome = await settled(settleHaw70Witness({ primary: { error: primary }, cleanups }));
+  assert.equal(outcome.error.name, 'Haw70WitnessFailure');
+  const reported = outcome.error.failures[0];
+  assert.deepEqual([reported.role, reported.label], ['primary', 'scenario']);
+  assert.match(reported.text, /^Haw70ProtocolFailure: released application did not answer ready within 40 ms/,
+    'the headline survives');
+  assert.match(reported.text, /last phase marker: identity-endpoint\/phase-begin/, 'the phase survives');
+  assert.match(reported.text, /child: pid 4242, alive true/, 'the liveness survives');
+  assert.match(reported.text, /LAST-STDERR-LINE\s*$/, 'and so does the end of the stderr');
+  assert.match(reported.text, /\[\d+ middle characters omitted\]/);
+  assert.ok(reported.text.length < HAW70_TAIL_LIMIT + 200, 'still bounded');
+  assert.match(outcome.error.message.split('\n')[1],
+    /^ {2}primary: Haw70ProtocolFailure: released application did not answer ready/,
+    'and the reported verdict leads with it');
+});
+
+test('stop cleanup: a refused drain still reports the close it observed, beside the primary', async () => {
+  // COMPOSED: the real client, the real stop cleanup and the real settle, as
+  // the witness wires them. The child answers shutdown and then closes 70.
+  const child = fakeChild();
+  const client = await startClient(child);
+  child.stdin.on('data', () => {
+    setTimeout(() => {
+      child.say({ id: 1, ok: true, result: { shutdown: true, drained: false } });
+      child.complain('HAW70_SHUTDOWN_INCOMPLETE: startup not joined: identity-endpoint\n');
+      child.finish(70, null);
+    }, 5);
+  });
+  const lines = [];
+  const ended = [];
+  const outcome = await settled(settleHaw70Witness({
+    primary: { error: new Error('ready was refused at identity-endpoint') },
+    cleanups: [haw70StopCleanup(client, (line) => lines.push(line)),
+      { label: 'fixture end', run: () => { ended.push('fixture end'); } }],
+  }));
+  assert.deepEqual(lines, ['child close observed: exit 70/null'],
+    'the observed close is reported even though the drain was not proved');
+  assert.deepEqual(ended, ['fixture end'], 'the fixture is still ended');
+  assert.equal(outcome.error.name, 'Haw70WitnessFailure');
+  assert.deepEqual(outcome.error.failures.map((part) => [part.role, part.label]),
+    [['primary', 'scenario'], ['cleanup', 'released application stop']]);
+  assert.match(outcome.error.failures[1].text, /closed 70\/null rather than draining cleanly/);
+});
+
+test('stop cleanup: a clean drain reports the drain and then the close', async () => {
+  const child = fakeChild();
+  const client = await startClient(child);
+  child.stdin.on('data', () => {
+    setTimeout(() => {
+      child.say({ id: 1, ok: true, result: { shutdown: true, drained: true, observerRestored: true } });
+      child.finish(0, null);
+    }, 5);
+  });
+  const lines = [];
+  const cleanup = haw70StopCleanup(client, (line) => lines.push(line));
+  assert.equal(cleanup.label, 'released application stop');
+  assert.equal(await cleanup.run(), undefined);
+  assert.deepEqual(lines, ['child drained: exit 0/null', 'child close observed: exit 0/null']);
+});
+
+test('stop cleanup: no close observed is said so, and a child never started is skipped', async () => {
+  const refused = new Error('the released application never closed within its bound');
+  const lines = [];
+  const outcome = await settled(haw70StopCleanup({ exit: undefined, stop: async () => { throw refused; } },
+    (line) => lines.push(line)).run());
+  assert.equal(outcome.error, refused, 'the stop failure is the cleanup failure, unchanged');
+  assert.deepEqual(lines, ['child close: not observed']);
+  const none = [];
+  assert.equal(await haw70StopCleanup(undefined, (line) => none.push(line)).run(), undefined);
+  assert.deepEqual(none, [], 'nothing to stop, and nothing claimed about a close');
+});
+
+test('cleanup ownership refuses a cleanup it cannot run, before running any', async () => {
+  const outcome = await settled(settleHaw70Witness({ cleanups: [{ label: 'no run' }] }));
+  assert.equal(outcome.state, 'rejected');
+  assert.equal(outcome.error.name, 'TypeError');
 });

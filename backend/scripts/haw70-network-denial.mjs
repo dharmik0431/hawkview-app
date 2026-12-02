@@ -29,6 +29,7 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import tls from 'node:tls';
+import util from 'node:util';
 
 export class Haw70NetworkDenied extends Error {
   constructor(target) {
@@ -40,10 +41,15 @@ export class Haw70NetworkDenied extends Error {
 
 const LOOPBACK = new Set(['127.0.0.1', '::1', 'localhost', '0:0:0:0:0:0:0:1', '[::1]']);
 
-/** Every DNS method that can reach a resolver, on the module and on Resolver. */
+/**
+ * Every DNS method that can reach a resolver, on the module and on Resolver.
+ * `resolveTlsa` (Node 22.15+) was missing, so it went unjudged and unrecorded;
+ * a control now derives this set from the running Node and fails on any
+ * `lookup*`, `resolve*` or `reverse*` function that is not listed here.
+ */
 export const DNS_METHODS = Object.freeze(['lookup', 'lookupService', 'resolve', 'resolve4',
   'resolve6', 'resolveAny', 'resolveCaa', 'resolveCname', 'resolveMx', 'resolveNaptr',
-  'resolveNs', 'resolvePtr', 'resolveSoa', 'resolveSrv', 'resolveTxt', 'reverse']);
+  'resolveNs', 'resolvePtr', 'resolveSoa', 'resolveSrv', 'resolveTlsa', 'resolveTxt', 'reverse']);
 
 /**
  * The decision, as a pure function, so it can be tested exhaustively without
@@ -72,6 +78,22 @@ const realHttp = {};
 const realDns = {};
 let policy = null;
 let installed = false;
+
+/**
+ * `dns.lookup` and `dns.lookupService` carry Node's promisify metadata as an
+ * own symbol property, which is why `util.promisify(dns.lookup)` resolves
+ * `{ address, family }`. A bare wrapper drops it and silently changes that
+ * shape, so the wrapper carries the original's own symbols. Except
+ * `util.promisify.custom`: copying that would hand `util.promisify` the
+ * original itself, and a promisified call would bypass the judge entirely.
+ */
+const carryOwnSymbols = (wrapper, real) => {
+  for (const symbol of Object.getOwnPropertySymbols(real)) {
+    if (symbol === util.promisify.custom) continue;
+    Object.defineProperty(wrapper, symbol, Object.getOwnPropertyDescriptor(real, symbol));
+  }
+  return wrapper;
+};
 
 const judge = (transport, host, port) => {
   const decision = decideHaw70Destination({ transport, host, port, policy });
@@ -155,33 +177,49 @@ export function installHaw70NetworkDenial(input) {
   // THE DNS SURFACE THE APPLICATION ACTUALLY USES, including Resolver
   // instances. `node:dns/promises` and `dns.promises` are the same object, so
   // patching the prototype once covers both import spellings.
-  const denyCallback = (hostname, rest) => {
-    const callback = rest.find((argument) => typeof argument === 'function');
+  //
+  // A PERMITTED CALL IS DELEGATED, EXACTLY. The earlier wrappers judged a
+  // permitted name and then simply returned: a callback that was never called,
+  // a promise that resolved to undefined. Node's `server.listen(port, host)`
+  // resolves an explicit host through `dns.lookup(address, { all: true },
+  // callback)` and binds only inside that callback, so a permitted loopback
+  // bind could never complete. Now the captured original runs with the
+  // caller's receiver and every argument, so options, results, errors and
+  // callback-versus-promise behaviour are the real API's own. A refused name
+  // never reaches the original, on any of the four families.
+  const asCallback = (real) => carryOwnSymbols(function judgedDnsCallback(hostname, ...rest) {
     try {
       judge('dns', hostname, null);
     } catch (error) {
-      if (callback) { callback(error); return undefined; }
-      throw error;
+      // The callback is the last argument, as Node itself requires. Without
+      // one, the refusal is thrown, as the real API throws for a missing one.
+      const callback = typeof rest.at(-1) === 'function' ? rest.at(-1) : undefined;
+      if (callback === undefined) throw error;
+      // Never synchronously: a real DNS callback is always asynchronous.
+      process.nextTick(callback, error);
+      return undefined;
     }
-    return undefined;
-  };
+    return Reflect.apply(real, this, [hostname, ...rest]);
+  }, real);
+  const asPromise = (real) => carryOwnSymbols(function judgedDnsPromise(hostname, ...rest) {
+    try {
+      judge('dns', hostname, null);
+    } catch (error) {
+      // A promise API refuses by rejecting, never by throwing synchronously.
+      return Promise.reject(error);
+    }
+    return Reflect.apply(real, this, [hostname, ...rest]);
+  }, real);
   for (const method of DNS_METHODS) {
-    if (typeof dns[method] === 'function') realDns[`dns.${method}`] = dns[method];
-    if (typeof dnsPromises[method] === 'function') realDns[`promises.${method}`] = dnsPromises[method];
-    if (typeof dns.Resolver?.prototype?.[method] === 'function') realDns[`Resolver.${method}`] = dns.Resolver.prototype[method];
-    if (typeof dnsPromises.Resolver?.prototype?.[method] === 'function') realDns[`promisesResolver.${method}`] = dnsPromises.Resolver.prototype[method];
-    if (typeof dns[method] === 'function') {
-      dns[method] = (hostname, ...rest) => denyCallback(hostname, rest);
-    }
-    if (typeof dnsPromises[method] === 'function') {
-      dnsPromises[method] = async (hostname) => { judge('dns', hostname, null); };
-    }
-    for (const holder of [dns.Resolver, dnsPromises.Resolver]) {
-      if (holder && typeof holder.prototype?.[method] === 'function') {
-        holder.prototype[method] = method in dnsPromises && holder === dnsPromises.Resolver
-          ? async function denied(hostname) { judge('dns', hostname, null); }
-          : function denied(hostname, ...rest) { return denyCallback(hostname, rest); };
-      }
+    for (const [where, holder, wrap] of [
+      ['dns', dns, asCallback],
+      ['promises', dnsPromises, asPromise],
+      ['Resolver', dns.Resolver?.prototype, asCallback],
+      ['promisesResolver', dnsPromises.Resolver?.prototype, asPromise],
+    ]) {
+      if (typeof holder?.[method] !== 'function') continue;
+      realDns[`${where}.${method}`] = holder[method];
+      holder[method] = wrap(holder[method]);
     }
   }
 

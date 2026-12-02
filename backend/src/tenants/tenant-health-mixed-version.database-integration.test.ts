@@ -8,7 +8,9 @@ import { PrismaClient } from '../generated/prisma/client.js'
 import { publishManagedAuthority } from '../microsoft/managed-connector-authority.js'
 import { assertDisposableTestDatabase } from '../prisma/native-alert-test-database.js'
 import { materializeHaw70ReleasedApp } from '../../scripts/haw70-released-app-materializer.mjs'
-import { Haw70ReleasedAppClient } from '../../scripts/haw70-released-app-client.mjs'
+import {
+  Haw70ReleasedAppClient, haw70StopCleanup, settleHaw70Witness,
+} from '../../scripts/haw70-released-app-client.mjs'
 
 /**
  * OLD AND NEW APPLICATIONS, ONE MIGRATED SCHEMA.
@@ -318,6 +320,7 @@ test('HAW-70 mixed-version: the released application and the candidate share one
     // finally can stop a child that WAS started, and `f.end()` now runs
     // whether or not the application ever came up.
     let old: Haw70ReleasedAppClient | undefined
+    let primary: { error: unknown } | undefined
     try {
       old = await Haw70ReleasedAppClient.start({
         appRoot: materialization.appRoot,
@@ -502,12 +505,18 @@ test('HAW-70 mixed-version: the released application and the candidate share one
         assert.fail(`the released application attempted ${attempt.transport} to ${attempt.target}`)
       }
       context.diagnostic(`outbound attempts observed: ${outbound.attempts.length}`)
+    } catch (error) {
+      // THE PRIMARY FAILURE IS KEPT, NOT REPLACED. It is settled below beside
+      // every cleanup failure, after every cleanup has run.
+      primary = { error }
     } finally {
       // THE EVIDENCE IS EMITTED BEFORE ANYTHING IS CLOSED, and on every path.
-      // Run 46969192306 produced one line about a two-minute silence because
-      // the parent held the child's phase markers, stray stdout and stderr and
-      // then threw them away. These diagnostics are bounded and redacted by
-      // the client itself, so they are safe in a public CI log.
+      // Run 46969192306 reported one line, a two-minute silence on `ready`. By
+      // the 4ed4534 source that was all its timeout could say: the child
+      // emitted no phase markers, the parent dropped every stdout line that was
+      // not JSON, and it reported the stderr it collected only once the child
+      // had closed. These diagnostics are bounded and redacted by the client
+      // itself, so they are safe in a public CI log.
       if (old !== undefined) {
         const evidence = old.evidence()
         context.diagnostic(`child: pid ${evidence.child.pid} alive ${evidence.child.alive}`
@@ -530,24 +539,23 @@ test('HAW-70 mixed-version: the released application and the candidate share one
           }
         }
       }
-      // INDEPENDENT CLOSES. These shared one sequence, so a throwing
-      // `old.stop()` -- which is exactly what a failed drain does -- skipped
-      // `f.end()` and leaked the PostgreSQL fixture connection. The child's
-      // failure is still propagated, after the fixture client is closed.
-      let stopFailure: unknown
-      if (old !== undefined) {
-        try {
-          const drain = await old.stop()
-          context.diagnostic(`child drained: exit ${drain.code}/${drain.signal}`)
-        } catch (error) {
-          stopFailure = error
-        }
-      }
-      try {
-        await f.end()
-      } catch (error) {
-        if (stopFailure === undefined) stopFailure = error
-      }
-      if (stopFailure !== undefined) throw stopFailure
+      // INDEPENDENT CLOSES, AND NO FAILURE LOST. A throwing `old.stop()` --
+      // which is exactly what a failed drain does -- must neither skip
+      // `f.end()` nor replace the primary. Run 46986892168's verdict read
+      // "refused shutdown" while the ready failure survived only in the
+      // markers, and a fixture-end failure was dropped whenever the stop had
+      // already failed. settleHaw70Witness runs both, then re-throws the
+      // primary alone or reports it first beside every cleanup failure.
+      // The stop cleanup emits THE CLOSE THAT WAS ACTUALLY OBSERVED, drained
+      // or not, and skips a child that was never started; it lives in the
+      // client so a nonconnecting control drives it.
+      await settleHaw70Witness({
+        primary,
+        secrets: [schedulerSecret],
+        cleanups: [
+          haw70StopCleanup(old, (line) => context.diagnostic(line)),
+          { label: 'fixture end', run: () => f.end() },
+        ],
+      })
     }
   })
