@@ -104,8 +104,21 @@ class ReleasedApplication {
     else waiter.reject(new Error(String(message.error)))
   }
 
-  /** Bounded: a command that never answers fails the witness rather than hanging it. */
+  /**
+   * Bounded, and REFUSED OUTRIGHT once the child is gone. A command written to
+   * a closed stdin would otherwise sit until its timeout and report a hang,
+   * when the real cause -- the child already ended, with its own status and
+   * stderr -- is already known.
+   */
   send(op: string, payload: Record<string, unknown> = {}, timeoutMs = 120_000): Promise<any> {
+    if (this.spawnError) return Promise.reject(this.spawnError)
+    if (this.exit) {
+      return Promise.reject(new Error(`the released application has already closed ${
+        this.exit.code}/${this.exit.signal}, so ${op} cannot be answered: ${this.exit.stderr}`))
+    }
+    if (this.child.stdin.destroyed || this.child.stdin.writableEnded) {
+      return Promise.reject(new Error(`the released application's input is closed, so ${op} cannot be sent`))
+    }
     const id = this.next++
     const promise = new Promise<any>((resolveValue, reject) => {
       const timer = setTimeout(() => {
@@ -183,7 +196,7 @@ function endpoints(topology: { apiPort: number }) {
   }
 }
 
-async function fixture() {
+async function fixture(context: { diagnostic: (message: string) => void }) {
   const observer = new pg.Client({ connectionString: URL_!, statement_timeout: 25_000 })
   await observer.connect()
   const organizationId = randomUUID()
@@ -229,46 +242,84 @@ async function fixture() {
   // THE MANAGED AUTHORITY, through the REAL publisher.
   //
   // `connection-verification-store.ts` refuses with
-  // MANAGED_CREDENTIAL_CAPTURE_UNAVAILABLE unless the authority carries a
-  // configurationRevision and `credentialReference ===
+  // MANAGED_CREDENTIAL_CAPTURE_UNAVAILABLE unless the captured authority carries
+  // a configurationRevision and `credentialReference ===
   // 'encrypted-secret:<revision>'`, and that refusal happens BEFORE the token
-  // seam is reached -- so without this seed the collection cannot get as far as
-  // LICENSES. Published with a synthetic sealed credential, exactly as
-  // existing-tenant-consent.database-integration.test.ts does, and only ever in
-  // the registered disposable fixture.
+  // seam, so without this the collection cannot reach LICENSES.
+  //
+  // The authority is a GLOBAL SINGLETON in platform_microsoft_connectors, which
+  // this fixture does not own. So it is published only when absent, and the
+  // guard fails closed rather than clobbering whatever else holds it.
   const seeder = new PrismaClient({
     adapter: new PrismaPg({ connectionString: URL_!, max: 2, options: '-c timezone=UTC' }),
   })
-  const revision = randomUUID()
-  const published = await publishManagedAuthority(seeder as never, {
-    expectedRevision: null,
-    revision,
-    operationId: randomUUID(),
-    clientId: randomUUID(),
-    homeTenantId: randomUUID(),
-    credentialExpiresAt: null,
-    sealed: {
-      ciphertext: Buffer.from('synthetic'),
-      initializationVector: Buffer.alloc(12),
-      authenticationTag: Buffer.alloc(16),
-      keyVersion: 1,
-    },
-  } as never)
-  assert.equal((published as { status: string }).status, 'published',
-    'the managed authority must publish, or the collection cannot reach LICENSES')
-  await observer.query(`UPDATE tenant_connections
-      SET client_id = $3::uuid, credential_reference = $4, configuration_revision = $5::uuid
-    WHERE organization_id = $1::uuid AND customer_tenant_id = $2::uuid`,
-  [organizationId, tenantId, randomUUID(), `encrypted-secret:${revision}`, revision])
-    .catch(() => undefined)
+  const owned: { revision?: string } = {}
+  /** Release ONLY what this fixture acquired, and only while it still holds it. */
+  const releaseAuthority = async () => {
+    if (!owned.revision) return
+    const revision = owned.revision
+    owned.revision = undefined
+    // Constrained to this revision: the singleton is reset only if it is still
+    // ours, so a concurrent owner is never disturbed.
+    await observer.query(`UPDATE platform_microsoft_connectors
+        SET configuration_revision = NULL, client_id = NULL
+      WHERE configuration_revision = $1::uuid`, [revision])
+    await observer.query(`DELETE FROM managed_connector_authority_revisions
+      WHERE configuration_revision = $1::uuid`, [revision])
+    // The tracked secret for that revision, by its own immutable reference.
+    await observer.query('DELETE FROM secrets WHERE reference = $1',
+      [`hawkview-managed-revision:${revision}`]).catch(async () => {
+      // Some schemas name it differently; a missing table here must not mask
+      // the rest of the release, but it is reported rather than swallowed.
+      context.diagnostic('managed secret row could not be removed by reference')
+    })
+  }
+  try {
+    const existing = (await observer.query(
+      `SELECT configuration_revision::text AS revision FROM platform_microsoft_connectors`)).rows[0]
+    assert.ok(existing === undefined || existing.revision === null,
+      `the managed authority singleton is already held (revision ${existing?.revision}); `
+        + 'this fixture will not clobber another owner')
+    const revision = randomUUID()
+    const published = await publishManagedAuthority(seeder as never, {
+      expectedRevision: null,
+      revision,
+      operationId: randomUUID(),
+      clientId: randomUUID(),
+      homeTenantId: randomUUID(),
+      credentialExpiresAt: null,
+      sealed: {
+        ciphertext: Buffer.from('synthetic'),
+        initializationVector: Buffer.alloc(12),
+        authenticationTag: Buffer.alloc(16),
+        keyVersion: 1,
+      },
+    } as never)
+    assert.equal((published as { status: string }).status, 'published',
+      'the managed authority must publish, or the collection cannot reach LICENSES')
+    owned.revision = revision
+    // NOTE: there is deliberately no write to tenant_connections here. An
+    // earlier version set a `configuration_revision` column on that table,
+    // which does not exist, behind a silent catch -- so it never did anything
+    // and hid its own failure. The capture reads the GLOBAL authority; no
+    // per-connection replacement write is needed.
+  } catch (error) {
+    // PARTIAL ACQUISITION: release whatever was taken, close both clients, and
+    // re-throw the original cause.
+    await releaseAuthority().catch(() => undefined)
+    await seeder.$disconnect().catch(() => undefined)
+    await observer.end().catch(() => undefined)
+    throw error
+  }
 
   return { observer, organizationId, tenantId, subject, authority, licenseCount, syncState,
-    managedRevision: revision,
-    // SCOPED CLEANUP, and each client closed independently.
+    managedRevision: () => owned.revision,
+    // SCOPED RELEASE, then each client closed independently. A failure in one
+    // stage cannot skip the others, and the first failure is still raised.
     end: async () => {
       const failures: unknown[] = []
-      for (const close of [() => seeder.$disconnect(), () => observer.end()]) {
-        try { await close() } catch (error) { failures.push(error) }
+      for (const stage of [releaseAuthority, () => seeder.$disconnect(), () => observer.end()]) {
+        try { await stage() } catch (error) { failures.push(error) }
       }
       if (failures.length > 0) throw failures[0]
     } }
@@ -303,7 +354,7 @@ test('HAW-70 mixed-version: the released application and the candidate share one
       + ` old client ${materialization.receipt.generatedClient.fileCount} files`)
 
     const schedulerSecret = `haw70-mixed-${randomUUID()}${randomUUID()}`.slice(0, 48)
-    const f = await fixture()
+    const f = await fixture(context)
     const old = await ReleasedApplication.start(materialization.appRoot,
       join(materialization.outputRoot, 'receipt.json'), schedulerSecret)
     try {

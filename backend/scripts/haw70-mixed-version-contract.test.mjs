@@ -249,12 +249,12 @@ test('the causal probes use a form bash can actually open', () => {
   assert.equal(/dev\/tcp\/\$\{target\}/.test(workflow), false,
     'the HOST:PORT form must be gone');
   for (const control of ['internet address', 'unlisted loopback port', 'remote same-port',
-    'ipv6 destination']) {
+    'ipv6 undeclared loopback port']) {
     assert.ok(workflow.includes(`probe '${control}'`), `missing causal control: ${control}`);
   }
-  // Descendant and DNS controls, each by their own counter.
+  // Descendant and UDP controls, each by their own counter.
   assert.match(workflow, /descendant process: REJECT/);
-  assert.match(workflow, /dns resolution: REJECT/);
+  assert.match(workflow, /udp name resolution: REJECT/);
 });
 
 test('the database accept is bound to the registered service, failing closed on ambiguity', () => {
@@ -293,8 +293,12 @@ test('the managed authority is seeded through the real publisher', () => {
   // authority carries configurationRevision and the matching credential
   // reference, so the collection could not reach LICENSES without this.
   assert.match(code.witness, /publishManagedAuthority/);
-  assert.match(code.witness, /encrypted-secret:\$\{revision\}/);
+  // `credentialReference` lives on the AUTHORITY and is set by the publisher.
+  // An earlier assertion here expected the witness to write it onto
+  // tenant_connections, which was the non-existent-column write now removed.
   assert.match(code.witness, /status, 'published'/);
+  assert.match(code.witness, /expectedRevision: null/,
+    'published only when absent, which the guard enforces');
   assert.match(code.witness, /ciphertext: Buffer\.from\('synthetic'\)/,
     'a synthetic sealed credential, as the existing consent fixture uses');
   // And the known USERS delta checkpoint, without which users fails first.
@@ -302,4 +306,56 @@ test('the managed authority is seeded through the real publisher', () => {
   assert.match(code.witness, /@odata\.deltaLink/);
   // Both fixture clients close independently.
   assert.match(code.witness, /seeder\.\$disconnect\(\)/);
+});
+
+test('the causal controls do not depend on an external route or a name cache', () => {
+  // MEASURED LAST RUN: the external IPv6 control reported 0 -> 0, so it proved
+  // nothing. ::1 is locally routable and, with no IPv6 database allowance, an
+  // undeclared ::1 port is rejected by the same chain.
+  assert.match(workflow, /probe 'ipv6 undeclared loopback port' ip6tables ::1 9/);
+  assert.equal(/2606:2800/.test(workflow), false, 'the external IPv6 target must be gone');
+  // A dns.lookup can be answered from NSS or a cache without emitting an
+  // owner-matched datagram at all, so resolution is proven by an actual packet.
+  assert.match(workflow, /socket\.send\(Buffer/);
+  assert.match(workflow, /203\.0\.113\.1/, 'a forbidden literal address, not a name');
+  assert.match(workflow, /udp name resolution: REJECT/);
+  // Every attempt reports its own error, because the previous run suppressed
+  // stderr and left the failure undiagnosable.
+  assert.match(workflow, /attempt said:/);
+  assert.match(workflow, /proves nothing/);
+});
+
+test('the fixture owns only what it acquired, and releases exactly that', () => {
+  // The authority is a global singleton this fixture does not own.
+  assert.match(code.witness, /already held/, 'an absent-singleton guard must fail closed');
+  assert.match(witness, /GLOBAL SINGLETON/, 'and must say why it cannot simply publish');
+  assert.match(code.witness, /WHERE configuration_revision = \$1::uuid/,
+    'the reset must be constrained to this fixture\'s own revision');
+  assert.match(code.witness, /DELETE FROM managed_connector_authority_revisions/);
+  assert.match(code.witness, /hawkview-managed-revision:/, 'the tracked secret is released too');
+  // Partial acquisition releases and closes before re-throwing the cause.
+  // Against the RAW source: the rationale is a comment, and the stripped view
+  // deliberately drops comments. I have now made this mistake twice, so the
+  // rule is: prose lives in `witness`, code lives in `code.witness`.
+  assert.match(witness, /PARTIAL ACQUISITION/);
+  // THE REMOVED WRITE: tenant_connections has no configuration_revision column,
+  // so that update did nothing behind a silent catch.
+  assert.equal(/UPDATE tenant_connections[\s\S]{0,160}configuration_revision/.test(code.witness), false,
+    'the non-existent column write must be gone');
+  // The remaining catches are a DOCUMENTED best-effort release that still
+  // re-throws the original cause; what must not return is a silent catch
+  // hiding a fixture write that never worked.
+  // The precise intent: the non-existent-column write is gone (asserted above),
+  // and the one remaining catch on the release REPORTS rather than swallows.
+  assert.match(code.witness, /could not be removed by reference/,
+    'a release step that cannot complete must say so');
+  assert.match(code.witness, /context\.diagnostic/,
+    'and say it through the test context, not into nothing');
+  assert.match(code.witness, /throw error/, 'the original cause is re-thrown');
+});
+
+test('a command to a dead child is refused, not left to time out', () => {
+  assert.match(code.witness, /has already closed/);
+  assert.match(code.witness, /input is closed, so \$\{op\} cannot be sent/);
+  assert.match(code.witness, /if \(this\.spawnError\) return Promise\.reject/);
 });
