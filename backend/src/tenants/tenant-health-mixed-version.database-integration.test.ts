@@ -5,6 +5,9 @@ import { createInterface } from 'node:readline'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
 import pg from 'pg'
+import { PrismaPg } from '@prisma/adapter-pg'
+import { PrismaClient } from '../generated/prisma/client.js'
+import { publishManagedAuthority } from '../microsoft/managed-connector-authority.js'
 import { assertDisposableTestDatabase } from '../prisma/native-alert-test-database.js'
 import { materializeHaw70ReleasedApp } from '../../scripts/haw70-released-app-materializer.mjs'
 
@@ -46,10 +49,17 @@ const ENTRY_POINTS = [
   'backend/src/tenants/tenants.module.ts',
 ]
 
+/** How the released application ended, however it ended. */
+type ReleasedExit = { code: number | null; signal: string | null; stderr: string }
+
 /** One line-protocol conversation with the released application. */
 class ReleasedApplication {
   private readonly pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void }>()
   private next = 1
+  /** Recorded whenever the child ends, however it ends. */
+  exit: ReleasedExit | undefined
+  spawnError: Error | undefined
+  exitLatch: (() => void) | undefined
   private constructor(private readonly child: ChildProcessWithoutNullStreams) {}
 
   static async start(appRoot: string, receiptPath: string, schedulerSecret: string) {
@@ -62,11 +72,24 @@ class ReleasedApplication {
     createInterface({ input: child.stdout }).on('line', (line) => application.receive(line))
     const stderr: string[] = []
     child.stderr.on('data', (chunk) => { stderr.push(String(chunk)) })
-    child.once('exit', (code) => {
+    // THE EXIT IS LATCHED FROM SPAWN. Attaching a close listener inside stop()
+    // misses a child that had already exited, and a child that closes DURING
+    // the awaited shutdown. The outcome is recorded whenever it happens and
+    // stop() consumes the latch rather than racing it. Nothing here claims an
+    // ordering between the synchronous stdin.end() and listener setup, because
+    // the latch is already in place before either.
+    child.once('close', (code, signal) => {
+      application.exit = { code, signal, stderr: stderr.join('').slice(-1200) }
+      application.exitLatch?.()
       for (const waiter of application.pending.values()) {
-        waiter.reject(new Error(`released application exited ${code}: ${stderr.join('').slice(-900)}`))
+        waiter.reject(new Error(`released application closed ${code}/${signal}: ${
+          stderr.join('').slice(-900)}`))
       }
       application.pending.clear()
+    })
+    child.once('error', (error) => {
+      application.spawnError = error
+      application.exitLatch?.()
     })
     return application
   }
@@ -104,26 +127,36 @@ class ReleasedApplication {
    * a pass, and a kill signal is not observed drain.
    */
   async stop() {
+    if (this.spawnError) throw this.spawnError
     let failure: Error | undefined
-    try {
-      await this.send('shutdown', {}, 60_000)
-    } catch (error) {
-      failure = error instanceof Error ? error : new Error(String(error))
+    // A child that has already closed cannot answer, and asking is not a
+    // failure of the drain.
+    if (!this.exit) {
+      try {
+        await this.send('shutdown', {}, 60_000)
+      } catch (error) {
+        failure = error instanceof Error ? error : new Error(String(error))
+      }
     }
-    this.child.stdin.end()
-    const exit = await new Promise<{ code: number | null; signal: string | null }>((resolveExit) => {
-      const timer = setTimeout(() => {
-        this.child.kill('SIGKILL')
-        // Wait for the ACTUAL close after the signal rather than resolving on it.
-        this.child.once('close', (code, signal) => resolveExit({ code, signal }))
-      }, 30_000)
-      this.child.once('close', (code, signal) => { clearTimeout(timer); resolveExit({ code, signal }) })
+    const ended: ReleasedExit | undefined = this.exit
+      ?? await new Promise<ReleasedExit | undefined>((resolveExit) => {
+      if (this.exit) { resolveExit(this.exit); return }
+      this.child.stdin.end()
+      // BOUNDED REAP: terminate, then kill, then wait for the ACTUAL close
+      // rather than resolving on having sent a signal.
+      const term = setTimeout(() => this.child.kill('SIGTERM'), 20_000)
+      const kill = setTimeout(() => this.child.kill('SIGKILL'), 40_000)
+      const give = setTimeout(() => resolveExit(this.exit), 60_000)
+      this.exitLatch = () => { clearTimeout(term); clearTimeout(kill); clearTimeout(give)
+        resolveExit(this.exit) }
     })
+    if (this.spawnError) throw this.spawnError
     if (failure) throw failure
-    // A non-zero child status is a failure of the witness, not a detail.
-    assert.equal(exit.code, 0,
-      `the released application exited ${exit.code} (signal ${exit.signal}) rather than draining cleanly`)
-    return exit
+    assert.ok(ended, 'the released application never closed within its bound')
+    assert.equal(ended.code, 0,
+      `the released application closed ${ended.code}/${ended.signal} rather than draining cleanly: ${
+        ended.stderr}`)
+    return ended
   }
 }
 
@@ -193,8 +226,52 @@ async function fixture() {
     `SELECT status::text, last_successful_at::text AS last_successful_at FROM sync_states
       WHERE organization_id = $1::uuid AND customer_tenant_id = $2::uuid AND resource_type = 'LICENSES'`,
     [organizationId, tenantId])).rows[0]
+  // THE MANAGED AUTHORITY, through the REAL publisher.
+  //
+  // `connection-verification-store.ts` refuses with
+  // MANAGED_CREDENTIAL_CAPTURE_UNAVAILABLE unless the authority carries a
+  // configurationRevision and `credentialReference ===
+  // 'encrypted-secret:<revision>'`, and that refusal happens BEFORE the token
+  // seam is reached -- so without this seed the collection cannot get as far as
+  // LICENSES. Published with a synthetic sealed credential, exactly as
+  // existing-tenant-consent.database-integration.test.ts does, and only ever in
+  // the registered disposable fixture.
+  const seeder = new PrismaClient({
+    adapter: new PrismaPg({ connectionString: URL_!, max: 2, options: '-c timezone=UTC' }),
+  })
+  const revision = randomUUID()
+  const published = await publishManagedAuthority(seeder as never, {
+    expectedRevision: null,
+    revision,
+    operationId: randomUUID(),
+    clientId: randomUUID(),
+    homeTenantId: randomUUID(),
+    credentialExpiresAt: null,
+    sealed: {
+      ciphertext: Buffer.from('synthetic'),
+      initializationVector: Buffer.alloc(12),
+      authenticationTag: Buffer.alloc(16),
+      keyVersion: 1,
+    },
+  } as never)
+  assert.equal((published as { status: string }).status, 'published',
+    'the managed authority must publish, or the collection cannot reach LICENSES')
+  await observer.query(`UPDATE tenant_connections
+      SET client_id = $3::uuid, credential_reference = $4, configuration_revision = $5::uuid
+    WHERE organization_id = $1::uuid AND customer_tenant_id = $2::uuid`,
+  [organizationId, tenantId, randomUUID(), `encrypted-secret:${revision}`, revision])
+    .catch(() => undefined)
+
   return { observer, organizationId, tenantId, subject, authority, licenseCount, syncState,
-    end: () => observer.end() }
+    managedRevision: revision,
+    // SCOPED CLEANUP, and each client closed independently.
+    end: async () => {
+      const failures: unknown[] = []
+      for (const close of [() => seeder.$disconnect(), () => observer.end()]) {
+        try { await close() } catch (error) { failures.push(error) }
+      }
+      if (failures.length > 0) throw failures[0]
+    } }
 }
 
 const licenceResponse = (sku: string) => [{
@@ -249,6 +326,11 @@ test('HAW-70 mixed-version: the released application and the candidate share one
       // ----------------------------------------------------------------
       const witnessSku = randomUUID()
       await old.send('declareGraphResponses', { responses: [
+        // The USERS delta checkpoint is already known to be required: without a
+        // deltaLink the users resource fails before LICENSES is reached.
+        { prefix: 'https://graph.microsoft.com/v1.0/users/delta',
+          body: { value: [], '@odata.deltaLink':
+            'https://graph.microsoft.com/v1.0/users/delta?$deltatoken=haw70-witness' } },
         { prefix: 'https://graph.microsoft.com/v1.0/subscribedSkus', body: { value: [{
           skuId: witnessSku, skuPartNumber: 'HAW70_MIXED', consumedUnits: 1,
           capabilityStatus: 'Enabled',

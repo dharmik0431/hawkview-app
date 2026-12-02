@@ -213,12 +213,15 @@ test('the CI confinement is by effective destination, and its rejections are cau
   assert.match(workflow, /ctstate ESTABLISHED,RELATED -j ACCEPT/,
     'replies leave for the client ephemeral port and must be carried');
   // Each rejection control requires the REJECT rule's own counter to advance.
-  assert.match(workflow, /REJECT counter/);
+  assert.match(workflow, /REJECT \$\{before\} -> \$\{after\}/,
+    'each control must report the counter it compared');
   for (const control of ['internet address', 'unlisted loopback port', 'remote same-port']) {
     assert.ok(workflow.includes(`probe '${control}'`), `missing causal control: ${control}`);
   }
-  assert.match(workflow, /fixture database reachable from the confined uid/,
+  assert.match(workflow, /fixture database reachable/,
     'a positive control must prove the policy is not wrong in the other direction');
+  assert.match(workflow, /the fixture database is unreachable from the confined uid/,
+    'and that control must FAIL the step rather than warn');
 });
 
 test('the confined invocation declares what env -i cannot create, and cleanup is scoped', () => {
@@ -235,4 +238,68 @@ test('the confined invocation declares what env -i cannot create, and cleanup is
   assert.match(workflow, /rm -rf "\$\{HAW70_SCRATCH\}"/);
   assert.equal(/rm -rf \/tmp\/haw70-witness-\*/.test(workflow), false,
     'a glob can remove another invocation\'s scratch directory');
+});
+
+test('the causal probes use a form bash can actually open', () => {
+  // THE DEFECT THIS REPLACES: `/dev/tcp` takes HOST/PORT. The probes passed
+  // HOST:PORT, which bash cannot open, so no packet was ever sent and the
+  // REJECT counter could not advance -- the controls proved nothing.
+  assert.match(workflow, /dev\/tcp\/\$\{host\}\/\$\{port\}/,
+    'the probe must open HOST/PORT');
+  assert.equal(/dev\/tcp\/\$\{target\}/.test(workflow), false,
+    'the HOST:PORT form must be gone');
+  for (const control of ['internet address', 'unlisted loopback port', 'remote same-port',
+    'ipv6 destination']) {
+    assert.ok(workflow.includes(`probe '${control}'`), `missing causal control: ${control}`);
+  }
+  // Descendant and DNS controls, each by their own counter.
+  assert.match(workflow, /descendant process: REJECT/);
+  assert.match(workflow, /dns resolution: REJECT/);
+});
+
+test('the database accept is bound to the registered service, failing closed on ambiguity', () => {
+  // Taking the first DNAT rule mentioning 5432 would bind whatever container
+  // appeared first, which is not this job's registered service.
+  assert.match(workflow, /ancestor=postgres:16-alpine/);
+  assert.match(workflow, /test "\$\{count\}" -eq 1/,
+    'exactly one registered service, or fail closed');
+  assert.match(workflow, /--to-destination \$\{service_ip\}:5432/,
+    'the discovered address must be the DNAT destination this job actually uses');
+  // The unproved IPv6 database allowance is gone.
+  assert.equal(/ip6tables -A HAW70_WITNESS_OUT -o lo -d ::1 -p tcp --dport 5432/.test(workflow), false);
+});
+
+test('declared endpoints are proven by a round trip, not a connect', () => {
+  assert.match(workflow, /haw70-reply/, 'a reply body proves the response path');
+  assert.match(workflow, /request and reply completed/);
+  assert.match(workflow, /fixture database reachable/);
+});
+
+test('the child exit is latched from spawn and the reap is bounded', () => {
+  // Attaching a close listener inside stop() misses a child that already
+  // exited, and one that closes during the awaited shutdown.
+  assert.match(code.witness, /child\.once\('close'/);
+  assert.match(code.witness, /child\.once\('error'/);
+  assert.match(code.witness, /application\.exit = \{/, 'the outcome is recorded whenever it happens');
+  assert.match(code.witness, /if \(!this\.exit\)/, 'a closed child is not asked to shut down');
+  assert.match(code.witness, /kill\('SIGTERM'\)[\s\S]{0,200}kill\('SIGKILL'\)/,
+    'terminate, then kill, then wait for the actual close');
+  assert.match(code.witness, /never closed within its bound/);
+});
+
+test('the managed authority is seeded through the real publisher', () => {
+  // connection-verification-store refuses with
+  // MANAGED_CREDENTIAL_CAPTURE_UNAVAILABLE before the token seam unless the
+  // authority carries configurationRevision and the matching credential
+  // reference, so the collection could not reach LICENSES without this.
+  assert.match(code.witness, /publishManagedAuthority/);
+  assert.match(code.witness, /encrypted-secret:\$\{revision\}/);
+  assert.match(code.witness, /status, 'published'/);
+  assert.match(code.witness, /ciphertext: Buffer\.from\('synthetic'\)/,
+    'a synthetic sealed credential, as the existing consent fixture uses');
+  // And the known USERS delta checkpoint, without which users fails first.
+  assert.match(code.witness, /users\/delta/);
+  assert.match(code.witness, /@odata\.deltaLink/);
+  // Both fixture clients close independently.
+  assert.match(code.witness, /seeder\.\$disconnect\(\)/);
 });
