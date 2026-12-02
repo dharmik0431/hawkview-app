@@ -638,3 +638,39 @@ test('the measurement and the witness pin the same released identity', () => {
   assert.equal((yamlCode.match(/HAWKVIEW_HAW70_RELEASED_COMMIT=[0-9a-f]{40}/g) ?? []).length, 2,
     'both the measurement and the witness must pin it explicitly');
 });
+
+test('the production image build can resolve everything the witness imports', () => {
+  // A required check was red at 7d68888 and 2999785 for this and nothing else:
+  // the image build runs the same `tsc -p tsconfig.json --noEmit` as CI, over
+  // the same `src/**/*.ts` program, but the builder stage did not carry the
+  // directory one file in that program reaches into. The dispatch runs never
+  // showed it, because the witness failure suppressed the later step.
+  const tsconfig = JSON.parse(read('tsconfig.json').replace(/^\s*\/\/.*$/gm, ''));
+  assert.deepEqual(tsconfig.include, ['src/**/*.ts'],
+    'the premise of this check is that the image typechecks exactly src/**/*.ts');
+  const dockerfile = read('Dockerfile');
+  const runtimeAt = dockerfile.indexOf('AS runtime');
+  assert.ok(runtimeAt > 0);
+  const builder = dockerfile.slice(0, runtimeAt);
+  const runtime = dockerfile.slice(runtimeAt);
+  const copied = new Set([...builder.matchAll(/^COPY\s+(.+?)\s+\.(?:\/\S*)?$/gm)]
+    .flatMap((match) => match[1].split(/\s+/)));
+  const escaping = [...code.witness.matchAll(/from '((?:\.\.\/)+)([^'/]+)\//g)]
+    .filter((match) => match[1].length >= 6)
+    .map((match) => match[2]);
+  assert.ok(escaping.length > 0, 'the witness does reach outside src/, which is the whole point');
+  for (const directory of new Set(escaping)) {
+    assert.ok(copied.has(directory),
+      `the witness imports from ${directory}/, so the image builder must copy it; copies: ${
+        [...copied].join(', ')}`);
+  }
+  // And the fix must NOT be to ship test tooling: the runtime stage still takes
+  // only the scripts it runs.
+  const runtimeScripts = [...runtime.matchAll(/^COPY\s+(scripts\/\S+)/gm)].map((m) => m[1]);
+  assert.deepEqual(runtimeScripts.sort(), [
+    'scripts/prepare-geolite.mjs', 'scripts/scheduled-sync-trigger.mjs',
+    'scripts/trigger-scheduled-sync.mjs',
+  ], 'the runtime image must keep taking exactly the three scripts it executes');
+  assert.equal(/^COPY\s+scripts\s/m.test(runtime), false,
+    'the whole scripts directory must not be shipped in the runtime image');
+});
