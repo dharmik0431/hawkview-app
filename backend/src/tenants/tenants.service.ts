@@ -37,6 +37,7 @@ import {
   type SourceObservation,
 } from './tenant-health-source-publication.js'
 import { serveTenantHealth, type ServedTenantHealth } from './tenant-health-serving.js'
+import { TenantFleetCollector, TenantFleetEmission, type TenantFleetSink, type TenantFleetSlot } from './tenant-fleet-response.js'
 import { CapturedVerificationCredentialsUnavailable, CustomerVerificationCredentialsUnavailable, MicrosoftConsentService } from '../microsoft/microsoft-consent.service.js'
 import { issueConsentOperation, claimConsentOperation, finishConsentOperation, type ConsentOperationKey, type ConsentTerminal, type PreparedConsentResult } from '../microsoft/consent-operation-store.js'
 import { applyManagedConsentEffects } from '../microsoft/managed-consent-effects.js'
@@ -991,7 +992,7 @@ export class TenantsService {
    */
   private async mapAuditEvidencePage(
     tenants: readonly Parameters<typeof this.mapTenant>[0][],
-    mapped: Array<ServedHealthRow<ReturnType<typeof this.mapTenant>> | undefined>,
+    mapped: Array<TenantFleetSlot<ServedHealthRow<ReturnType<typeof this.mapTenant>>>>,
     page: readonly AuditEvidenceForTenant[],
     offset: number,
     assessmentAt: Date,
@@ -1020,9 +1021,43 @@ export class TenantsService {
     }))
   }
 
+  /**
+   * The fleet as one array: the `{ tenants }` the route used to return, kept
+   * as the in-process entrypoint and as the parity oracle for the HTTP reply.
+   */
   async listForIdentity(identity: AuthenticatedIdentity, internals: { now?: () => Date } = {}) {
+    const collector = new TenantFleetCollector<ServedHealthRow<ReturnType<typeof this.mapTenant>>>()
+    await this.traverseFleet(identity, internals, collector)
+    return { tenants: collector.rows }
+  }
+
+  /**
+   * GET /api/tenants: the same traversal, each served row handed to `sink` as
+   * soon as its page has settled, instead of the whole fleet being held until
+   * the end. There is deliberately no `internals`: the route hands over the
+   * authenticated identity and an output, never a clock or any other input.
+   */
+  async serveFleetForIdentity(
+    identity: AuthenticatedIdentity,
+    sink: TenantFleetSink<ServedHealthRow<ReturnType<typeof this.mapTenant>>>,
+  ) {
+    await this.traverseFleet(identity, {}, sink)
+  }
+
+  /**
+   * ONE TRAVERSAL for both entrypoints. Rows reach `sink` exactly once, in the
+   * tenant query's order; see `TenantFleetEmission` for when. Every read and
+   * every publication it awaits completes before this returns, whatever the
+   * sink does (a page that rejects can leave stragglers publishing, as before),
+   * and a sink failure is thrown only then.
+   */
+  private async traverseFleet(
+    identity: AuthenticatedIdentity,
+    internals: { now?: () => Date },
+    sink: TenantFleetSink<ServedHealthRow<ReturnType<typeof this.mapTenant>>>,
+  ) {
     const organizationIds = await this.getAccessibleOrganizationIds(identity)
-    if (organizationIds.length === 0) return { tenants: [] }
+    if (organizationIds.length === 0) return
 
     // ONE statement, BEFORE the tenant read, allocating one observation per
     // authorized scope and capturing each effective source version. It has to
@@ -1066,8 +1101,9 @@ export class TenantsService {
       customerTenantId: tenant.id,
     }))
 
-    const mapped: Array<ServedHealthRow<ReturnType<typeof this.mapTenant>> | undefined> =
+    const mapped: Array<TenantFleetSlot<ServedHealthRow<ReturnType<typeof this.mapTenant>>>> =
       new Array(tenants.length)
+    const emission = new TenantFleetEmission(mapped, sink)
     // No authorized tenants means no audit query at all.
     if (scopes.length > 0) {
       const metrics = newAuditEvidenceReadMetrics()
@@ -1080,8 +1116,12 @@ export class TenantsService {
         for await (const page of readTenantAuditEvidencePages(
           this.auditEvidenceStore(), scopes, assessmentAt, metrics,
         )) {
+          // Held while the page settles. A page that rejects stays held: its
+          // stragglers may still assign, so its rows are read only at the end.
+          emission.hold()
           await this.mapAuditEvidencePage(tenants, mapped, page.tenants, offset, assessmentAt,
             observations)
+          emission.release()
           offset += page.tenants.length
         }
       } catch (error) {
@@ -1104,9 +1144,10 @@ export class TenantsService {
         observations.get(sourceObservationKey({
           organizationId: tenant.organization.id, customerTenantId: tenant.id,
         })) ?? null)
+      emission.advance()
     }
 
-    return { tenants: mapped as Array<ServedHealthRow<ReturnType<typeof this.mapTenant>>> }
+    emission.finish()
   }
 
   /** The raw read boundary the observation captures use. */

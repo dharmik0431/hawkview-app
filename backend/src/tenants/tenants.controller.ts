@@ -15,6 +15,7 @@ import type { Response } from 'express'
 import type { AuthenticatedRequest } from '../auth/auth.types.js'
 import { Public } from '../auth/public.decorator.js'
 import { TenantsService } from './tenants.service.js'
+import { tenantFleetReply } from './tenant-fleet-response.js'
 import { TenantSyncService } from './tenant-sync.service.js'
 import { syncDrainRegistry } from './sync-drain-registry.js'
 import { assertSyncAdmissionOpen } from './sync-admission-pause.js'
@@ -33,9 +34,19 @@ export class TenantsController {
     private readonly tenantSyncService: TenantSyncService
   ) {}
 
+  /**
+   * The fleet, written by `tenantFleetReply` rather than returned for Nest to
+   * serialize: each served row is spooled as its page settles, and nothing is
+   * written until the whole traversal -- every read and every publication it
+   * awaits -- has finished, so a failure still reaches the exception filter
+   * before any byte.
+   * The service receives the authenticated identity and the reply's sink only.
+   */
   @Get()
-  list(@Req() request: AuthenticatedRequest) {
-    return this.tenantsService.listForIdentity(request.auth)
+  async list(@Req() request: AuthenticatedRequest, @Res() response: Response) {
+    const reply = tenantFleetReply<unknown>(response)
+    await this.tenantsService.serveFleetForIdentity(request.auth, reply.sink)
+    await reply.send()
   }
 
   @Post()

@@ -731,18 +731,49 @@ test('the same event flips eligibility across each bound, so the bounds are the 
 
 test('the assessment time is not an HTTP-controlled input', async () => {
   const h = harness({ seeds: [] })
-  // The controller calls the entrypoint with no internals at all.
+  // The in-process list, called with no internals at all.
   const result = await h.service.listForIdentity(identity)
   const assessed = new Date(result.tenants[0]!.tenantHealth.auditEvidence.assessedAt)
   assert.ok(Number.isFinite(assessed.getTime()))
   assert.equal(h.reads.length, 1)
   assert.deepEqual(h.reads[0]!.params[2], assessed, 'the window uses the internally captured time')
-  // `internals` is the only way to supply a clock, and the HTTP controller does
-  // not pass it: the route hands over the authenticated identity and nothing
-  // from the request body, query or headers.
+  // `internals` is the only way to supply a clock, and the HTTP route cannot
+  // pass it: the route's entrypoint has no such parameter. It hands over the
+  // authenticated identity and an output sink -- nothing from the request body,
+  // query or headers -- and its window is the internally captured time too.
+  const routed = harness({ seeds: [] })
+  const served: any[] = []
+  await routed.service.serveFleetForIdentity(identity, { accept: (row) => { served.push(row) } })
+  const routedAssessed = new Date(served[0]!.tenantHealth.auditEvidence.assessedAt)
+  assert.ok(Number.isFinite(routedAssessed.getTime()))
+  assert.equal(routed.reads.length, 1)
+  assert.deepEqual(routed.reads[0]!.params[2], routedAssessed, 'the route\'s window uses the internally captured time')
+  assert.equal(TenantsService.prototype.serveFleetForIdentity.length, 2, 'the route entrypoint takes (identity, sink)')
+  const source = readFileSync(new URL('./tenants.service.ts', import.meta.url), 'utf8')
+  assert.match(source, /\n  async serveFleetForIdentity\(\n    identity: AuthenticatedIdentity,\n    sink: TenantFleetSink<[^\n,=]+>,\n  \) \{\n/,
+    'exactly two declared parameters, and no defaulted third one')
+  assert.deepEqual(source.match(/this\.traverseFleet\([^)]*\)/g), [
+    'this.traverseFleet(identity, internals, collector)',
+    'this.traverseFleet(identity, {}, sink)',
+  ], 'only the in-process list forwards internals; the route entrypoint passes none')
   const controller = readFileSync(new URL('./tenants.controller.ts', import.meta.url), 'utf8')
-  const routeCalls = controller.match(/listForIdentity\([^)]*\)/g) ?? []
-  assert.deepEqual(routeCalls, ['listForIdentity(request.auth)'])
+  assert.equal(controller.match(/listForIdentity\(/g), null, 'no route calls the entrypoint that accepts a clock')
+  const routeCalls = controller.match(/\b\w*FleetForIdentity\([^)]*\)/g) ?? []
+  assert.deepEqual(routeCalls, ['serveFleetForIdentity(request.auth, reply.sink)'])
+  assert.deepEqual(controller.match(/\btenantFleetReply(?:<[^>\n]*>)?\([^)]*\)/g), ['tenantFleetReply<unknown>(response)'],
+    'the sink comes from the reply over the response, not from the request')
+  // The whole route, so no other request input -- query, headers, body -- can
+  // be bound to it and handed over beside the identity.
+  const route = controller.slice(controller.indexOf('  @Get()\n  async list('))
+  assert.equal(route.slice(0, route.indexOf('\n  }\n') + 5), [
+    '  @Get()',
+    '  async list(@Req() request: AuthenticatedRequest, @Res() response: Response) {',
+    '    const reply = tenantFleetReply<unknown>(response)',
+    '    await this.tenantsService.serveFleetForIdentity(request.auth, reply.sink)',
+    '    await reply.send()',
+    '  }',
+    '',
+  ].join('\n'))
 })
 
 // ---------------------------------------------------------------------------
