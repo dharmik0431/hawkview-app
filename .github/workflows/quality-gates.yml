@@ -418,6 +418,11 @@ jobs:
         env:
           HAW70_WITNESS_API_PORT: '38080'
           HAW70_WITNESS_JWKS_PORT: '38081'
+          # The candidate API process's own listener, and the loopback TLS
+          # endpoint the actual cron requester (HTTPS-only) is pointed at. Both
+          # are loopback-only accepts for this one uid, like the two above.
+          HAW70_WITNESS_CANDIDATE_API_PORT: '38082'
+          HAW70_WITNESS_TLS_PORT: '38083'
         run: |
           set -euo pipefail
           node_bin="$(command -v node)"
@@ -450,7 +455,8 @@ jobs:
           # unproved ::1 accept was widening the policy for nothing.
           sudo iptables -A HAW70_WITNESS_OUT -o lo -d 127.0.0.1 -p tcp --dport 5432 -j ACCEPT
           sudo iptables -A HAW70_WITNESS_OUT -d "${service_ip}" -p tcp --dport 5432 -j ACCEPT
-          for declared in "${HAW70_WITNESS_API_PORT}" "${HAW70_WITNESS_JWKS_PORT}"; do
+          for declared in "${HAW70_WITNESS_API_PORT}" "${HAW70_WITNESS_JWKS_PORT}" \
+            "${HAW70_WITNESS_CANDIDATE_API_PORT}" "${HAW70_WITNESS_TLS_PORT}"; do
             sudo iptables -A HAW70_WITNESS_OUT -o lo -d 127.0.0.1 -p tcp --dport "${declared}" -j ACCEPT
           done
           for command in iptables ip6tables; do
@@ -525,7 +531,8 @@ jobs:
           sudo -u haw70witness timeout 10 bash -c 'exec 3<>/dev/tcp/127.0.0.1/5432' 2>/dev/null \
             || { echo 'the fixture database is unreachable from the confined uid'; exit 1; }
           echo '  fixture database reachable'
-          for declared in "${HAW70_WITNESS_API_PORT}" "${HAW70_WITNESS_JWKS_PORT}"; do
+          for declared in "${HAW70_WITNESS_API_PORT}" "${HAW70_WITNESS_JWKS_PORT}" \
+            "${HAW70_WITNESS_CANDIDATE_API_PORT}" "${HAW70_WITNESS_TLS_PORT}"; do
             sudo -u haw70witness env HAW70_PROBE_PORT="${declared}" timeout 30 "${node_bin}" -e '
               const http = require("node:http");
               const port = Number(process.env.HAW70_PROBE_PORT);
@@ -576,7 +583,9 @@ jobs:
           printf '[safe]\n\tdirectory = %s\n' "$GITHUB_WORKSPACE" \
             | sudo -u haw70witness tee "${scratch}/gitconfig" >/dev/null
           node_bin="$(command -v node)"
+          # BOTH suites the witness step runs; the probe measures each itself.
           suite=src/tenants/tenant-health-mixed-version.database-integration.test.ts
+          sequel=src/tenants/tenant-health-rollout-revert.database-integration.test.ts
           # THE PROBE CANNOT LIVE IN THE TREE IT IS TESTING. If traversal into
           # the checkout is exactly what is denied, a probe read from the
           # checkout could not be loaded either, and the step would report
@@ -597,6 +606,7 @@ jobs:
           # Guarded: `namei` lives in util-linux-extra and is not guaranteed on
           # this image, and an absent tool must not abort the measurement.
           namei -mol "${PWD}/${suite}" || echo 'namei unavailable; relying on the probe'
+          namei -mol "${PWD}/${sequel}" || echo 'namei unavailable; relying on the probe'
           probe() {
             sudo -u haw70witness env -i \
               PATH=/usr/bin:/bin \
@@ -657,6 +667,18 @@ jobs:
           if [ -n "${granted}" ]; then echo "traversal granted on: ${granted}"; else echo 'no permission change was needed'; fi
       - name: HAW-70 mixed-version witness, old and candidate on one schema
         if: github.event_name == 'workflow_dispatch' && inputs.migration_profile != 'haw70-upgrade'
+        # A GATING BOUND INSIDE THE JOB'S UNCHANGED 25 MINUTES. On the last
+        # dispatch this step began about six minutes into the job and about a
+        # minute of steps followed it, so the step is bounded here: the steps
+        # after it, the confinement release among them, keep room inside the
+        # job's bound instead of meeting the job's own kill.
+        # This is the bound that stops work: at 16 minutes the step is killed
+        # and the always() release below ends the uid and lifts confinement.
+        # The new tests' own node:test bounds (9 and 6 minutes) only report a
+        # timeout: the timed-out body and its finally keep running, and a
+        # synchronous spawn inside it delays even the report. They are not
+        # claimed to add up with the inherited witness's unchanged 15 minutes.
+        timeout-minutes: 16
         shell: bash
         working-directory: backend
         run: |
@@ -676,6 +698,8 @@ jobs:
             HAW70_WITNESS_SCRATCH="${scratch}" \
             HAW70_WITNESS_API_PORT=38080 \
             HAW70_WITNESS_JWKS_PORT=38081 \
+            HAW70_WITNESS_CANDIDATE_API_PORT=38082 \
+            HAW70_WITNESS_TLS_PORT=38083 \
             CI="$CI" GITHUB_ACTIONS="$GITHUB_ACTIONS" \
             RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" RUNNER_OS="$RUNNER_OS" \
             GITHUB_REPOSITORY="$GITHUB_REPOSITORY" GITHUB_SERVER_URL="$GITHUB_SERVER_URL" \
@@ -695,7 +719,8 @@ jobs:
             TZ=UTC JITI_FS_CACHE=false TSX_DISABLE_CACHE=1 \
             /bin/sh -c "cd '${GITHUB_WORKSPACE}/backend' || exit 64; exec '${node_bin}' \
               --import tsx --test --test-concurrency=1 \
-              src/tenants/tenant-health-mixed-version.database-integration.test.ts"
+              src/tenants/tenant-health-mixed-version.database-integration.test.ts \
+              src/tenants/tenant-health-rollout-revert.database-integration.test.ts"
       - name: Release the HAW-70 witness confinement
         if: always() && github.event_name == 'workflow_dispatch' && inputs.migration_profile != 'haw70-upgrade'
         shell: bash

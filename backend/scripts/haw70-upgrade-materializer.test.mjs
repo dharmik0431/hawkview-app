@@ -151,7 +151,7 @@ const snapshotRoot = root => {
 const repositoryRoot = realpathSync(join(import.meta.dirname, '..', '..'));
 const actualHead = git(repositoryRoot, 'rev-parse', 'HEAD');
 
-test('actual committed source stages exactly the pinned 83 and 102 file sets and their real bytes', () => {
+test('actual committed source stages exactly the pinned 83 and 103 file sets and their real bytes', () => {
   const parent = parentFor('actual');
   const result = materializeHaw70UpgradeSource(
     { repositoryRoot, expectedCandidateCommit: actualHead, scratchParent: parent });
@@ -174,11 +174,11 @@ test('actual committed source stages exactly the pinned 83 and 102 file sets and
     return { sql, all: [...sql, 'backend/prisma/schema.prisma', 'backend/prisma/migrations/migration_lock.toml'] };
   };
   const baselineSource = staged(pins.baselineCommit, 81);
-  const candidateSource = staged(actualHead, 100);
+  const candidateSource = staged(actualHead, 101);
   assert.equal(result.receipt.stages.baseline.migrationCount, 81);
-  assert.equal(result.receipt.stages.candidate.migrationCount, 100);
+  assert.equal(result.receipt.stages.candidate.migrationCount, 101);
   assert.equal(result.receipt.stages.baseline.fileCount, 83);
-  assert.equal(result.receipt.stages.candidate.fileCount, 102);
+  assert.equal(result.receipt.stages.candidate.fileCount, 103);
   assert.equal(result.receipt.stages.baseline.bytes, 302_112);
   // RE-MEASURED CONSTANTS, COUPLED TO THE PINNED PROFILE. These two totals and
   // the reviewed commit in `haw70-upgrade-source-plan.test.mjs` are independent
@@ -189,8 +189,11 @@ test('actual committed source stages exactly the pinned 83 and 102 file sets and
   // the profile moved to 9addf6ea, and this literal still read the pre-re-pin
   // 392_988. The staleness went unobserved because this whole step is skipped
   // whenever an earlier step in the job fails, which it had been doing.
-  assert.equal(result.receipt.stages.candidate.bytes, 403_194);
-  assert.equal(candidateSource.sql.filter(path => !baselineSource.sql.includes(path)).length, 19);
+  // RE-MEASURED for 20261203120000 (the headroom floor migration plus the two
+  // modelled floor columns): `git ls-tree -r -l` over the candidate stage paths
+  // sums to 422_887, and the same method reproduces 403_194 at e40c826.
+  assert.equal(result.receipt.stages.candidate.bytes, 422_887);
+  assert.equal(candidateSource.sql.filter(path => !baselineSource.sql.includes(path)).length, 20);
 
   // ACTUAL copied bytes: every staged file equals the raw Git blob it came from.
   for (const [stage, commitish, source] of [['baseline', pins.baselineCommit, baselineSource],
@@ -219,8 +222,8 @@ test('actual committed source stages exactly the pinned 83 and 102 file sets and
   for (const path of [...COMPATIBILITY, 'backend/prisma.config.ts']) {
     assert.equal(files.some(entry => entry.endsWith(path.split('/').pop())), false, path);
   }
-  assert.equal(files.length, 83 + 102 + 1);
-  assert.equal(directories.length, 2 + 2 + 81 + 100);
+  assert.equal(files.length, 83 + 103 + 1);
+  assert.equal(directories.length, 2 + 2 + 81 + 101);
   assert.deepEqual(files.filter(path => !path.includes('/')), ['receipt.json']);
   assert.equal(files.some(path => /\.(ts|json)$/.test(path) && path !== 'receipt.json'), false);
 
@@ -309,7 +312,7 @@ test('a prefix-of-candidate baseline selection is refused even with correct coun
   const okParent = parentFor('prefix-control');
   const result = materializeMigrationSource({ ...ok.source, scratchParent: okParent });
   assert.equal(result.receipt.stages.baseline.migrationCount, 81);
-  assert.equal(result.receipt.stages.candidate.migrationCount, 100);
+  assert.equal(result.receipt.stages.candidate.migrationCount, 101);
 });
 
 test('a traversal or alias path in a supplied manifest never reaches the filesystem', () => {
@@ -951,11 +954,11 @@ function observeCheckoutAcquisition(source, caps) {
 
 for (const [label, caps] of [['materializer', HAW70_STAGE_CAPS], ['legacy inspector', LEGACY_ACQUISITION_CAPS]]) {
   test(`many small checkout files retain only content-sized buffers under the ${label} profile`, () => {
-    // The real pinned path profile: 100 selected candidate files, all tiny.
+    // The real pinned path profile: 106 selected candidate files, all tiny.
     const { source } = pinned.fixture();
     const report = observeCheckoutAcquisition(source, caps);
     const files = report.files;
-    assert.equal(files.length, 105, 'the actual pinned selected count');
+    assert.equal(files.length, 106, 'the actual pinned selected count');
 
     // THE PROPERTY: no returned buffer retains more backing capacity than its
     // own content, and none is a view at a nonzero offset into something larger.

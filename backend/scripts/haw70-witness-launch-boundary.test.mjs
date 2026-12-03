@@ -31,9 +31,12 @@ import { basename, dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { VERDICTS, components, dirnameJoinedPaths, gitStoreDependencies, importSpecifiers,
-  launchDependencies, measureLaunchBoundary, moduleCandidates, scriptClosureDependencies,
-  spawnedScriptPaths, unaccountedLiterals }
+import { spawnSync as realSpawnSync } from 'node:child_process'
+
+import { HAW70_CRON_FILES } from './haw70-cron-requester.mjs'
+import { HAW70_WITNESS_GIT_BLOBS, HAW70_WITNESS_SUITES, VERDICTS, components, dirnameJoinedPaths,
+  gitStoreDependencies, importSpecifiers, launchDependencies, measureLaunchBoundary, moduleCandidates,
+  scriptClosureDependencies, spawnedScriptPaths, unaccountedLiterals }
   from './haw70-witness-launch-boundary.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -487,4 +490,71 @@ test('the probe refuses an absolute testPath, because node receives a relative o
       fs, spawnSync: () => ({ status: 0, stdout: '' }), cwd: () => tree.backend,
     }), /must be relative/)
   })
+})
+
+test('BOTH WITNESS SUITES are measured, in run order, each on its own derivation', () => {
+  // The witness step runs two files under one confined uid. The second loads
+  // scripts the first never touches, so a boundary derived from the first alone
+  // would report "reachable" for a launch it never looked at.
+  assert.deepEqual(HAW70_WITNESS_SUITES, [SUITE,
+    join('src', 'tenants', 'tenant-health-rollout-revert.database-integration.test.ts')])
+  for (const suite of HAW70_WITNESS_SUITES) {
+    assert.doesNotThrow(() => fs.accessSync(join(REAL_ROOT, 'backend', suite), fs.constants.R_OK), suite)
+  }
+  const sequel = launchDependencies({ repositoryRoot: REAL_ROOT,
+    suitePath: join(REAL_ROOT, 'backend', HAW70_WITNESS_SUITES[1]), fs })
+  const names = new Set(sequel.map((dependency) => basename(dependency.path)))
+  for (const expected of ['haw70-loopback-tls.mjs', 'haw70-cron-requester.mjs', 'haw70-released-migrations.mjs',
+    'haw70-candidate-identity.mjs', 'haw70-mixed-version-target.mjs', 'haw70-released-app-client.mjs',
+    'haw70-released-app-driver.mjs', 'haw70-released-app-materializer.mjs']) {
+    assert.ok(names.has(expected), `${expected} is loaded by the sequel and must be measured`)
+  }
+  for (const dependency of sequel) {
+    assert.doesNotThrow(() => fs.accessSync(dependency.path,
+      dependency.access === 'x' ? fs.constants.X_OK : fs.constants.R_OK),
+    `${dependency.label} at ${dependency.path} is not reachable`)
+  }
+  // The requester stages the cron files from GIT, not the working tree, so the
+  // blobs it reads are probed at both commits; the working-tree literals the
+  // derivation flags as unaccounted are an over-approximation, never a gap.
+  for (const file of HAW70_CRON_FILES) {
+    assert.ok(HAW70_WITNESS_GIT_BLOBS.includes(`backend/scripts/${file}`), `${file} blob is not probed`)
+  }
+  for (const input of ['backend/prisma/schema.prisma', 'backend/prisma.config.ts', 'backend/tsconfig.json',
+    'backend/package.json']) {
+    assert.ok(HAW70_WITNESS_GIT_BLOBS.includes(input), `${input} blob is not probed`)
+  }
+})
+
+test('THE CLI measures both suites against the actual checkout and reports each verdict', (context) => {
+  const released = '8acedbf42fffa9e9933d454280a7567589c33507'
+  const git = (args) => realSpawnSync('/usr/bin/git', ['-C', REAL_ROOT, ...args], { encoding: 'utf8' })
+  if (git(['cat-file', '-e', `${released}^{commit}`]).status !== 0) {
+    context.skip('the released commit is not in this object store')
+    return
+  }
+  const head = git(['rev-parse', 'HEAD']).stdout.trim()
+  const backend = join(REAL_ROOT, 'backend')
+  const run = realSpawnSync(process.execPath, [join(here, 'haw70-witness-launch-boundary.mjs')], {
+    cwd: backend, encoding: 'utf8', timeout: 120_000,
+    env: { PATH: '/usr/bin:/bin', GITHUB_WORKSPACE: REAL_ROOT, GITHUB_SHA: head,
+      HAWKVIEW_HAW70_RELEASED_COMMIT: released, TZ: 'UTC' },
+  })
+  assert.equal(run.status, VERDICTS.reachable, run.stdout + run.stderr)
+  const measured = [...run.stdout.matchAll(/^launch boundary suite (.+)$/gm)].map((match) => match[1])
+  assert.deepEqual(measured, [...HAW70_WITNESS_SUITES])
+  assert.equal([...run.stdout.matchAll(/^launch boundary: reachable -- /gm)].length, 2)
+  for (const blob of HAW70_WITNESS_GIT_BLOBS) {
+    assert.ok(run.stdout.includes(`git blob ok    ${released.slice(0, 7)}:${blob}`), `released ${blob}`)
+    assert.ok(run.stdout.includes(`git blob ok    ${head.slice(0, 7)}:${blob}`), `candidate ${blob}`)
+  }
+  // A wrong candidate identity stops at the FIRST suite with the git verdict.
+  const wrong = realSpawnSync(process.execPath, [join(here, 'haw70-witness-launch-boundary.mjs')], {
+    cwd: backend, encoding: 'utf8', timeout: 120_000,
+    env: { PATH: '/usr/bin:/bin', GITHUB_WORKSPACE: REAL_ROOT, GITHUB_SHA: 'c'.repeat(40),
+      HAWKVIEW_HAW70_RELEASED_COMMIT: released, TZ: 'UTC' },
+  })
+  assert.equal(wrong.status, VERDICTS.git, wrong.stdout)
+  assert.deepEqual([...wrong.stdout.matchAll(/^launch boundary suite (.+)$/gm)].map((match) => match[1]),
+    [HAW70_WITNESS_SUITES[0]])
 })

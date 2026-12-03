@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -300,15 +301,17 @@ test('HAW-70 overflow still fails the source transaction rather than moving to t
     /AFTER INSERT ON public\.tenant_health_source_invalidations\nREFERENCING NEW TABLE AS appended_rows\nFOR EACH STATEMENT/,
     'the guard covers every append, whichever invalidator produced it')
 
-  // THE RESERVE, and why it is a reserve rather than a lock. Counting pending
-  // rows is not serialized: two concurrent same-scope transactions each see
-  // only their own append, so at MAX-1 both found one unit of room and both
-  // passed. Serializing the guard would mean taking a per-scope lock inside a
-  // source statement, which is the authority/source lock inversion the whole
-  // append design exists to avoid. The guard instead refuses while 2^20 units
-  // remain, which no realistic number of concurrent transactions can span.
+  // THE RESERVE, and why it is not the bound. Counting pending rows is not
+  // serialized: two concurrent same-scope transactions each see only their own
+  // appends. 20261130190400 answered that with a 2^20 reserve and claimed no
+  // realistic number of concurrent transactions could span it. That claim was
+  // FALSE: each check sees its own transaction's earlier appends, so two
+  // transactions of 2^20 + 1 single-scope statements each, starting at
+  // MAX - 2^21 - 1, are both admitted and commit MAX + 1. The reserve is kept
+  // verbatim (every revision it refused is still refused), but the aggregate
+  // bound is now the floor below.
   assert.match(guard, /public\.tenant_health_fold_headroom_reserve\(\)/,
-    'the guard must subtract the reserve')
+    'the guard must still subtract the reserve')
   const reserve = effectiveFunction('tenant_health_fold_headroom_reserve')
   assert.match(reserve, /1048576::bigint/)
   assert.match(reserve, /IMMUTABLE/)
@@ -318,4 +321,125 @@ test('HAW-70 overflow still fails the source transaction rather than moving to t
   assert.doesNotMatch(guard, /FOR (NO KEY )?UPDATE|FOR SHARE/,
     'the guard must not lock the authority or the source')
   assert.doesNotMatch(guard, /LOCK TABLE/)
+})
+
+test('HAW-70 every unit of revision growth consumes a distinct value inside its scope window', () => {
+  // THE AGGREGATE BOUND, read from the effective SQL. Committed R + P for a
+  // scope starts at headroom_revision_floor when the floor is anchored. It then
+  // grows by exactly one per committed append and per lifecycle +1, and folds
+  // move units from P to R without changing the sum. Each of those units must
+  // consume a sequence value v and be admitted only while
+  // v - headroom_id_floor <= MAX - headroom_revision_floor. Values never
+  // repeat, so the sum can never pass MAX however many transactions,
+  // statements, savepoints or prepared transactions hold appends open.
+  const floor = readFileSync(join(migrationsRoot,
+    '20261203120000_tenant_health_fold_headroom_floor', 'migration.sql'), 'utf8')
+  const window = /([a-z_.]+) - ([a-z_.]*)(?:headroom_id_floor|floor_id)\s+> 9223372036854775807::bigint - [a-z_.]*(?:headroom_revision_floor|floor_revision)/
+  const atOrBelow = /([a-z_.]+) <= [a-z_.]*(?:headroom_id_floor|floor_id)/
+
+  // 1. Appends: the guard checks EVERY appended row's own id. Its id is the
+  //    consumed value, so the check is per row and not per distinct scope.
+  const guard = effectiveFunction('tenant_health_assert_fold_headroom')
+  assert.match(guard, /FROM appended_rows AS appended\s+JOIN public\.tenant_health_source_authorities/,
+    'the floor check must range over every appended row')
+  assert.equal(guard.match(window)?.[1], 'appended.id', 'an append is charged by its own id')
+  assert.equal(guard.match(atOrBelow)?.[1], 'appended.id',
+    'an id at or below the anchor is refused, never trusted')
+
+  // 2. The tombstone and tenant reuse each add one, and each consumes its own
+  //    value from the SAME sequence, so lifecycle units and appends can never
+  //    share a value.
+  const sequence = /nextval\('public\.tenant_health_source_invalidations_id_seq'::regclass\)/
+  const tombstone = effectiveFunction('tenant_health_tombstone_on_tenant_delete')
+  assert.match(tombstone, sequence)
+  assert.equal(tombstone.match(window)?.[1], 'charged.charge')
+  assert.equal(tombstone.match(atOrBelow)?.[1], 'charged.charge')
+  // Charged AFTER the authority lock and BEFORE the drain, so the floors it
+  // reads cannot move and a refusal leaves nothing drained.
+  const locked = tombstone.search(/FOR UPDATE;/)
+  const charged = tombstone.search(sequence)
+  const drained = tombstone.search(/DELETE FROM public\.tenant_health_source_invalidations/)
+  assert.ok(locked >= 0 && locked < charged && charged < drained,
+    'tombstone: lock, then charge, then drain')
+  // One value per locked authority. count() consumes every row, so EXISTS or
+  // LIMIT short-circuiting cannot skip a charge.
+  assert.match(tombstone, /SELECT count\(\*\) FILTER \(/)
+  assert.match(tombstone, /source_revision = authority\.source_revision \+ 1 \+ scope\.appended/,
+    'the tombstone still advances by one plus what it drains')
+
+  const reuse = effectiveFunction('tenant_health_authorize_on_tenant_insert')
+  assert.match(reuse, sequence)
+  assert.equal(reuse.match(window)?.[1], 'charge')
+  assert.equal(reuse.match(atOrBelow)?.[1], 'charge')
+  assert.match(reuse, /IF existing > 0 THEN\s+charge := nextval/,
+    'only an existing authority (the ON CONFLICT branch) is charged')
+  const reuseLocked = reuse.search(/FOR UPDATE;/)
+  assert.ok(reuseLocked >= 0 && reuseLocked < reuse.search(sequence)
+    && reuse.search(sequence) < reuse.search(/DELETE FROM public\.tenant_health_source_invalidations/),
+  'reuse: lock, then charge, then drain')
+  assert.match(reuse, /source_revision = public\.tenant_health_source_authorities\.source_revision\s+\+ 1 \+ discarded/)
+
+  // 2b. The historical reconciliation's two +1 statements are the same unit.
+  //     Callerless is a deployment claim, not an enforcement, so each advanced
+  //     row is charged through the set-based helper, and the runner refuses a
+  //     schema without the floor by naming this migration, at its exact bytes,
+  //     among the migrations it verifies before writing.
+  const unit = effectiveFunction('tenant_health_charge_headroom_unit')
+  assert.match(unit, sequence)
+  assert.equal(unit.match(window)?.[1], 'charge')
+  assert.equal(unit.match(/([a-z_.]+) <= p_headroom_id_floor/)?.[1], 'charge')
+  assert.match(unit, /RETURN 1;/, 'the helper charges exactly one unit')
+  assert.match(unit, /TENANT_HEALTH_SOURCE_REVISION_OVERFLOW' USING ERRCODE = '22003'/)
+  const reconciliation = readFileSync(fileURLToPath(new URL(
+    './tenant-health-historical-reconciliation.ts', import.meta.url)), 'utf8')
+  assert.doesNotMatch(reconciliation, /source_revision \+ 1\b/,
+    'no reconciliation statement may add an uncharged unit')
+  assert.equal([...reconciliation.matchAll(/source_revision\s+\+ public\.tenant_health_charge_headroom_unit\(/g)].length, 2,
+    'both reconciliation +1 statements are charged')
+  const pinned = reconciliation.match(
+    /\['20261203120000_tenant_health_fold_headroom_floor', '([0-9a-f]{64})'\]/)
+  assert.ok(pinned, 'the reconciliation must verify the floor migration before it writes')
+  assert.equal(pinned[1], createHash('sha256').update(floor).digest('hex'),
+    'and at the exact committed bytes')
+
+  // 3. A NEW authority is anchored at its own starting revision with a fresh
+  //    value. Whatever the inserter supplied is overwritten.
+  const anchor = effectiveFunction('tenant_health_anchor_headroom_floor')
+  assert.match(anchor, /NEW\.headroom_revision_floor := NEW\.source_revision;/)
+  assert.match(anchor, /NEW\.headroom_id_floor := nextval\('public\.tenant_health_source_invalidations_id_seq'::regclass\);/)
+  assert.match(anchor, /SET row_security = off/)
+  assert.match(floor, /CREATE TRIGGER tenant_health_anchor_headroom_floor\nBEFORE INSERT ON public\.tenant_health_source_authorities\nFOR EACH ROW EXECUTE FUNCTION public\.tenant_health_anchor_headroom_floor\(\);/)
+
+  // 4. Nothing else writes the floors. A fold that re-anchored them would
+  //    forget the values already admitted against the old window.
+  for (const name of ['tenant_health_begin_publication', 'tenant_health_publish_pointer',
+    'tenant_health_invalidate_on_audit_change', 'tenant_health_invalidate_on_sync_state_change',
+    'tenant_health_invalidate_on_input_snapshot_change',
+    'tenant_health_invalidate_on_tenant_input_change', 'tenant_health_invalidate_on_tenant_update']) {
+    assert.doesNotMatch(effectiveFunction(name), /headroom_/, `${name} must not read or write the floors`)
+  }
+  for (const body of [guard, tombstone, reuse, unit, reconciliation]) {
+    assert.doesNotMatch(body, /headroom_(?:id|revision)_floor\s*=(?!=)/,
+      'no protocol path assigns a floor')
+  }
+
+  // 5. Still no coordination primitive on any charging path, and the source
+  //    side still takes no authority row lock.
+  for (const body of [guard, anchor, unit]) {
+    assert.doesNotMatch(body, /pg_advisory|FOR (NO KEY )?UPDATE|FOR SHARE|LOCK TABLE/)
+  }
+  for (const body of [tombstone, reuse]) {
+    assert.doesNotMatch(body, /pg_advisory|LOCK TABLE|FOR SHARE/)
+  }
+
+  // 6. The backfill counts under the authority table's ACCESS EXCLUSIVE lock
+  //    (the ALTER is the first statement), anchors AFTER it, refuses an
+  //    existing overflow, and makes both floors NOT NULL.
+  const alter = floor.search(/ALTER TABLE public\.tenant_health_source_authorities\n  ADD COLUMN headroom_revision_floor bigint,/)
+  const anchorTaken = floor.search(/anchor bigint := nextval/)
+  assert.ok(alter >= 0 && alter < anchorTaken, 'the anchor is taken after the lock')
+  assert.match(floor, /TENANT_HEALTH_HEADROOM_FLOOR_BACKFILL_OVERFLOW/)
+  assert.match(floor, /ALTER COLUMN headroom_revision_floor SET NOT NULL,\n  ALTER COLUMN headroom_id_floor SET NOT NULL;/)
+  // And the migration corrects the earlier proof on the record.
+  assert.match(floor, /is bounded by the number of concurrent\n-- transactions". That is false\./)
 })

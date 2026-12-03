@@ -12,6 +12,8 @@ type Database = Parameters<typeof attempt>[0]
 type Stage = 'settings' | 'lock' | 'migrations' | 'triggers' | 'receipt' | 'current' | 'orphans' | 'invariant' | 'record'
 type Fixture = {
   fail?: Stage; error?: unknown; receipt?: string; invalid?: boolean; missingMigration?: boolean;
+  // Other generations' receipts present beside (or instead of) this one's.
+  foreign?: ReadonlyArray<{ generation: string; protocol_fingerprint: string }>;
   wrongChecksum?: boolean; disabledTrigger?: boolean; recordCount?: number;
   beforeRollback?: () => Promise<void>; rollbackError?: Error; commitError?: Error
 }
@@ -48,7 +50,9 @@ function fixture(options: Fixture = {}) {
         : name.includes('preserve_') ? 'tenant_health_reconciliation_generations' : 'customer_tenants',
       enabled: options.disabledTrigger ? 'D' : 'O',
     }))
-    if (stage === 'receipt') return options.receipt === undefined ? [] : [{ protocol_fingerprint: options.receipt }]
+    if (stage === 'receipt') return [
+      ...(options.receipt === undefined ? [] : [{ generation, protocol_fingerprint: options.receipt }]),
+      ...(options.foreign ?? [])]
     if (stage === 'invariant') return [{ invalid: options.invalid ?? false }]
     return stage === 'record' ? options.recordCount ?? 1 : 0
   }
@@ -143,4 +147,66 @@ test('rollback, commit, invariant and receipt failures never become a successful
   const receipt = fixture({ recordCount: 0 })
   await assert.rejects(attempt(receipt.database), /RECEIPT_MISSING/)
   assert.equal(receipt.events.at(-1), 'rollback-end')
+})
+
+// The v1 protocol as it stood at e40c826 (same generation name, uncharged +1,
+// ten prerequisite migrations). Computed offline from that exact blob.
+const V1_GENERATION = 'experimental-haw70-lifecycle-audit-v1'
+const V1_FINGERPRINT = '37d9b9795b655323bd30b800bd1c35ce37b0ad59528b7f5c502ea1b8041d1b91'
+
+test('charging the floor is a new generation: a v1 or any other receipt refuses before mutation', async () => {
+  // A changed protocol under the old name would turn every old v1 receipt into
+  // a same-generation fingerprint mismatch. It is a new generation instead.
+  assert.equal(generation, 'experimental-haw70-lifecycle-audit-v2')
+  assert.notEqual(fingerprint, V1_FINGERPRINT)
+  for (const foreign of [
+    [{ generation: V1_GENERATION, protocol_fingerprint: V1_FINGERPRINT }],
+    // Neither the v1 name nor this generation's fingerprint alone credits it.
+    [{ generation: V1_GENERATION, protocol_fingerprint: fingerprint }],
+    [{ generation: 'experimental-haw70-lifecycle-audit-v3', protocol_fingerprint: '1'.repeat(64) }],
+    [{ generation: 'ci-synthetic', protocol_fingerprint: '3'.repeat(64) },
+      { generation: V1_GENERATION, protocol_fingerprint: V1_FINGERPRINT }],
+  ]) {
+    const f = fixture({ foreign })
+    await assert.rejects(attempt(f.database), /^Error: TENANT_HEALTH_RECONCILIATION_FOREIGN_GENERATION$/)
+    // Refused after every prerequisite and receipt read, before any authority
+    // write, with no receipt inserted, rewritten or removed.
+    assert.deepEqual(f.events, ['begin', 'settings', 'lock', 'migrations', 'triggers', 'receipt',
+      'rollback-start', 'rollback-end'])
+    assert.ok(!f.calls.some(call => /^(INSERT|UPDATE|DELETE)/.test(call.sql)))
+  }
+  // The receipt read covers every generation, not only this one.
+  const probe = fixture()
+  await attempt(probe.database)
+  const receiptCall = probe.calls.find(call => call.stage === 'receipt')!
+  assert.doesNotMatch(receiptCall.sql, /WHERE/)
+  assert.deepEqual(receiptCall.values, [])
+})
+
+test('the receipt decision table: only empty runs, only an exact v2 alone is a no-op', async () => {
+  const v1 = { generation: V1_GENERATION, protocol_fingerprint: V1_FINGERPRINT }
+  const writes = (calls: Array<{ sql: string }>) => calls.filter(call => /^(INSERT|UPDATE|DELETE)/.test(call.sql)).length
+  const read = ['begin', 'settings', 'lock', 'migrations', 'triggers', 'receipt']
+  // empty -> reconcile and record this generation
+  const empty = fixture()
+  assert.deepEqual(await attempt(empty.database), { outcome: 'completed', generation, fingerprint })
+  assert.deepEqual(empty.events, [...read, 'current', 'orphans', 'invariant', 'record', 'commit'])
+  // exact v2 alone -> no-op
+  const exact = fixture({ receipt: fingerprint })
+  assert.deepEqual(await attempt(exact.database), { outcome: 'already_completed', generation, fingerprint })
+  assert.deepEqual(exact.events, [...read, 'commit'])
+  assert.equal(writes(exact.calls), 0)
+  for (const [label, options, refusal] of [
+    ['mismatched v2', { receipt: V1_FINGERPRINT }, 'GENERATION_MISMATCH'],
+    ['foreign alone', { foreign: [v1] }, 'FOREIGN_GENERATION'],
+    // A foreign row is refused even beside this generation's exact receipt:
+    // "already completed" is not answered while another generation is present.
+    ['exact v2 beside foreign', { receipt: fingerprint, foreign: [v1] }, 'FOREIGN_GENERATION'],
+    ['mismatched v2 beside foreign', { receipt: V1_FINGERPRINT, foreign: [v1] }, 'GENERATION_MISMATCH'],
+  ] as const) {
+    const f = fixture(options)
+    await assert.rejects(attempt(f.database), new RegExp(`^Error: TENANT_HEALTH_RECONCILIATION_${refusal}$`), label)
+    assert.deepEqual(f.events, [...read, 'rollback-start', 'rollback-end'], label)
+    assert.equal(writes(f.calls), 0, `${label}: no authority write, charge or receipt write`)
+  }
 })

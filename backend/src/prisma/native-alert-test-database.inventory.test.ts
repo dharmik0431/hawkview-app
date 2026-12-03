@@ -51,6 +51,7 @@ const expected = [
   "tenants/tenant-health-input-writers.database-integration.test.ts",
   "tenants/tenant-health-mixed-version.database-integration.test.ts",
   "tenants/tenant-health-publication.database-integration.test.ts",
+  "tenants/tenant-health-rollout-revert.database-integration.test.ts",
   "tenants/tenant-health-source-authority.database-integration.test.ts",
   "tenants/tenant-directory.database-integration.test.ts",
   "tenants/tenant-visit-audit-atomic.database-integration.test.ts",

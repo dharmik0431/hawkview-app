@@ -109,6 +109,11 @@ export interface Haw70ClientStartInput {
   env?: Record<string, string | undefined>
   now?: () => number
   secrets?: readonly string[]
+  /** `released` (default) runs the materialized released app; `candidate` runs
+   *  the actual checkout, which the driver binds to the commit before import. */
+  role?: 'released' | 'candidate'
+  /** Required for the candidate: the client digest derived from the commit. */
+  candidateClientDigest?: string
 }
 
 export interface Haw70WitnessCleanup {

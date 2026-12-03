@@ -104,8 +104,8 @@ export function createHaw70UpgradeSourcePlan(snapshots) {
     baselineFiles: pinned.baselineFiles,
     candidateFiles: pinned.candidateFiles,
   }, snapshots);
-  if (plan.baselineFiles.length !== 86 || plan.candidateFiles.length !== 105
-    || plan.migrationAdditions.length !== 19
+  if (plan.baselineFiles.length !== 86 || plan.candidateFiles.length !== 106
+    || plan.migrationAdditions.length !== 20
     || plan.baselineDigest !== pinned.baselineDigest
     || plan.candidateDigest !== pinned.candidateDigest) {
     throw new Error('HAW-70 reviewed source manifest is inconsistent');

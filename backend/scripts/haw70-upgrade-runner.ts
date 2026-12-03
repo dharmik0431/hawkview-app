@@ -414,11 +414,11 @@ export async function executeHaw70UpgradeStages(
     counts.baselineMigrations = baselineExpected.length
     counts.candidateMigrations = candidateExpected.length
     if (baselineExpected.length !== 81) throw new Haw70WitnessMismatch('baseline migration inventory')
-    if (candidateExpected.length !== 100) throw new Haw70WitnessMismatch('candidate migration inventory')
+    if (candidateExpected.length !== 101) throw new Haw70WitnessMismatch('candidate migration inventory')
     const additions = candidateExpected.map(entry => entry.name)
       .filter(name => !baselineExpected.some(base => base.name === name))
     counts.additions = additions.length
-    if (additions.length !== 19) throw new Haw70WitnessMismatch('pending migration inventory')
+    if (additions.length !== 20) throw new Haw70WitnessMismatch('pending migration inventory')
 
     // ---- 3. connect, and refuse a target that is not empty ---------------
     // Installed tooling, BEFORE the first connection. The stage is owned and

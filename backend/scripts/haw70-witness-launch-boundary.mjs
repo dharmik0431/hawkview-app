@@ -55,6 +55,30 @@ import { constants } from 'node:fs'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 
 /** One verdict per fault class, so the caller is never left guessing. */
+/**
+ * EVERY SUITE THE WITNESS STEP RUNS, in the order it runs them, relative to
+ * `backend/` exactly as node receives them. The step runs both serially under
+ * one confined uid, so a boundary measured for the first alone would say
+ * nothing about what the second loads (the loopback TLS, cron requester and
+ * released-migration scripts). The contract suite holds the workflow's run line
+ * to this list.
+ */
+export const HAW70_WITNESS_SUITES = Object.freeze([
+  join('src', 'tenants', 'tenant-health-mixed-version.database-integration.test.ts'),
+  join('src', 'tenants', 'tenant-health-rollout-revert.database-integration.test.ts'),
+])
+
+/**
+ * Git objects the launches read at BOTH commits through `git cat-file`: the
+ * released client's schema and config, the candidate generation inputs, and the
+ * two cron files the requester stages from Git rather than the working tree.
+ * Probing them as the confined uid names a fault before a launch would.
+ */
+export const HAW70_WITNESS_GIT_BLOBS = Object.freeze([
+  'backend/prisma/schema.prisma', 'backend/prisma.config.ts', 'backend/tsconfig.json', 'backend/package.json',
+  'backend/scripts/trigger-scheduled-sync.mjs', 'backend/scripts/scheduled-sync-trigger.mjs',
+])
+
 export const VERDICTS = Object.freeze({
   reachable: 0,
   cwd: 10,
@@ -540,19 +564,26 @@ if (invokedDirectly) {
     process.exit(VERDICTS.cwd)
   }
   const expectedCwd = join(workspace, 'backend')
-  const testPath = join('src', 'tenants', 'tenant-health-mixed-version.database-integration.test.ts')
-  const outcome = measureLaunchBoundary({
-    expectedCwd,
-    testPath,
-    dependencies: () => launchDependencies({ repositoryRoot: workspace,
-      suitePath: join(expectedCwd, testPath), fs }),
-    git: { gitPath: '/usr/bin/git', repositoryRoot: workspace, candidateCommit: candidate,
-      releasedCommit: released,
-      blobs: ['backend/prisma/schema.prisma', 'backend/prisma.config.ts'] },
-    fs, spawnSync, cwd: () => process.cwd(),
-  })
-  process.stdout.write(`${outcome.report.join('\n')}\n`)
-  process.stdout.write(`launch boundary: ${outcome.verdict} -- ${outcome.detail}\n`)
+  // EACH SUITE ON ITS OWN DERIVATION, in run order. The first verdict that is
+  // not `reachable` is the step's: the grant loop answers only a traversal
+  // verdict and names its shallowest component, so stopping there keeps one
+  // fault per round exactly as before.
+  let outcome = null
+  for (const testPath of HAW70_WITNESS_SUITES) {
+    process.stdout.write(`launch boundary suite ${testPath}\n`)
+    outcome = measureLaunchBoundary({
+      expectedCwd,
+      testPath,
+      dependencies: () => launchDependencies({ repositoryRoot: workspace,
+        suitePath: join(expectedCwd, testPath), fs }),
+      git: { gitPath: '/usr/bin/git', repositoryRoot: workspace, candidateCommit: candidate,
+        releasedCommit: released, blobs: HAW70_WITNESS_GIT_BLOBS },
+      fs, spawnSync, cwd: () => process.cwd(),
+    })
+    process.stdout.write(`${outcome.report.join('\n')}\n`)
+    process.stdout.write(`launch boundary: ${outcome.verdict} -- ${outcome.detail}\n`)
+    if (outcome.code !== VERDICTS.reachable) break
+  }
   process.exit(outcome.code)
 }
 /* c8 ignore stop */

@@ -124,7 +124,7 @@ const TRUNCATE_GUARDS = [
 ]
 
 /**
- * ALL TWENTY-SIX source-writer triggers on the ten scoped relations,
+ * ALL TWENTY-SEVEN source-writer triggers on the eleven scoped relations,
  * transcribed from the migration SQL. The earlier list held two, because the
  * scope held three relations and omitted exactly the ones the HAW-70
  * invalidators live on -- `sync_states` above all, whose delete invalidator is
@@ -203,6 +203,12 @@ const WRITER_TRIGGERS = [
     'tenant_health_invalidate_on_input_snapshot_change', 'AFTER', 'STATEMENT', { on_insert: true }),
   writer('tenant_entra_snapshots', 'tenant_health_input_snapshot_update_invalidate',
     'tenant_health_invalidate_on_input_snapshot_change', 'AFTER', 'STATEMENT', { on_update: true }),
+  // The aggregate headroom floor's anchor (20261203120000). It writes only the
+  // NEW row's two floor columns and consumes one value from the append log's
+  // id sequence, but it is a non-TRUNCATE `tenant_health_` trigger on a scoped
+  // relation, so it belongs in this inventory like every other.
+  writer('tenant_health_source_authorities', 'tenant_health_anchor_headroom_floor',
+    'tenant_health_anchor_headroom_floor', 'BEFORE', 'ROW', { on_insert: true }),
   writer('tenant_health_source_invalidations', 'tenant_health_assert_fold_headroom',
     'tenant_health_assert_fold_headroom', 'AFTER', 'STATEMENT', { on_insert: true }),
   writer('tenant_licenses', 'tenant_health_license_delete_invalidate',
@@ -803,8 +809,8 @@ test('a correct fake progression crosses every stage in order with three deploym
   assert.equal(outcome.completed, true)
   assert.equal(outcome.phase, 'completed')
   assert.equal(outcome.counts.baselineMigrations, 81)
-  assert.equal(outcome.counts.candidateMigrations, 100)
-  assert.equal(outcome.counts.additions, 19)
+  assert.equal(outcome.counts.candidateMigrations, 101)
+  assert.equal(outcome.counts.additions, 20)
   assert.equal(outcome.counts.fixtureTenants, 3)
   assert.equal(outcome.counts.fixtureSnapshots, 3)
   assert.equal(outcome.counts.authorityRows, 3)
@@ -1433,7 +1439,7 @@ test('no outcome ever carries a credential, URL, row value or raw error', async 
   assert.ok(harness.queries.length > 0)
   assert.equal(harness.deploys.length, 3)
   assert.equal(outcome.counts.deployments, 3)
-  assert.equal(outcome.counts.candidateMigrations, 100)
+  assert.equal(outcome.counts.candidateMigrations, 101)
   assert.equal(outcome.retained.length, 3)
   const serialized = JSON.stringify(outcome)
   assert.equal(serialized.includes('://'), false)

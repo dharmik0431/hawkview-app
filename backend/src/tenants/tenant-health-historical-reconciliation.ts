@@ -4,7 +4,34 @@ import type { PrismaClient } from '../generated/prisma/client.js'
 // Experimental lifecycle/audit boundary only. No application caller imports
 // this module. A later complete writer protocol needs a new reviewed generation;
 // this receipt must never authorize a production health reader.
-export const HISTORICAL_RECONCILIATION_GENERATION = 'experimental-haw70-lifecycle-audit-v1'
+//
+// Callerless is a deployment claim, not an enforced one, so both +1 statements
+// are CHARGED against the aggregate headroom floor (20261203120000) exactly as
+// the lifecycle triggers are. Each advanced row consumes one value from the
+// append log's id sequence through `tenant_health_charge_headroom_unit`, which
+// returns that one unit or raises 22003. The arithmetic is still R + 1.
+//
+// GENERATION v2. Charging the floor and requiring its migration change the
+// protocol, and the fingerprint is derived from it, so this is a new reviewed
+// generation rather than a silent redefinition of v1 (whose fingerprint at
+// e40c826 was 37d9b979…1d1b91). A receipt for ANY other generation, v1
+// included, is refused before any authority is touched or any headroom unit
+// is charged -- even beside this generation's exact receipt: it is never
+// credited, never rewritten, and the rotation it recorded is never run again
+// on top of it.
+//
+// THE RECEIPT DECISION TABLE, read under the source locks:
+//   no receipt at all                         -> reconcile, then record v2
+//   exactly this generation's exact receipt   -> already_completed, no writes
+//   this generation with another fingerprint  -> GENERATION_MISMATCH
+//   any other generation's receipt, alone or
+//   beside an exact or mismatched v2 receipt  -> FOREIGN_GENERATION (a
+//                                                mismatched v2 reports
+//                                                GENERATION_MISMATCH first) Resolving such a predecessor needs
+// its own reviewed boundary; this runner does not decide it. Released 8acedbf
+// ships neither this runner nor the marker table, so no released process can
+// have written a v1 receipt.
+export const HISTORICAL_RECONCILIATION_GENERATION = 'experimental-haw70-lifecycle-audit-v2'
 
 const migrations = [
   ['20261109150000_tenant_health_source_authority_foundation', 'ce0df409a71bcaae640557748e4b023fce897b12ed3859472bb6693b14dc06c7'],
@@ -17,6 +44,10 @@ const migrations = [
   ['20261113031300_tenant_health_audit_source_revision', 'ff87eac71fbd84aef782c63b415b405f8fb323a0f818a0a4fc2eb6c6b24d828b'],
   ['20261113144000_tenant_health_authority_on_tenant_insert', '32905bc2628d3c75f015ee819812164299ded402e2ece4e45ff8f18d91865a0a'],
   ['20261113170000_tenant_health_reconciliation_marker', '1d7aa9c81cd8712db3484eab6295f447517ed41fa2864adc17963ce2a1a66a1c'],
+  // The aggregate headroom floor. Both +1 statements below charge against it,
+  // so this runner must refuse a schema that does not have it rather than run
+  // there uncharged.
+  ['20261203120000_tenant_health_fold_headroom_floor', '30d12f2f7f411f2915b2193d68abc16b33745da3e5aeec5e1fa95aa1350a2375'],
 ] as const
 
 const triggers = [
@@ -39,15 +70,23 @@ const reconcileCurrentSql = `INSERT INTO public.tenant_health_source_authorities
     FROM public.customer_tenants ORDER BY organization_id, id
   ON CONFLICT (organization_id, customer_tenant_id) DO UPDATE
     SET incarnation = gen_random_uuid(),
-        source_revision = public.tenant_health_source_authorities.source_revision + 1,
+        source_revision = public.tenant_health_source_authorities.source_revision
+          + public.tenant_health_charge_headroom_unit(
+              public.tenant_health_source_authorities.headroom_id_floor,
+              public.tenant_health_source_authorities.headroom_revision_floor),
         live = true, current_snapshot_id = NULL, current_observation_sequence = 0`
 const tombstoneOrphansSql = `UPDATE public.tenant_health_source_authorities AS authority
-  SET source_revision = authority.source_revision + 1, live = false,
-      current_snapshot_id = NULL, current_observation_sequence = 0
+  SET source_revision = authority.source_revision
+        + public.tenant_health_charge_headroom_unit(
+            authority.headroom_id_floor, authority.headroom_revision_floor),
+      live = false, current_snapshot_id = NULL, current_observation_sequence = 0
   WHERE authority.live AND NOT EXISTS (
     SELECT 1 FROM public.customer_tenants tenant
     WHERE tenant.organization_id = authority.organization_id
       AND tenant.id = authority.customer_tenant_id)`
+// Every receipt, not only this generation's: a foreign one must refuse.
+const receiptSql = `SELECT protocol_fingerprint, generation
+  FROM public.tenant_health_reconciliation_generations ORDER BY generation`
 const invalidAuthoritySql = `SELECT EXISTS (
   SELECT 1 FROM public.customer_tenants tenant
   LEFT JOIN public.tenant_health_source_authorities authority
@@ -63,7 +102,8 @@ const invalidAuthoritySql = `SELECT EXISTS (
 
 export const HISTORICAL_RECONCILIATION_FINGERPRINT = createHash('sha256')
   .update(JSON.stringify({ generation: HISTORICAL_RECONCILIATION_GENERATION,
-    migrations, triggers, lockSql, reconcileCurrentSql, tombstoneOrphansSql, invalidAuthoritySql }))
+    migrations, triggers, lockSql, receiptSql, foreignReceipt: 'refuse',
+    reconcileCurrentSql, tombstoneOrphansSql, invalidAuthoritySql }))
   .digest('hex')
 
 function isLockUnavailable(error: unknown): boolean {
@@ -119,13 +159,20 @@ export async function attemptHistoricalHealthReconciliation(
         row.table_name === table && row.trigger_name === name && ['O', 'A'].includes(row.enabled)))) {
         throw new Error('TENANT_HEALTH_RECONCILIATION_TRIGGERS_UNVERIFIED')
       }
-      const receipt = await transaction.$queryRawUnsafe<Array<{ protocol_fingerprint: string }>>(
-        `SELECT protocol_fingerprint FROM public.tenant_health_reconciliation_generations
-          WHERE generation = $1`, HISTORICAL_RECONCILIATION_GENERATION)
-      if (receipt.length > 0) {
-        if (receipt.length !== 1 || receipt[0].protocol_fingerprint !== HISTORICAL_RECONCILIATION_FINGERPRINT) {
-          throw new Error('TENANT_HEALTH_RECONCILIATION_GENERATION_MISMATCH')
-        }
+      const receipts = await transaction.$queryRawUnsafe<Array<{
+        protocol_fingerprint: string; generation: string
+      }>>(receiptSql)
+      const receipt = receipts.filter(row => row.generation === HISTORICAL_RECONCILIATION_GENERATION)
+      if (receipt.length > 0 && (receipt.length !== 1
+        || receipt[0].protocol_fingerprint !== HISTORICAL_RECONCILIATION_FINGERPRINT)) {
+        throw new Error('TENANT_HEALTH_RECONCILIATION_GENERATION_MISMATCH')
+      }
+      // Never credit, rewrite or rotate over another generation's completion,
+      // and never answer "already completed" while one is present either.
+      if (receipts.length > receipt.length) {
+        throw new Error('TENANT_HEALTH_RECONCILIATION_FOREIGN_GENERATION')
+      }
+      if (receipt.length === 1) {
         return { outcome: 'already_completed', generation: HISTORICAL_RECONCILIATION_GENERATION,
           fingerprint: HISTORICAL_RECONCILIATION_FINGERPRINT }
       }

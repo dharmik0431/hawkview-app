@@ -32,6 +32,14 @@ const FAILURE = 'HAW-70 mixed-version witness target is not qualified';
 const REGISTERED_CONNECTION = 'postgresql://hawkview_ci:hawkview_ci@127.0.0.1:5432/hawkview_ci';
 const requireMatch = (condition) => { if (!condition) throw new Error(FAILURE); };
 
+/**
+ * ADMISSIONS ARE ISSUED, NOT SHAPED. Every admission this guard returns is
+ * recorded here with the inputs it was derived from -- the environment by
+ * reference, so a later check reads it as it is THEN -- and a spawn site
+ * accepts only a recorded one (requireHaw70WitnessAdmission below).
+ */
+const ISSUED = new WeakMap();
+
 /** Ambient routing, preload and alternate datasource families, refused outright. */
 const FORBIDDEN_PREFIX = /^(PG|PRISMA_|DOTENV_)/i;
 const FORBIDDEN_EXACT = /^(NODE_OPTIONS|NODE_PATH|DIRECT_URL|SHADOW_DATABASE_URL|DATABASE_DIRECT_URL|npm_config_node_options|npm_config_script_shell|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|npm_config_proxy|npm_config_https_proxy)$/i;
@@ -130,7 +138,7 @@ export function assertHaw70MixedVersionWitnessTarget(input) {
     requireMatch(Number.isInteger(materializedOldBuild.generatedClientByteTotal)
       && materializedOldBuild.generatedClientByteTotal > 0);
 
-    return Object.freeze({
+    const admission = Object.freeze({
       kind: 'haw70-mixed-version-witness-target-v1',
       qualified: true,
       candidateCommit: expectedCandidateCommit,
@@ -142,6 +150,14 @@ export function assertHaw70MixedVersionWitnessTarget(input) {
       databasePort: 5432,
       profile: 'fresh',
     });
+    ISSUED.set(admission, Object.freeze({
+      environment,
+      expectedCandidateCommit,
+      expectedReleasedCommit,
+      actualCheckout: Object.freeze({ head: actualCheckout.head, tree: actualCheckout.tree }),
+      materializedOldBuild: Object.freeze({ ...materializedOldBuild }),
+    }));
+    return admission;
   } catch {
     // One generic refusal, so no supplied value escapes through a message.
     throw new Error(FAILURE);
@@ -150,3 +166,43 @@ export function assertHaw70MixedVersionWitnessTarget(input) {
 
 export const HAW70_MIXED_VERSION_TARGET_FAILURE = FAILURE;
 export const HAW70_REGISTERED_CONNECTION = REGISTERED_CONNECTION;
+
+/**
+ * RE-CHECKED WHERE A PROCESS IS ABOUT TO START, AT INVOCATION, NOT BY SHAPE.
+ *
+ * The witness admits itself through the guard above; every helper that spawns
+ * something on its behalf -- the cron requester, the released migrate deploy --
+ * presents that value here immediately before its spawn. It is accepted only
+ * if:
+ *
+ *  - THIS GUARD ISSUED IT, in this process. An object carrying the same fields
+ *    was never recorded and is refused.
+ *  - THE WHOLE GUARD PASSES AGAIN, NOW: against the environment it was issued
+ *    for, read as it is at this moment (a variable added or changed since the
+ *    admission refuses), against `actualCheckout` when the caller re-reads it
+ *    from Git (otherwise the checkout bound at issue), and against the same
+ *    commits and old build -- and the re-derived admission equals this one.
+ *
+ * Every refusal is the same generic error.
+ */
+export function requireHaw70WitnessAdmission(admission, { actualCheckout } = {}) {
+  const issued = admission !== null && typeof admission === 'object' ? ISSUED.get(admission) : undefined;
+  if (issued === undefined) throw new Error('HAW70_WITNESS_NOT_ADMITTED');
+  let again;
+  try {
+    again = assertHaw70MixedVersionWitnessTarget({
+      environment: issued.environment,
+      expectedCandidateCommit: issued.expectedCandidateCommit,
+      expectedReleasedCommit: issued.expectedReleasedCommit,
+      actualCheckout: actualCheckout === undefined ? { ...issued.actualCheckout } : actualCheckout,
+      materializedOldBuild: { ...issued.materializedOldBuild },
+    });
+  } catch {
+    throw new Error('HAW70_WITNESS_NOT_ADMITTED');
+  }
+  const keys = Object.keys(admission);
+  if (keys.length !== Object.keys(again).length || keys.some((key) => again[key] !== admission[key])) {
+    throw new Error('HAW70_WITNESS_NOT_ADMITTED');
+  }
+  return admission;
+}

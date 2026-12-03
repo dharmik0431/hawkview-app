@@ -376,8 +376,8 @@ function inspectAndAcquire(input, caps, observeForTests = null) {
 // The adapter used the same pins and verified raw bytes. Retain the pure
 // wrapper's fixed-profile constraints without accepting a caller override.
 function assertPinnedHaw70Profile(evidence) {
-  if (evidence.sourcePlan.baselineFiles.length !== 86 || evidence.sourcePlan.candidateFiles.length !== 105
-    || evidence.sourcePlan.migrationAdditions.length !== 19
+  if (evidence.sourcePlan.baselineFiles.length !== 86 || evidence.sourcePlan.candidateFiles.length !== 106
+    || evidence.sourcePlan.migrationAdditions.length !== 20
     || evidence.sourcePlan.baselineDigest !== pins.baselineDigest
     || evidence.sourcePlan.candidateDigest !== pins.candidateDigest) throw new Error('Pinned HAW-70 profile mismatch');
   return evidence;

@@ -22,9 +22,10 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
+import { performance } from 'node:perf_hooks';
 import { isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import {
@@ -33,6 +34,9 @@ import {
 import {
   compileHaw70GraphScenario, createHaw70GraphLedger, createHaw70GraphTransport,
 } from './haw70-graph-scenario.mjs';
+import {
+  digestHaw70GeneratedClient, realHaw70CandidateGit, verifyHaw70CandidateWorktree,
+} from './haw70-candidate-identity.mjs';
 
 const argument = (name) => {
   const index = process.argv.indexOf(`--${name}`);
@@ -40,6 +44,17 @@ const argument = (name) => {
 };
 const appRoot = argument('app-root');
 const receiptPath = argument('receipt');
+/**
+ * THE ROLE. `released` (the default, and the only role the original witness
+ * uses) runs the materialized released application and owns the identity
+ * issuer. `candidate` runs the CANDIDATE application from the actual
+ * checkout's own source and generated client, in its own process on its own
+ * declared port, and verifies tokens against the SAME issuer the released
+ * driver serves -- one Supabase project, as in production, so one minted
+ * identity is valid at both processes during an overlap.
+ */
+const role = argument('role') ?? 'released';
+if (role !== 'released' && role !== 'candidate') throw new Error('--role must be released or candidate');
 if (typeof appRoot !== 'string' || !isAbsolute(appRoot)) throw new Error('--app-root must be absolute');
 if (typeof receiptPath !== 'string' || !isAbsolute(receiptPath)) throw new Error('--receipt must be absolute');
 if (process.cwd() !== appRoot) throw new Error('the driver must run with cwd at the materialized app root');
@@ -74,6 +89,42 @@ const target = assertHaw70MixedVersionWitnessTarget({
   },
 });
 
+/**
+ * THE CANDIDATE BUILD, BOUND BEFORE ANYTHING IS IMPORTED OR CONNECTED.
+ *
+ * A HEAD and tree read from Git are a label; the candidate imports the WORKING
+ * TREE. So the candidate role refuses unless (haw70-candidate-identity.mjs):
+ * every tracked file under backend/src and the load configuration hash to the
+ * claimed commit's blobs with nothing untracked or linked beside them, and the
+ * generated client it will load has exactly the digest the parent derived by
+ * regenerating from that commit's schema with the pinned CLI
+ * (`--candidate-client`). Both checks run here, before the network policy is
+ * installed and before the first application import.
+ */
+function candidateBuild() {
+  if (appRoot !== join(workspace, 'backend')) throw new Error('the candidate runs only from the actual checkout');
+  const expectedClient = argument('candidate-client');
+  if (!/^[0-9a-f]{64}$/.test(expectedClient ?? '')) {
+    throw new Error('the candidate role needs the derived client digest (--candidate-client)');
+  }
+  const commit = git('rev-parse', 'HEAD');
+  const source = verifyHaw70CandidateWorktree({ repositoryRoot: workspace, commit,
+    git: realHaw70CandidateGit(workspace) });
+  const client = digestHaw70GeneratedClient(join(appRoot, 'src', 'generated', 'prisma'));
+  if (client.digest !== expectedClient) throw new Error('HAW70_CANDIDATE_CLIENT_NOT_DERIVED_FROM_THE_COMMIT');
+  return Object.freeze({
+    commit,
+    tree: git('rev-parse', 'HEAD^{tree}'),
+    source,
+    schemaSha256: createHash('sha256').update(readFileSync(join(appRoot, 'prisma', 'schema.prisma'))).digest('hex'),
+    generatedClient: client,
+  });
+}
+const build = role === 'candidate'
+  ? { role, ...candidateBuild() }
+  : { role, releasedCommit: receipt.releasedCommit, schemaSha256: receipt.generatedClient.schema.sha256,
+    generatedClient: { fileCount: receipt.generatedClient.fileCount, byteTotal: receipt.generatedClient.byteTotal } };
+
 // ---------------------------------------------------------------------------
 // 2. ONE CLOSED TOPOLOGY, DECLARED BEFORE ANYTHING IS IMPORTED OR BOUND.
 //
@@ -93,7 +144,9 @@ const port = (name) => {
   return value;
 };
 const topology = Object.freeze({
-  apiPort: port('HAW70_WITNESS_API_PORT'),
+  // The candidate listens on its OWN declared port; the JWKS port is the
+  // released driver's, which the candidate only reads.
+  apiPort: port(role === 'candidate' ? 'HAW70_WITNESS_CANDIDATE_API_PORT' : 'HAW70_WITNESS_API_PORT'),
   jwksPort: port('HAW70_WITNESS_JWKS_PORT'),
   routes: Object.freeze({ tenants: '/api/tenants', scheduled: '/api/internal/sync/due-tenants' }),
 });
@@ -181,7 +234,13 @@ function installHold(prisma) {
   prisma.$transaction = (work, options) => {
     // Array form passes through: it takes a list of promises, not a callback.
     if (Array.isArray(work)) return real(work, options);
-    return real(async (transaction) => {
+    // THE TRANSACTION'S OWN SETTLEMENT. A release resolves or rejects the
+    // parked promise and returns; it does not see the COMMIT. The promise
+    // Prisma returns for the whole interactive transaction settles only after
+    // the commit (or the rollback) completes, so it is observed here and
+    // attributed to the hold that parked inside it.
+    const tracker = { armed: null };
+    const outer = real(async (transaction) => {
       // THE TRANSACTION'S OWN CLOCK. Prisma expires an interactive transaction
       // after its timeout (5 s by default, and saveSnapshot passes none), so the
       // release reports how long this one had been open: a commit that came too
@@ -190,6 +249,40 @@ function installHold(prisma) {
       const touched = [];
       const watched = new Proxy(transaction, {
         get(client, field) {
+          // THE CANDIDATE PUBLICATION HOLD. Parks this transaction at the
+          // armed scope's `tenant_health_begin_publication` call: BEFORE it
+          // runs (capture done, fold not begun -- ordering (b)), or AFTER it
+          // ran (fold applied inside the still-open transaction -- the
+          // failure-and-rollback case). The statement is the application's
+          // own; only the timing of its transaction is held.
+          if (field === '$queryRawUnsafe' && hold?.relation === 'publication') {
+            const real = client.$queryRawUnsafe.bind(client);
+            return async (sql, ...params) => {
+              const armed = hold;
+              const matches = armed && !armed.parked && typeof sql === 'string'
+                && sql.includes('tenant_health_begin_publication(')
+                && params[0] === armed.organizationId && params[1] === armed.customerTenantId;
+              if (!matches) return real(sql, ...params);
+              const park = async (begun) => {
+                const session = await real('SELECT pg_backend_pid() AS pid');
+                armed.parked = { sessionPid: Number(session[0].pid), at: armed.at, begun,
+                  touched: [{ relation: 'publication', operation: 'tenant_health_begin_publication', key: armed.at }] };
+                armed.openedAt = openedAt;
+                armed.parkedAt = Date.now();
+                tracker.armed = armed;
+                armed.announceParked();
+                await armed.promise;
+              };
+              if (armed.at === 'before-begin') {
+                await park(null);
+                return real(sql, ...params);
+              }
+              const result = await real(sql, ...params);
+              await park(JSON.parse(JSON.stringify(result, (_key, value) =>
+                (typeof value === 'bigint' ? value.toString() : value))));
+              return result;
+            };
+          }
           if ((field === 'tenantLicense' || field === 'tenantEntraSnapshot') && hold) {
             return new Proxy(client[field], {
               get(delegate, operation) {
@@ -226,11 +319,18 @@ function installHold(prisma) {
         hold.parked = { sessionPid: Number(session[0].pid), touched: [...touched] };
         hold.openedAt = openedAt;
         hold.parkedAt = Date.now();
+        tracker.armed = hold;
         hold.announceParked();
         await hold.promise;
       }
       return result;
     }, options);
+    // A derived observer, never returned: the caller still receives `outer`
+    // and handles its rejection itself, so nothing here goes unhandled.
+    outer.then(() => tracker.armed?.markSettled({ outcome: 'committed', error: null }),
+      (error) => tracker.armed?.markSettled({ outcome: 'rejected',
+        error: String(error?.code ?? error?.name ?? 'Error') }));
+    return outer;
   };
 }
 
@@ -303,6 +403,161 @@ function listenJwks(identity) {
 }
 
 /**
+ * THE CANDIDATE'S MEASUREMENT SEAM, for the authenticated tenant-list budget.
+ *
+ * It wraps the `pg` module the application's adapter itself loads (one
+ * module instance: the materialized and the checkout node_modules resolve to
+ * the same real path), so what it records is what the application sent:
+ *
+ *  - every promise-form statement: its text and parameters (kept only for the
+ *    parent's plan replay, never printed), the backend pid, the rows returned,
+ *    the elapsed time, and the bytes that client's socket read and wrote
+ *    while the statement was in flight;
+ *  - pool checkout: how many clients were out at once, how many checkouts
+ *    were already queued when another was requested (read BEFORE the request
+ *    joins the queue: pg-pool queues even a checkout an idle client serves on
+ *    the next tick, so a count taken after would report waiting that never
+ *    happened), the longest a checkout took to be served, and the pool's own
+ *    configured maximum;
+ *  - process memory, sampled every 20 ms while a capture is open, as peaks.
+ *
+ * Promise- and callback-form statements are both recorded: pg-pool's own
+ * `pool.query`, which the adapter uses outside a transaction, reaches the
+ * client in callback form. A submittable (streaming) query, or one carrying
+ * its own callback inside the config, passes through uninstrumented and is
+ * COUNTED, so an observation gap is reported rather than hidden.
+ *
+ * AGGREGATED BY SHAPE, NOT KEPT PER STATEMENT. The window runs inside the
+ * process whose memory it measures, so retaining every statement's
+ * parameters -- at fleet scale, a health payload of tens of kilobytes per
+ * tenant -- would inflate the very peaks it reports. Each distinct SQL text
+ * keeps counts, time, rows and socket bytes, and the FIRST occurrence's
+ * parameters (for the parent's EXPLAIN), dropped when they exceed
+ * HAW70_CAPTURE_VALUES_BYTES. A statement whose shape arrives after
+ * HAW70_CAPTURE_SHAPES distinct shapes is counted as unshaped, not kept.
+ */
+const HAW70_CAPTURE_SHAPES = 2_000;
+const HAW70_CAPTURE_VALUES_BYTES = 256 * 1024;
+const serializeHaw70Values = (params) => (Array.isArray(params) ? params.map((value) => (typeof value === 'bigint'
+  ? value.toString() : value instanceof Date ? value.toISOString()
+    : Buffer.isBuffer(value) ? `\\x${value.toString('hex')}` : value)) : []);
+let capture = null;
+const instrumentation = { installed: false, poolMax: null };
+async function installInstrumentation() {
+  if (instrumentation.installed) throw new Error('instrumentation is one-shot');
+  instrumentation.installed = true;
+  const pg = (await import('pg')).default;
+  const realQuery = pg.Client.prototype.query;
+  pg.Client.prototype.query = function query(config, values, callback) {
+    const active = capture;
+    if (!active) return realQuery.call(this, config, values, callback);
+    const streaming = config !== null && typeof config === 'object' && typeof config.submit === 'function';
+    if (streaming || (config && typeof config === 'object' && typeof config.callback === 'function')) {
+      active.uninstrumented += 1;
+      return realQuery.call(this, config, values, callback);
+    }
+    const text = typeof config === 'string' ? config : config?.text;
+    const params = Array.isArray(values) ? values : (config && typeof config === 'object' ? config.values : undefined);
+    const stream = this.connection?.stream;
+    const before = { read: stream?.bytesRead ?? null, written: stream?.bytesWritten ?? null };
+    if (stream && !active.sockets.has(stream)) {
+      active.sockets.set(stream, { read: before.read ?? 0, written: before.written ?? 0 });
+    }
+    active.statementsIssued += 1;
+    active.inFlight += 1;
+    active.peakInFlight = Math.max(active.peakInFlight, active.inFlight);
+    const started = performance.now();
+    const record = (result, error) => {
+      active.inFlight -= 1;
+      active.statementCount += 1;
+      const key = typeof text === 'string' ? text : '<no text>';
+      let shape = active.shapes.get(key);
+      if (shape === undefined) {
+        if (active.shapes.size >= HAW70_CAPTURE_SHAPES) { active.statementsUnshaped += 1; return; }
+        let firstValues = serializeHaw70Values(params);
+        let valuesRetained = true;
+        try {
+          if (JSON.stringify(firstValues).length > HAW70_CAPTURE_VALUES_BYTES) { firstValues = null; valuesRetained = false; }
+        } catch { firstValues = null; valuesRetained = false; }
+        shape = { text: key, count: 0, totalMs: 0, maxMs: 0, rows: 0, returned: 0, bytesRead: 0, bytesWritten: 0,
+          errors: 0, errorCodes: new Set(), firstValues, valuesRetained, pids: new Set() };
+        active.shapes.set(key, shape);
+      }
+      const results = Array.isArray(result) ? result : result ? [result] : [];
+      const ms = performance.now() - started;
+      shape.count += 1;
+      shape.totalMs += ms;
+      shape.maxMs = Math.max(shape.maxMs, ms);
+      shape.rows += results.reduce((sum, one) => sum + (Number.isInteger(one?.rowCount) ? one.rowCount
+        : one?.rows?.length ?? 0), 0);
+      shape.returned += results.reduce((sum, one) => sum + (Array.isArray(one?.rows) ? one.rows.length : 0), 0);
+      if (stream && before.read !== null) shape.bytesRead += stream.bytesRead - before.read;
+      if (stream && before.written !== null) shape.bytesWritten += stream.bytesWritten - before.written;
+      if (this.processID) shape.pids.add(this.processID);
+      if (error) { shape.errors += 1; shape.errorCodes.add(String(error.code ?? error.name)); }
+    };
+    if (typeof values === 'function') {
+      return realQuery.call(this, config, (error, result) => { record(error ? null : result, error); values(error, result); });
+    }
+    if (typeof callback === 'function') {
+      return realQuery.call(this, config, values,
+        (error, result) => { record(error ? null : result, error); callback(error, result); });
+    }
+    const pending = realQuery.call(this, config, values);
+    return pending.then((result) => { record(result, null); return result; },
+      (error) => { record(null, error); throw error; });
+  };
+  const realConnect = pg.Pool.prototype.connect;
+  pg.Pool.prototype.connect = function connect(callback) {
+    const pool = this;
+    instrumentation.poolMax = pool.options?.max ?? null;
+    const requestedAt = performance.now();
+    const track = (client) => {
+      const active = capture;
+      if (!active || !client) return;
+      active.checkedOut += 1;
+      active.peakCheckedOut = Math.max(active.peakCheckedOut, active.checkedOut);
+      active.peakCheckoutWaitMs = Math.max(active.peakCheckoutWaitMs, performance.now() - requestedAt);
+      active.peakTotal = Math.max(active.peakTotal, pool.totalCount ?? 0);
+      if (client.processID) active.pids.add(client.processID);
+      const release = client.release;
+      let released = false;
+      client.release = function patchedRelease(...args) {
+        if (!released) { released = true; active.checkedOut -= 1; }
+        client.release = release;
+        return release.apply(this, args);
+      };
+    };
+    // Read BEFORE this request joins pg-pool's queue: the checkouts already
+    // waiting ahead of it.
+    const queuedAhead = () => {
+      const active = capture;
+      if (!active) return;
+      active.connectRequests += 1;
+      active.peakWaiting = Math.max(active.peakWaiting, pool.waitingCount ?? 0);
+      active.peakTotal = Math.max(active.peakTotal, pool.totalCount ?? 0);
+    };
+    queuedAhead();
+    if (typeof callback === 'function') {
+      return realConnect.call(this, (error, client, done) => {
+        if (!error) track(client);
+        else if (capture) capture.connectErrors += 1;
+        callback(error, client, done);
+      });
+    }
+    const pending = realConnect.call(this);
+    return pending.then((client) => { track(client); return client; },
+      (error) => { if (capture) capture.connectErrors += 1; throw error; });
+  };
+}
+
+function memorySample() {
+  const memory = process.memoryUsage();
+  return { rss: memory.rss, heapUsed: memory.heapUsed, heapTotal: memory.heapTotal,
+    external: memory.external, arrayBuffers: memory.arrayBuffers };
+}
+
+/**
  * THE STARTUP, AS OWNED PHASES.
  *
  * Every phase has its own bound and its own fixed marker, so a stall names
@@ -319,18 +574,22 @@ async function construct() {
 
   // 1. Identity material and its endpoint FIRST, because the released
   //    `IdentityTokenVerifier` reads SUPABASE_URL in its constructor.
-  const identity = await lifecycle.phase('identity-keys', () => identityKeys(topology.jwksPort));
-  await lifecycle.phase('identity-endpoint', async ({ adopt }) => {
-    const server = await listenJwks(identity);
-    // OWNED IN THE SAME TICK IT EXISTS. A server bound and then abandoned by a
-    // concurrent shutdown holds a declared port with nobody left to close it.
-    adopt('jwks-server', server, (bound) => new Promise((resolveClose, reject) => {
-      bound.close((error) => (error ? reject(error) : resolveClose()));
-    }));
-    identity.jwksServer = server;
-  });
-  process.env.SUPABASE_URL = `http://127.0.0.1:${identity.jwksPort}`;
-  state.identity = identity;
+  // The candidate owns no issuer: it verifies against the released driver's
+  // loopback JWKS, which must already be serving on the declared port.
+  if (role === 'released') {
+    const identity = await lifecycle.phase('identity-keys', () => identityKeys(topology.jwksPort));
+    await lifecycle.phase('identity-endpoint', async ({ adopt }) => {
+      const server = await listenJwks(identity);
+      // OWNED IN THE SAME TICK IT EXISTS. A server bound and then abandoned by a
+      // concurrent shutdown holds a declared port with nobody left to close it.
+      adopt('jwks-server', server, (bound) => new Promise((resolveClose, reject) => {
+        bound.close((error) => (error ? reject(error) : resolveClose()));
+      }));
+      identity.jwksServer = server;
+    });
+    state.identity = identity;
+  }
+  process.env.SUPABASE_URL = `http://127.0.0.1:${topology.jwksPort}`;
 
   // 2. THE REAL APPLICATION, through the real factory. `bootstrap.ts` is the
   //    only NestFactory.create call in the codebase and takes a module
@@ -380,6 +639,10 @@ async function construct() {
       return token;
     };
     state.graph = { token, errorPath: graphErrorPath };
+    // THE CANDIDATE'S MEASUREMENT SEAM, installed before Nest constructs the
+    // pool so every connection the application opens is observed. Inert
+    // until `captureBegin`; it changes no argument and no result.
+    if (role === 'candidate') await installInstrumentation();
     // THE RELEASED fetchGraphPage IS REPLACED, and the transport re-states its
     // body: the lifecycle checks before and after, the Authorization and
     // Accept defaults, the 4th argument (method, body, headers, accepted
@@ -454,7 +717,9 @@ async function construct() {
     throw new Error('ready refused: the application is not listening with its providers acquired');
   }
   return {
-    topology: { ...topology, issuer: identity.issuer },
+    role,
+    build,
+    topology: { ...topology, issuer: `http://127.0.0.1:${topology.jwksPort}/auth/v1` },
     target: { candidateCommit: target.candidateCommit, releasedCommit: target.releasedCommit },
     oldClientFileCount: receipt.generatedClient.fileCount,
     denialScope: denial.scope,
@@ -521,6 +786,9 @@ const operations = {
    * fixture already recorded, never one invented here.
    */
   async mintIdentity({ subject, email, assuranceLevel, sessionId }) {
+    if (role !== 'released' || !state.identity) {
+      throw new Error('only the released driver owns the issuer; the candidate verifies tokens it minted');
+    }
     if (typeof sessionId !== 'string'
       || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(sessionId)) {
       throw new Error('mintIdentity requires the session id the fixture already owns');
@@ -528,16 +796,27 @@ const operations = {
     return { token: await state.identity.mint({ subject, email, assuranceLevel, sessionId }) };
   },
   /** Arm a hold on ONE relation and scope. */
-  async armHold({ relation, organizationId, customerTenantId }) {
+  async armHold({ relation, organizationId, customerTenantId, at }) {
     if (hold) throw new Error('a hold is already armed');
-    if (relation !== 'tenantLicense' && relation !== 'tenantEntraSnapshot') {
+    if (relation === 'publication') {
+      if (role !== 'candidate') throw new Error('only the candidate publishes; a publication hold is candidate-only');
+      if (at !== 'before-begin' && at !== 'after-begin') throw new Error('a publication hold parks before-begin or after-begin');
+    } else if (relation !== 'tenantLicense' && relation !== 'tenantEntraSnapshot') {
       throw new Error('a hold must name a watched relation');
+    }
+    if (typeof organizationId !== 'string' || typeof customerTenantId !== 'string') {
+      throw new Error('a hold must name its organization and tenant');
     }
     let settle;
     let announceParked;
+    let announceSettled;
     const parked = new Promise((resolve) => { announceParked = resolve; });
+    const settled = new Promise((resolve) => { announceSettled = resolve; });
     hold = {
-      relation, organizationId, customerTenantId, parked: null, parkedSignal: parked, announceParked,
+      relation, organizationId, customerTenantId, at: relation === 'publication' ? at : null,
+      parked: null, parkedSignal: parked, announceParked,
+      settledSignal: settled,
+      markSettled: (evidence) => announceSettled({ ...evidence, at: Date.now() }),
       promise: new Promise((resolve, reject) => { settle = { resolve, reject }; }),
     };
     // A hold that is armed and then abandoned still has its promise rejected at
@@ -545,7 +824,7 @@ const operations = {
     // process down in a way that looks unrelated.
     hold.promise.catch(() => undefined);
     hold.settle = settle;
-    return { armed: { relation, organizationId, customerTenantId } };
+    return { armed: { relation, organizationId, customerTenantId, at: hold.at } };
   },
   /** Resolve only once the armed transaction is genuinely parked. */
   async awaitHoldParked({ timeoutMs }) {
@@ -560,16 +839,135 @@ const operations = {
     } finally { clearTimeout(timer); }
     return { parked: hold.parked };
   },
-  async releaseHold({ outcome }) {
+  /**
+   * Release the parked transaction. `transactionOpenMs` and `heldMs` are HOLD
+   * timing, taken at the release instant: they say the release came inside
+   * the transaction's deadline, NOT that the commit happened. With
+   * `awaitSettledMs` the call also waits, bounded, for the interactive
+   * transaction's own promise to settle -- the commit or the rollback having
+   * actually completed -- and reports that separately as `settled`, with the
+   * transaction's age at completion. A completion not seen within the bound is
+   * `settled: null` and `settleTimedOut: true`, never a guess.
+   */
+  async releaseHold({ outcome, awaitSettledMs }) {
     if (!hold) throw new Error('no held transaction');
     if (!hold.parked) throw new Error('a hold cannot be released before it parks');
-    const settle = hold.settle;
+    const armed = hold;
+    const settle = armed.settle;
     const releasedAt = Date.now();
-    const timing = { transactionOpenMs: releasedAt - hold.openedAt, heldMs: releasedAt - hold.parkedAt };
+    const timing = { transactionOpenMs: releasedAt - armed.openedAt, heldMs: releasedAt - armed.parkedAt };
     hold = null;
     if (outcome === 'rollback') settle.reject(new Error('HAW70_RELEASED_OLD_WORK_ROLLBACK'));
     else settle.resolve();
-    return { outcome: outcome === 'rollback' ? 'rollback' : 'commit', ...timing };
+    const released = { outcome: outcome === 'rollback' ? 'rollback' : 'commit', ...timing };
+    if (!Number.isInteger(awaitSettledMs) || awaitSettledMs <= 0) return released;
+    let timer;
+    const expiry = new Promise((resolve) => { timer = setTimeout(() => resolve(null), awaitSettledMs); });
+    try {
+      const evidence = await Promise.race([armed.settledSignal, expiry]);
+      if (evidence === null) return { ...released, settled: null, settleTimedOut: true };
+      return { ...released, settleTimedOut: false, settled: { outcome: evidence.outcome, error: evidence.error,
+        transactionOpenMs: evidence.at - armed.openedAt, afterReleaseMs: evidence.at - releasedAt } };
+    } finally { clearTimeout(timer); }
+  },
+  /**
+   * OPEN A MEASUREMENT WINDOW (candidate only). Statements, pool checkouts and
+   * memory peaks from here to captureEnd belong to it; one window at a time.
+   */
+  async captureBegin({ label }) {
+    if (role !== 'candidate' || !instrumentation.installed) throw new Error('capture is candidate-only');
+    if (capture) throw new Error('a capture is already open');
+    if (typeof label !== 'string' || label.length === 0 || label.length > 64) throw new Error('a capture needs a label');
+    const baseline = memorySample();
+    capture = {
+      label, startedAt: performance.now(), baseline, peak: { ...baseline }, samples: 0,
+      shapes: new Map(), statementsIssued: 0, statementCount: 0, statementsUnshaped: 0, uninstrumented: 0,
+      inFlight: 0, peakInFlight: 0, sockets: new Map(),
+      checkedOut: 0, peakCheckedOut: 0, peakWaiting: 0, peakCheckoutWaitMs: 0, peakTotal: 0, connectRequests: 0,
+      connectErrors: 0,
+      pids: new Set(),
+    };
+    const sample = () => {
+      if (!capture) return;
+      const now = memorySample();
+      capture.samples += 1;
+      for (const key of Object.keys(now)) capture.peak[key] = Math.max(capture.peak[key], now[key]);
+    };
+    capture.timer = setInterval(sample, 20);
+    capture.timer.unref?.();
+    return { label, baseline };
+  },
+  /**
+   * CLOSE THE WINDOW ON DRAINED WORK. The window stays open -- still recording
+   * -- until no captured statement is in flight and no pool checkout is out,
+   * continuously for `quietMs`, bounded by `drainMs`. A statement that
+   * settles after the close would otherwise be dropped from the result while
+   * its time, rows and bytes belonged to the window. The close reports whether
+   * it drained, how long it waited, what was still out at the close, how many
+   * statements were issued through the wrapped client and how many completed,
+   * and whether the shape table holds every completed one (shaped plus the
+   * unshaped count). That last is a consistency check on the table, not a
+   * completeness proof: completeness rests on the drain (nothing in flight,
+   * nothing checked out) and on the uninstrumented count being zero. A
+   * statement sent around the wrapped `pg` module entirely is not seen here.
+   * Memory is SAMPLED every 20 ms, so its peak is a sampled peak: a higher
+   * instant between samples is not seen.
+   */
+  async captureEnd({ drainMs, quietMs } = {}) {
+    if (!capture) throw new Error('no capture is open');
+    const closing = capture;
+    const drainBound = Number.isInteger(drainMs) && drainMs > 0 ? drainMs : 10_000;
+    const quietBound = Number.isInteger(quietMs) && quietMs > 0 ? quietMs : 50;
+    const drainStarted = performance.now();
+    let quietSince = null;
+    for (;;) {
+      const idle = closing.inFlight === 0 && closing.checkedOut === 0;
+      const now = performance.now();
+      if (idle) quietSince ??= now; else quietSince = null;
+      if (quietSince !== null && now - quietSince >= quietBound) break;
+      if (now - drainStarted >= drainBound) break;
+      await new Promise((resolve) => { setTimeout(resolve, 5); });
+    }
+    const closure = { drained: closing.inFlight === 0 && closing.checkedOut === 0
+      && quietSince !== null && performance.now() - quietSince >= quietBound,
+    waitedMs: performance.now() - drainStarted, drainBoundMs: drainBound, quietMs: quietBound,
+    inFlightAtClose: closing.inFlight, checkedOutAtClose: closing.checkedOut };
+    clearInterval(closing.timer);
+    const end = memorySample();
+    for (const key of Object.keys(end)) closing.peak[key] = Math.max(closing.peak[key], end[key]);
+    capture = null;
+    let socketRead = 0;
+    let socketWritten = 0;
+    for (const [stream, start] of closing.sockets) {
+      socketRead += (stream.bytesRead ?? start.read) - start.read;
+      socketWritten += (stream.bytesWritten ?? start.written) - start.written;
+    }
+    const shaped = [...closing.shapes.values()].reduce((sum, shape) => sum + shape.count, 0);
+    return {
+      label: closing.label,
+      elapsedMs: performance.now() - closing.startedAt,
+      closure: { ...closure, statementsIssued: closing.statementsIssued, statementsRecorded: closing.statementCount,
+        statementsShaped: shaped, statementsUnshaped: closing.statementsUnshaped,
+        accounted: shaped + closing.statementsUnshaped === closing.statementCount },
+      memory: { baseline: closing.baseline, sampledPeak: closing.peak, end, samples: closing.samples,
+        sampleIntervalMs: 20 },
+      pool: { configuredMax: instrumentation.poolMax, peakCheckedOut: closing.peakCheckedOut,
+        checkedOutAtEnd: closing.checkedOut, peakWaiting: closing.peakWaiting,
+        peakCheckoutWaitMs: closing.peakCheckoutWaitMs, peakTotal: closing.peakTotal,
+        connectRequests: closing.connectRequests, connectErrors: closing.connectErrors,
+        backendPids: [...closing.pids].sort((a, b) => a - b) },
+      database: { statementCount: closing.statementCount, distinctShapes: closing.shapes.size,
+        statementsUnshaped: closing.statementsUnshaped, uninstrumented: closing.uninstrumented,
+        peakInFlight: closing.peakInFlight, socketsObserved: closing.sockets.size,
+        socketBytesRead: socketRead, socketBytesWritten: socketWritten },
+      shapes: [...closing.shapes.values()].map((shape) => ({ ...shape, errorCodes: [...shape.errorCodes],
+        pids: [...shape.pids].sort((a, b) => a - b) })),
+    };
+  },
+  /** An instantaneous sample, outside any window: memory and the pool's own counters. */
+  async metrics() {
+    if (role !== 'candidate') throw new Error('metrics are candidate-only');
+    return { memory: memorySample(), poolMax: instrumentation.poolMax, captureOpen: capture !== null };
   },
   async outboundAttempts() { return { attempts: denial.attempts(), denied: denial.denied() }; },
   /**

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { assertHaw70MixedVersionWitnessTarget, HAW70_MIXED_VERSION_TARGET_FAILURE,
-  HAW70_REGISTERED_CONNECTION } from './haw70-mixed-version-target.mjs';
+  HAW70_REGISTERED_CONNECTION, requireHaw70WitnessAdmission } from './haw70-mixed-version-target.mjs';
 
 const CANDIDATE = 'a'.repeat(40);
 const RELEASED = 'b'.repeat(40);
@@ -191,4 +191,39 @@ test('exact input keys only', () => {
     expectedCandidateCommit: CANDIDATE, expectedReleasedCommit: RELEASED,
     actualCheckout: { head: CANDIDATE, tree: TREE }, materializedOldBuild: oldBuild(), extra: 1 }));
   refuses(() => assertHaw70MixedVersionWitnessTarget(null));
+});
+
+test('a spawn site accepts only an admission this guard issued, re-derived at invocation', () => {
+  const environment = qualified();
+  const admission = check(environment);
+  assert.equal(requireHaw70WitnessAdmission(admission), admission);
+  assert.equal(requireHaw70WitnessAdmission(admission, { actualCheckout: { head: CANDIDATE, tree: TREE } }), admission);
+  const refused = (value, options, label) =>
+    assert.throws(() => requireHaw70WitnessAdmission(value, options), /^Error: HAW70_WITNESS_NOT_ADMITTED$/, label);
+  // NOT ISSUED: identical fields are not an admission.
+  refused({ ...admission }, undefined, 'a copy');
+  refused(JSON.parse(JSON.stringify(admission)), undefined, 'a serialized copy');
+  refused(Object.freeze({ ...admission }), undefined, 'a frozen copy');
+  refused(undefined, undefined, 'nothing');
+  refused(null, undefined, 'null');
+  // A RE-READ CHECKOUT must be the admitted one, exactly.
+  refused(admission, { actualCheckout: { head: CANDIDATE, tree: 'e'.repeat(40) } }, 'another tree');
+  refused(admission, { actualCheckout: { head: RELEASED, tree: TREE } }, 'another head');
+  refused(admission, { actualCheckout: { head: CANDIDATE, tree: TREE, extra: 1 } }, 'extra keys');
+  // THE ENVIRONMENT IS READ AGAIN, as it is now: each change made after the
+  // admission refuses the same admission object.
+  for (const [label, change] of [
+    ['a preload', (env) => { env.NODE_OPTIONS = '--require /tmp/x.cjs'; }],
+    ['a redirected database', (env) => { env.DATABASE_URL = `${HAW70_REGISTERED_CONNECTION}?host=elsewhere`; }],
+    ['an ambient PG variable', (env) => { env.PGHOST = 'elsewhere'; }],
+    ['egress enforcement withdrawn', (env) => { delete env.HAWKVIEW_HAW70_EGRESS_ENFORCED; }],
+    ['another profile', (env) => { env.HAWKVIEW_CI_MIGRATION_PROFILE = 'haw70-upgrade'; }],
+    ['another candidate sha', (env) => { env.GITHUB_SHA = 'f'.repeat(40); }],
+  ]) {
+    const live = qualified();
+    const issued = check(live);
+    assert.equal(requireHaw70WitnessAdmission(issued), issued, `${label}: admitted before the change`);
+    change(live);
+    refused(issued, undefined, label);
+  }
 });

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { HAW70_WITNESS_SUITES } from './haw70-witness-launch-boundary.mjs';
 
 /**
  * CONTRACT CHECKS FOR THE EXACT FAILURES THAT GENERIC SUITES CANNOT SEE.
@@ -58,6 +59,8 @@ for (const block of schema.matchAll(/enum \w+ \{([^}]*)\}/g)) {
 }
 const camelToModel = (accessor) => accessor.charAt(0).toUpperCase() + accessor.slice(1);
 const witness = read('src/tenants/tenant-health-mixed-version.database-integration.test.ts');
+/** The integrated rollout, revert and fleet sequel the same confined step runs. */
+const sequel = read('src/tenants/tenant-health-rollout-revert.database-integration.test.ts');
 const strip = (source) => source
   .replace(/\/\*[\s\S]*?\*\//g, '')
   .split('\n').filter((line) => !/^\s*(\/\/|\*)/.test(line)).join('\n');
@@ -65,8 +68,9 @@ const startupLifecycle = read('scripts/haw70-startup-lifecycle.mjs');
 const protocolClient = read('scripts/haw70-released-app-client.mjs');
 const lifecycleControls = read('scripts/haw70-startup-lifecycle.test.mjs');
 const code = {
-  driver: strip(driver), witness: strip(witness),
+  driver: strip(driver), witness: strip(witness), sequel: strip(sequel),
   lifecycle: strip(startupLifecycle), client: strip(protocolClient),
+  tls: strip(read('scripts/haw70-loopback-tls.mjs')),
 };
 
 /**
@@ -120,8 +124,12 @@ test('external seams are applied before Nest initializes', () => {
 test('the witness calls only operations the driver still exports', () => {
   const exported = new Set([...code.driver.matchAll(/^\s{2}async ([a-zA-Z]+)\(/gm)].map((m) => m[1]));
   assert.ok(exported.size >= 6, `parsed ${exported.size} driver operations`);
-  const called = new Set([...code.witness.matchAll(/send\('([a-zA-Z]+)'/g)].map((m) => m[1]));
-  assert.ok(called.size > 0, 'the witness must drive the lifecycle through the line protocol');
+  const called = new Set([...`${code.witness}\n${code.sequel}`.matchAll(/send\('([a-zA-Z]+)'/g)].map((m) => m[1]));
+  // EACH SUITE ON ITS OWN, as before the sequel existed: the union below
+  // must not let one suite's calls stand in for the other's.
+  assert.ok([...code.witness.matchAll(/send\('([a-zA-Z]+)'/g)].length > 0,
+    'the witness must drive the lifecycle through the line protocol');
+  assert.ok([...code.sequel.matchAll(/send\('([a-zA-Z]+)'/g)].length > 0, 'and so must the sequel');
   for (const operation of called) {
     assert.ok(exported.has(operation),
       `the witness calls a removed operation: ${operation} (driver exports ${[...exported].sort().join(', ')})`);
@@ -394,6 +402,8 @@ test('the confined invocation declares what env -i cannot create, and cleanup is
   assert.match(workflow, /HAWKVIEW_CI_MIGRATION_PROFILE=fresh/);
   assert.match(workflow, /HAW70_WITNESS_API_PORT=38080/);
   assert.match(workflow, /HAW70_WITNESS_JWKS_PORT=38081/);
+  assert.match(workflow, /HAW70_WITNESS_CANDIDATE_API_PORT=38082/);
+  assert.match(workflow, /HAW70_WITNESS_TLS_PORT=38083/);
   // A survivor keeps the restriction rather than being handed a network.
   assert.match(workflow, /confinement RETAINED/);
   assert.match(workflow, /exit 1/);
@@ -496,6 +506,27 @@ test('every SQL table the witness names exists in the checked-in schema', () => 
   for (const invented of ['organization_memberships', 'secrets']) {
     assert.equal(named.has(invented), false, `${invented} does not exist and must not be named`);
   }
+});
+
+test('every relation the sequel names exists, or is a catalog it only reads', () => {
+  const named = new Set();
+  for (const match of code.sequel.matchAll(/\b(?:FROM|INTO|UPDATE|DELETE FROM|JOIN)\s+([a-z_][a-z0-9_]*)/g)) {
+    named.add(match[1]);
+  }
+  assert.ok(named.size > 0, 'the sequel reads and writes its fixture through SQL');
+  // NOT SCHEMA TABLES, each named for what it is: catalogs and the migration
+  // ledger it reads to prove the revert changed nothing, a set-returning
+  // function, and the one CTE its fleet noise selects from.
+  const readOnly = new Set(['pg_stat_activity', 'pg_sequences', 'pg_proc', 'pg_constraint', 'pg_class', 'pg_indexes',
+    'pg_views', 'pg_trigger', 'pg_type', 'pg_enum', 'information_schema', '_prisma_migrations']);
+  const local = new Set(['generate_series', 'chosen']);
+  const unknown = [...named].filter((table) => !mappedTables.has(table) && !readOnly.has(table) && !local.has(table));
+  assert.deepEqual(unknown, [], `the sequel names relations that are not in the schema: ${unknown.join(', ')}`);
+  for (const ledger of readOnly) {
+    assert.equal(new RegExp(`\\b(?:INTO|UPDATE|DELETE FROM|TRUNCATE)\\s+${ledger}\\b`).test(code.sequel), false,
+      `the sequel must never write ${ledger}`);
+  }
+  assert.ok(named.has('_prisma_migrations'), 'the revert reads the migration ledger it claims is unchanged');
 });
 
 test('every typed model and enum literal the witness uses exists', () => {
@@ -767,9 +798,14 @@ test('the confined invocation pins its working directory and fails closed', () =
   // form node resolves against the directory just pinned. An absolute path
   // would move the cwd dependency to `--import tsx`, which only resolves from
   // backend/node_modules.
-  assert.match(yamlCode,
-    /src\/tenants\/tenant-health-mixed-version\.database-integration\.test\.ts"/,
-    'the suite path must stay relative to the pinned directory');
+  // BOTH suites, relative, in the order the launch-boundary probe measured
+  // them: the invocation names exactly HAW70_WITNESS_SUITES and ends there.
+  const invocation = /--import tsx --test --test-concurrency=1 \\\n((?:\s+src\/[^\s"\\]+\.test\.ts(?: \\\n)?)+)"/
+    .exec(yamlCode);
+  assert.ok(invocation, 'the suite path must stay relative to the pinned directory');
+  const invoked = invocation[1].split(/[\s\\]+/).filter(Boolean);
+  assert.deepEqual(invoked, [...HAW70_WITNESS_SUITES],
+    'the confined invocation runs exactly the suites the probe measured, relative and in order');
 });
 
 test('an absent namei cannot abort the measurement', () => {
@@ -846,9 +882,44 @@ test('a failure after the spawn kills the child it created', () => {
 test('the witness reads no port the workflow does not declare', () => {
   assert.equal(code.witness.includes('HAW70_WITNESS_HTTP_PORT'), false,
     'that name was never set by any step and silently defaulted onto the API port');
-  for (const name of ['HAW70_WITNESS_API_PORT', 'HAW70_WITNESS_JWKS_PORT']) {
-    assert.ok(code.witness.includes(name), `${name} must be read from the declared topology`);
-    assert.ok(yamlCode.includes(name), `${name} must be declared by the workflow`);
+  // EVERY PORT NAME the witness or the driver reads is one of the four
+  // declared, and each is declared at all four places: the egress step's env,
+  // its accept loop, its positive-control loop and the confined invocation --
+  // with the same value at the step env and the invocation. A port the
+  // policy does not accept could only fail inside the witness; a port the
+  // policy accepts but nothing reads would be a widening for nothing.
+  const names = ['HAW70_WITNESS_API_PORT', 'HAW70_WITNESS_JWKS_PORT',
+    'HAW70_WITNESS_CANDIDATE_API_PORT', 'HAW70_WITNESS_TLS_PORT'];
+  // THE READERS are both suites the confined step runs, the driver, and the
+  // loopback TLS module that resolves the whole topology by name.
+  const readers = { witness: code.witness, sequel: code.sequel, driver: code.driver, tls: code.tls };
+  const readNames = new Set(Object.values(readers).flatMap((source) =>
+    [...source.matchAll(/HAW70_WITNESS_[A-Z_]*PORT\b/g)].map((match) => match[0])));
+  assert.deepEqual([...readNames].sort(), [...names].sort(), 'the readers read exactly the declared ports');
+  const loops = [...yamlCode.matchAll(/for declared in ([^;]+); do/g)].map((match) => match[1]);
+  assert.equal(loops.length, 2, 'one accept loop and one positive-control loop');
+  const declaredNames = new Set([...yamlCode.matchAll(/HAW70_WITNESS_[A-Z_]*PORT\b/g)].map((match) => match[0]));
+  assert.deepEqual([...declaredNames].sort(), [...names].sort(), 'the workflow declares no other witness port');
+  // AND EACH SUITE READS ITS OWN PORTS ITSELF, as the inherited check
+  // required of the witness: the union above must not let the driver or the
+  // TLS module stand in for a suite that stopped reading its topology.
+  const ownPorts = {
+    witness: ['HAW70_WITNESS_API_PORT', 'HAW70_WITNESS_JWKS_PORT'],
+    sequel: ['HAW70_WITNESS_API_PORT', 'HAW70_WITNESS_CANDIDATE_API_PORT'],
+  };
+  for (const [suite, own] of Object.entries(ownPorts)) {
+    for (const name of own) {
+      assert.ok(readers[suite].includes(name), `the ${suite} must read ${name} from the declared topology itself`);
+    }
+  }
+  for (const name of names) {
+    assert.ok(Object.values(readers).some((source) => source.includes(name)),
+      `${name} must be read from the declared topology`);
+    const stepValue = new RegExp(`${name}: '(\\d+)'`).exec(yamlCode)?.[1];
+    const invocationValue = new RegExp(`${name}=(\\d+)`).exec(yamlCode)?.[1];
+    assert.ok(stepValue, `${name} must be declared in the egress step env`);
+    assert.equal(invocationValue, stepValue, `${name} must reach the confined invocation with the same value`);
+    for (const loop of loops) assert.ok(loop.includes(`\${${name}}`), `${name} must be in both port loops`);
   }
 });
 
@@ -1221,9 +1292,11 @@ test('every auth check reports its refusal before it is asserted, and the expect
 test('no response body reaches an assertion message', () => {
   // An unexpected refusal can carry identity material; the redacted line above
   // each assertion already names its refusal.
-  assert.equal(/JSON\.stringify\([^)]*\.body\)/.test(code.witness), false, 'no stringified body');
-  assert.equal(/\$\{[^}]*\.body/.test(code.witness), false, 'no interpolated body');
-  assert.equal(/\.text\.slice|\$\{[^}]*\.text\b/.test(code.witness), false, 'no raw response text');
+  for (const [label, source] of [['witness', code.witness], ['sequel', code.sequel]]) {
+    assert.equal(/JSON\.stringify\([^)]*\.body\)/.test(source), false, `${label}: no stringified body`);
+    assert.equal(/\$\{[^}]*\.body/.test(source), false, `${label}: no interpolated body`);
+    assert.equal(/\.text\.slice|\$\{[^}]*\.text\b/.test(source), false, `${label}: no raw response text`);
+  }
 });
 
 test('every minted identity carries a session the fixture owned before the mint', () => {
@@ -1247,7 +1320,32 @@ test('every minted identity carries a session the fixture owned before the mint'
   // The fixture records the id before returning it, and the driver refuses a
   // mint that does not carry one.
   assert.match(code.witness, /ownConsoleSession: \(forSubject: string\) => \{\s*\n\s*const session = ownHaw70ConsoleSession\(owned\.consoleSessions, forSubject\)/);
-  assert.match(code.driver, /async mintIdentity\(\{ subject, email, assuranceLevel, sessionId \}\) \{\s*\n\s*if \(typeof sessionId !== 'string'/);
+  // THE DRIVER REFUSES BEFORE IT MINTS: only the released issuer mints, and
+  // only for a session id. Both checks precede the one mint call.
+  const mintAt = code.driver.indexOf('async mintIdentity({ subject, email, assuranceLevel, sessionId }) {');
+  assert.ok(mintAt > 0, 'the driver still exports mintIdentity with the session parameter');
+  const mintBody = code.driver.slice(mintAt, code.driver.indexOf('\n  },', mintAt));
+  const issuerCheck = mintBody.indexOf("if (role !== 'released' || !state.identity)");
+  const sessionCheck = mintBody.indexOf("if (typeof sessionId !== 'string'");
+  const minting = mintBody.indexOf('state.identity.mint(');
+  assert.ok(issuerCheck > 0 && sessionCheck > issuerCheck && minting > sessionCheck,
+    'the issuer and session refusals both precede the mint');
+  // THE SEQUEL mints through one helper and one fleet call, each from a
+  // session object; every such object is one the fixture owned first.
+  const sequelMints = [...code.sequel.matchAll(/send\('mintIdentity', \{([^}]*)\}/g)].map((match) => match[1]);
+  assert.equal(sequelMints.length, 2, 'the bearer helper and the fleet issuer');
+  for (const text of sequelMints) {
+    assert.match(text, /subject: session\.subject, sessionId: session\.sessionId/, `an owned session pair: ${text}`);
+  }
+  assert.equal(/subject: randomUUID\(\)/.test(code.sequel), false, 'the sequel mints no inline subject');
+  const bearerCalls = [...code.sequel.matchAll(/bearer\(apps\.\w+(?:!)?, (\w+)\)/g)];
+  assert.ok(bearerCalls.length > 0, 'the rollout mints through the helper');
+  for (const call of bearerCalls) {
+    const ownedAt = code.sequel.lastIndexOf(`const ${call[1]} = f.ownConsoleSession(`, call.index);
+    assert.ok(ownedAt > 0, `${call[1]} must be owned before its mint`);
+  }
+  assert.ok(code.sequel.lastIndexOf('const session = f.ownConsoleSession(', code.sequel.indexOf("apps.issuer.send('mintIdentity'"))
+    > 0, 'the fleet session is owned before its mint');
   assert.match(code.client, /owned\.push\(entry\)\s*\n\s*return entry/);
 });
 
@@ -1307,4 +1405,110 @@ test('fixture diagnostics cannot interrupt a release, and scrub the identifiers 
     'a raw error message is neither total nor redacted');
   assert.equal((fixtureSource.match(/describeHaw70Failure\(error, \[\.\.\.identifiers\]\)/g) ?? []).length, 3);
   assert.match(fixtureSource, /const subject = randomUUID\(\)\s*\n\s*identifiers\.add\(subject\)/);
+});
+
+test('the rollout and fleet witness keep the reviewed boundaries in their reviewed order', () => {
+  const at = (source, needle, from = 0) => {
+    const index = source.indexOf(needle, from);
+    assert.ok(index >= 0, `missing: ${needle}`);
+    return index;
+  };
+  // (1) ORDERING (a): the released transaction's own completion, then its
+  // committed licence write and append seen from another session, while the
+  // candidate is still parked -- and only then the candidate's release.
+  const oldRelease = at(code.sequel, "apps.released.send('releaseHold', { outcome: 'commit', awaitSettledMs:");
+  const barrier = at(code.sequel, "waitFor('the released licence write and its append", oldRelease);
+  const stillParked = at(code.sequel, "'the candidate is STILL parked after the released commit'", barrier);
+  const candidateRelease = at(code.sequel, "apps.candidate.send('releaseHold', { outcome: 'commit', awaitSettledMs:",
+    stillParked);
+  assert.ok(oldRelease < barrier && barrier < stillParked && stillParked < candidateRelease);
+  // NO OTHER CANDIDATE RELEASE between its park after the fold and that one.
+  const candidateParked = at(code.sequel, "const parkedFold = await apps.candidate.send('awaitHoldParked'");
+  assert.ok(candidateParked < oldRelease);
+  assert.equal(code.sequel.slice(candidateParked, candidateRelease).includes("apps.candidate.send('releaseHold'"), false,
+    'the candidate stays parked until the barrier has been observed');
+  assert.match(code.sequel.slice(oldRelease, candidateRelease), /settled\.outcome, oldReleased\.settled\.error\], \['committed', null\]/);
+  // (2) THE DRIVER: a release can wait for the interactive transaction's own
+  // settlement, and a window closes only on drained, accounted work.
+  assert.match(code.driver, /outer\.then\(\(\) => tracker\.armed\?\.markSettled\(\{ outcome: 'committed'/);
+  assert.match(code.driver, /const evidence = await Promise\.race\(\[armed\.settledSignal, expiry\]\)/);
+  const end = at(code.driver, 'async captureEnd({ drainMs, quietMs } = {}) {');
+  const closeAt = at(code.driver, 'capture = null;', end);
+  assert.ok(code.driver.slice(end, closeAt).includes('const idle = closing.inFlight === 0 && closing.checkedOut === 0;'),
+    'the window stays open until nothing is in flight or checked out');
+  assert.match(code.driver, /accounted: shaped \+ closing\.statementsUnshaped === closing\.statementCount/);
+  assert.match(code.driver, /sampledPeak: closing\.peak/);
+  // (2) THE FLEET WINDOW settles every issued request before it closes.
+  assert.match(code.sequel, /const outcomes = await Promise\.allSettled\(Array\.from\(\{ length: concurrent \}/);
+  assert.equal(/responses = await Promise\.all\(/.test(code.sequel), false, 'no window closes on the first rejection');
+  // (3) THE REPLAY is a phase after every measured window, behind a
+  // server-enforced read-only transaction, and executes only analyze-mode shapes.
+  const replayDefinition = at(code.sequel, 'async function replayPlans(');
+  const replayBody = code.sequel.slice(replayDefinition, code.sequel.indexOf('\n}\n', replayDefinition));
+  assert.match(replayBody, /await observer\.query\('BEGIN TRANSACTION READ ONLY'\)/);
+  assert.equal(/observer\.query\('BEGIN'\)/.test(replayBody), false, 'no writable replay transaction');
+  assert.match(replayBody, /SHOW transaction_read_only/);
+  assert.match(replayBody, /summary\.mode === 'analyze' \? 'ANALYZE, BUFFERS, FORMAT JSON'/);
+  assert.match(replayBody, /classifyHaw70ReplayShape\(text\)/);
+  const lastWindow = at(code.sequel, "await poll('concurrent pair', 2, false)");
+  const replayCall = at(code.sequel, 'await replayPlans(f.observer, mergeShapes(windows))');
+  assert.ok(replayCall > lastWindow, 'the replay runs after the last measured window');
+  assert.ok(code.sequel.indexOf('await replayPlans(') === replayCall, 'and nowhere else');
+  const ledgerBefore = at(code.sequel, 'const beforeReplay = await replayLedger()');
+  const ledgerAfter = at(code.sequel, 'const afterReplay = await replayLedger()', replayCall);
+  assert.ok(ledgerBefore < replayCall && replayCall < ledgerAfter);
+  // (5) DEPLOY CLEANUP is observed before the deploy's outcome is asserted,
+  // and a refusal before the spawn is rethrown as itself.
+  const cleanup = at(code.sequel, 'const deployCleanup = {');
+  const refusal = at(code.sequel, 'if (deployRefusal !== null) throw deployRefusal', cleanup);
+  const status = at(code.sequel, "assert.equal(deploy.status, 0, 'the released start step accepts the candidate history')",
+    refusal);
+  const cleanupAsserted = at(code.sequel, "assert.equal(deployCleanup.alive, false, 'the deploy process exited')", status);
+  assert.ok(cleanup < refusal && refusal < status && status < cleanupAsserted);
+  // NOTHING IS ASSERTED between the deploy call and its cleanup observations.
+  const deployCall = at(code.sequel, 'deploy = runHaw70ReleasedMigrateDeploy(');
+  assert.ok(deployCall < cleanup);
+  assert.equal(/\bassert\./.test(code.sequel.slice(deployCall, refusal)), false,
+    'no assertion may run before the cleanup is observed');
+});
+
+test('the witness step is bounded inside the unchanged job, and the new tests\' own bounds fit inside the step', () => {
+  // WHAT HOLDS BY CONSTRUCTION, and only that. The step's bound sits inside the
+  // job's inherited 25 minutes and is the bound that stops work. The two new
+  // tests' own node:test bounds fit inside it, but they only REPORT a timeout
+  // (the body and its finally keep running, and a synchronous spawn delays the
+  // report), so the fleet test must refuse to start beside a running rollout
+  // body. The bounds are not claimed to add up with the inherited witness's.
+  const stepAt = yamlCode.indexOf('- name: HAW-70 mixed-version witness, old and candidate on one schema');
+  assert.ok(stepAt > 0, 'the witness step must exist');
+  const stepEnd = yamlCode.indexOf('\n      - name:', stepAt + 1);
+  const step = yamlCode.slice(stepAt, stepEnd);
+  const stepBound = Number(step.match(/^ {8}timeout-minutes: (\d+)$/m)?.[1]);
+  const jobBound = Number([...yamlCode.slice(0, stepAt).matchAll(/^ {4}timeout-minutes: (\d+)$/gm)].at(-1)?.[1]);
+  assert.equal(jobBound, 25, 'the job keeps its inherited bound');
+  assert.ok(Number.isInteger(stepBound) && stepBound > 0 && stepBound < jobBound,
+    `the witness step needs its own bound inside the job's; found ${stepBound}`);
+  const bounds = (source) => [...strip(source).matchAll(/\{ skip: !RUN, timeout: ([0-9_]+) \}/g)]
+    .map((match) => Number(match[1].replaceAll('_', '')));
+  const sequelBounds = bounds(sequel);
+  const sequelTests = (strip(sequel).match(/^\s*(?:test|it|describe)(?:\.\w+)?\(/gm) ?? []).length;
+  assert.equal(sequelTests, sequelBounds.length, 'every test in the sequel carries a bound of its own');
+  assert.deepEqual(sequelBounds, [540_000, 360_000], 'the rollout and fleet tests keep their 9- and 6-minute bounds');
+  const total = sequelBounds.reduce((sum, value) => sum + value, 0);
+  assert.ok(total < stepBound * 60_000,
+    `the sequel's bounds (${total} ms) must fit inside the step's ${stepBound} minutes`);
+  assert.deepEqual(bounds(witness), [900_000], 'the inherited witness keeps its own bound unchanged');
+  // The refusal is the fleet test's first statement, and the rollout body
+  // clears its flag only in the innermost finally, after its own cleanup, as
+  // the last act of its body: nowhere else, and never before that cleanup.
+  const fleetStart = sequel.indexOf("{ skip: !RUN, timeout: 360_000 }, async (context) => {\n");
+  assert.ok(fleetStart > 0, 'the fleet test is found');
+  assert.match(sequel.slice(fleetStart, fleetStart + 300), /async \(context\) => \{\n\s+assert\.equal\(rolloutBody\.running, false,/);
+  const rolloutStart = sequel.indexOf("{ skip: !RUN, timeout: 540_000 }, async (context) => {\n");
+  assert.ok(rolloutStart > 0 && rolloutStart < fleetStart, 'the rollout test is found before the fleet test');
+  assert.match(sequel.slice(rolloutStart, fleetStart),
+    /\n {2}\} finally \{\n {4}try \{\n {6}await finishRollout\(\{[\s\S]*?\n {6}\}\)\n {4}\} finally \{\n {6}rolloutBody\.running = false\n {4}\}\n {2}\}\n\}\)\n/,
+    'the rollout test clears its flag only in the finally of its own finishRollout, as the last act of its body');
+  assert.equal((sequel.match(/rolloutBody\.running = false/g) ?? []).length, 1, 'the flag is cleared in exactly one place');
+  assert.equal((sequel.match(/rolloutBody\.running = true/g) ?? []).length, 1, 'the flag is set in exactly one place');
 });

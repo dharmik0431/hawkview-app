@@ -29,14 +29,14 @@ function fixture() {
   return { expected, snapshots };
 }
 
-test('exact baseline membership, not candidate sorted prefix, yields the nineteen pending migrations', () => {
+test('exact baseline membership, not candidate sorted prefix, yields the twenty pending migrations', () => {
   const { expected, snapshots } = fixture();
   const plan = verifyMigrationSourceSnapshots(expected, snapshots);
   assert.equal(plan.executionAllowed, false);
   assert.equal(plan.gitProvenanceVerified, false);
   assert.equal(plan.baselineFiles.filter(isMigration).length, 81);
-  assert.equal(plan.candidateFiles.filter(isMigration).length, 100);
-  assert.equal(plan.migrationAdditions.length, 19);
+  assert.equal(plan.candidateFiles.filter(isMigration).length, 101);
+  assert.equal(plan.migrationAdditions.length, 20);
   for (const name of baselineOnlyBoundary) assert.ok(plan.baselineFiles.some(file => file.path.includes(name)));
   for (const name of newlyInterleaved) assert.ok(plan.migrationAdditions.some(file => file.path.includes(name)));
   assert.deepEqual(verifyMigrationSourceSnapshots(expected, {

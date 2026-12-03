@@ -706,9 +706,20 @@ export class Haw70ReleasedAppClient {
       env = process.env,
       now = () => Date.now(),
       secrets = [],
+      role = 'released',
+      candidateClientDigest,
     } = input
+    // THE ROLE IS CLOSED. The released role is the original witness's and is
+    // passed exactly as before (no flag); the candidate role is named, and
+    // carries the client digest the parent derived from the committed schema,
+    // which the driver checks against what it would load before importing it.
+    if (role !== 'released' && role !== 'candidate') throw new Error('role must be released or candidate')
+    if (role === 'candidate' && !/^[0-9a-f]{64}$/.test(candidateClientDigest ?? '')) {
+      throw new Error('the candidate role needs the derived client digest')
+    }
     const child = spawn(execPath,
-      ['--import', 'tsx', driverPath, '--app-root', appRoot, '--receipt', receiptPath],
+      ['--import', 'tsx', driverPath, '--app-root', appRoot, '--receipt', receiptPath,
+        ...(role === 'candidate' ? ['--role', 'candidate', '--candidate-client', candidateClientDigest] : [])],
       { cwd: appRoot, stdio: ['pipe', 'pipe', 'pipe'],
         env: { ...env, SCHEDULER_SHARED_SECRET: schedulerSecret } })
     const application = new Haw70ReleasedAppClient(child, now, [schedulerSecret, ...secrets])

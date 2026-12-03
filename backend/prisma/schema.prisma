@@ -944,6 +944,12 @@ model TenantHealthSourceAuthority {
   live                      Boolean  @default(true)
   currentSnapshotId         String?  @map("current_snapshot_id") @db.Uuid
   currentObservationSequence BigInt  @default(0) @map("current_observation_sequence")
+  // Aggregate overflow headroom window (20261203120000). Set ONLY by the
+  // BEFORE INSERT trigger and the migration backfill; no protocol path and no
+  // application code writes them. Modelled so a generated migration never
+  // drops them.
+  headroomRevisionFloor     BigInt   @map("headroom_revision_floor")
+  headroomIdFloor           BigInt   @map("headroom_id_floor")
   organization              Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade, onUpdate: Restrict)
   currentSnapshot           TenantHealthSnapshot? @relation("CurrentTenantHealthSnapshot", fields: [currentSnapshotId, organizationId, customerTenantId, incarnation, sourceRevision, currentObservationSequence], references: [id, organizationId, customerTenantId, sourceIncarnation, sourceRevision, observationSequence], onDelete: NoAction, onUpdate: NoAction, map: "tenant_health_source_authorities_exact_pointer_fkey")
 

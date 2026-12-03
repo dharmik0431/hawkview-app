@@ -69,8 +69,8 @@ test('raw second-parent ancestry, selected Git blobs and worktree bytes produce 
   assert.equal(result.executionAllowed, false);
   assert.equal(result.sourcePlan.executionAllowed, false);
   assert.equal(result.sourcePlan.baselineFiles.length, 86);
-  assert.equal(result.sourcePlan.candidateFiles.length, 105);
-  assert.equal(result.sourcePlan.migrationAdditions.length, 19);
+  assert.equal(result.sourcePlan.candidateFiles.length, 106);
+  assert.equal(result.sourcePlan.migrationAdditions.length, 20);
   assert.ok(Object.isFrozen(result.sourcePlan.candidateFiles[0]));
   assert.throws(() => { result.executionAllowed = true; }, TypeError);
 });

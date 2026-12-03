@@ -810,17 +810,33 @@ test('HAW-70 the measured 1,001-tenant publication budget: plan, bytes, memory, 
           `${String(node['Node Type'])} batched a hash, so it exceeded work_mem`)
       }
     }
-    const peakMemory = nodes
-      .map(node => Number(node['Peak Memory Usage'] ?? 0))
-      .reduce((highest, value) => Math.max(highest, value), 0)
+    // PLAN MEMORY IS REPORTED, NOT INFERRED. PostgreSQL 16 reports
+    // `Peak Memory Usage` only on Hash and Memoize nodes and `Sort Space Used`
+    // only on sorts. A plan with neither says NOTHING about its memory, so the
+    // absence is recorded as unknown -- it was read as 0 kB, which is a claim
+    // the plan never made.
+    const memoryReports = nodes.flatMap(node => [
+      ...(node['Peak Memory Usage'] === undefined ? []
+        : [{ node: String(node['Node Type']), field: 'Peak Memory Usage', kb: Number(node['Peak Memory Usage']) }]),
+      ...(node['Sort Space Used'] === undefined ? []
+        : [{ node: String(node['Node Type']), field: `Sort Space Used (${String(node['Sort Space Type'])})`,
+          kb: Number(node['Sort Space Used']) }]),
+    ])
+    const peakMemory: number | null = memoryReports.length === 0 ? null
+      : memoryReports.reduce((highest, report) => Math.max(highest, report.kb), 0)
     // 64 MiB is far above anything this plan should need and well inside a
-    // default container. It is a CEILING, not a measurement of the expected
-    // value, which is recorded below.
-    assert.ok(peakMemory < 64 * 1024, `peak plan memory ${peakMemory} kB exceeded the ceiling`)
+    // default container. It is a CEILING over the REPORTED values only; an
+    // unreported plan is neither under nor over it.
+    for (const report of memoryReports) {
+      assert.ok(Number.isFinite(report.kb) && report.kb < 64 * 1024,
+        `${report.node} ${report.field} ${report.kb} kB exceeded the ceiling`)
+    }
 
     // ---- CONNECTION OCCUPANCY ---------------------------------------------
     const backendsBefore = await backends()
-    const sizeBefore = size()
+    // AWAITED, before the timed work starts: an unawaited read raced the
+    // capture on another connection and could reject unobserved.
+    const sizeBefore = await size()
 
     // ---- LATENCY and HISTORY WORK over the whole fleet --------------------
     const captureStarted = process.hrtime.bigint()
@@ -862,7 +878,7 @@ test('HAW-70 the measured 1,001-tenant publication budget: plan, bytes, memory, 
     // BYTES: growth is proportional to the scopes, and the log does not retain
     // the fleet's appends after folding.
     const grown = await size()
-    const before = new Map((await sizeBefore).map(row => [row.relname, BigInt(row.bytes)]))
+    const before = new Map(sizeBefore.map(row => [row.relname, BigInt(row.bytes)]))
     const after = new Map(grown.map(row => [row.relname, BigInt(row.bytes)]))
     const snapshotGrowth = (after.get('tenant_health_snapshots') ?? 0n)
       - (before.get('tenant_health_snapshots') ?? 0n)
@@ -881,6 +897,8 @@ test('HAW-70 the measured 1,001-tenant publication budget: plan, bytes, memory, 
       + ` capture=${captureMs.toFixed(0)}ms publish=${publishMs.toFixed(0)}ms`
       + ` perScope=${(publishMs / scopes).toFixed(1)}ms`
       + ` planRows=${plan.Plan['Actual Rows']} planMs=${plan['Execution Time']}`
-      + ` peakPlanMemoryKb=${peakMemory}`
-      + ` historyBytes=${snapshotGrowth} backendsBefore=${backendsBefore}`)
+      + ` peakPlanMemoryKb=${peakMemory === null ? 'unknown (no node reported memory)' : peakMemory}`
+      + ` planMemoryReports=${JSON.stringify(memoryReports)}`
+      // Relation growth is STORAGE on disk, not bytes transferred to a client.
+      + ` historyRelationGrowthBytes=${snapshotGrowth} backendsBefore=${backendsBefore}`)
   })
