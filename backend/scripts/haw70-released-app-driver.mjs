@@ -30,6 +30,9 @@ import { createInterface } from 'node:readline';
 import {
   assertHaw70BoundsFitParent, createHaw70StartupLifecycle, HAW70_PARENT_BOUNDS,
 } from './haw70-startup-lifecycle.mjs';
+import {
+  compileHaw70GraphScenario, createHaw70GraphLedger, createHaw70GraphTransport,
+} from './haw70-graph-scenario.mjs';
 
 const argument = (name) => {
   const index = process.argv.indexOf(`--${name}`);
@@ -109,24 +112,22 @@ const denial = installHaw70NetworkDenial({
 const released = (relative) => import(join(appRoot, 'src', relative));
 
 /**
- * Declared synthetic responses, by endpoint prefix. Longest prefix wins, so a
- * specific path can override a general one. Nothing is answered by default.
+ * THE DECLARED GRAPH SCENARIO, compiled once and accounted per phase by the
+ * pure engine in haw70-graph-scenario.mjs. A request is answered only by the
+ * one route whose method, exact path, query shape, collector label, Accept and
+ * $batch members it matches, in a phase that schedules that route, within the
+ * route's count for the phase. Everything else is refused BY NAME, recorded
+ * and thrown. There is no prefix match and no default response. (Run
+ * 47011182141 showed what a prefix list does: 22 requests nobody declared.)
  */
-const graphResponses = [];
-function matchGraphResponse(url) {
-  let best = null;
-  for (const entry of graphResponses) {
-    if (!url.startsWith(entry.prefix)) continue;
-    if (!best || entry.prefix.length > best.prefix.length) best = entry;
-  }
-  return best;
-}
+let graphLedger = null;
+let graphTransport = null;
 
 /** The armed hold: one operation, one scope, one session. */
 let hold = null;
 const state = {
   app: null, prisma: null, sync: null, identity: null, seams: [],
-  graphCalls: [], unmapped: [], started: false,
+  graph: null, beforeScenario: [], started: false,
 };
 
 /**
@@ -181,6 +182,11 @@ function installHold(prisma) {
     // Array form passes through: it takes a list of promises, not a callback.
     if (Array.isArray(work)) return real(work, options);
     return real(async (transaction) => {
+      // THE TRANSACTION'S OWN CLOCK. Prisma expires an interactive transaction
+      // after its timeout (5 s by default, and saveSnapshot passes none), so the
+      // release reports how long this one had been open: a commit that came too
+      // late would fail as an expiry, and the witness must be able to tell.
+      const openedAt = Date.now();
       const touched = [];
       const watched = new Proxy(transaction, {
         get(client, field) {
@@ -218,6 +224,8 @@ function installHold(prisma) {
       if (hold && touched.length > 0 && !hold.parked) {
         const session = await transaction.$queryRawUnsafe('SELECT pg_backend_pid() AS pid');
         hold.parked = { sessionPid: Number(session[0].pid), touched: [...touched] };
+        hold.openedAt = openedAt;
+        hold.parkedAt = Date.now();
         hold.announceParked();
         await hold.promise;
       }
@@ -337,19 +345,29 @@ async function construct() {
   // and returned an object, so a connected collection could not acquire a token
   // at all.
   //
-  // And a single `graphPayload` cannot drive a scheduled collection: the
-  // collector requests more than a dozen endpoints, including $batch and delta
-  // links, in an order where an earlier resource fails before LICENSES is
-  // reached. So responses are declared PER ENDPOINT, and an endpoint with no
-  // declared response is REFUSED BY NAME rather than answered with an empty
-  // page. That refusal is the point: it names the exact URL the scenario still
-  // needs, which is a single honest runtime result instead of a dozen payloads
-  // guessed by inspection.
-  const { MicrosoftConsentService, SyncClass } = await lifecycle.phase('released-imports', async () => ({
-    MicrosoftConsentService:
-      (await released('microsoft/microsoft-consent.service.js')).MicrosoftConsentService,
-    SyncClass: (await released('tenants/tenant-sync.service.js')).TenantSyncService,
-  }));
+  // And in this scenario a full scheduled pass makes exactly 32 Graph
+  // requests across 26 of the 29 resources it settles -- CSV reports,
+  // singletons, delta links, $batch POSTs; the witness holds each pass to that
+  // schedule -- so a prefix list of JSON bodies cannot drive it (run
+  // 47011182141 refused 22 of them). The
+  // driver therefore answers ONLY from the one declared, compiled scenario
+  // (see haw70-graph-scenario.mjs), and anything outside it is refused by name.
+  const { MicrosoftConsentService, SyncClass, graphErrorPath } = await lifecycle.phase('released-imports', async () => {
+    const sync = await released('tenants/tenant-sync.service.js');
+    const visit = await released('tenants/tenant-visit-lifecycle.js');
+    return {
+      MicrosoftConsentService:
+        (await released('microsoft/microsoft-consent.service.js')).MicrosoftConsentService,
+      SyncClass: sync.TenantSyncService,
+      // THE RELEASED ERROR PATH, from the module instances the application
+      // itself uses, so a declared failure is thrown as the collector throws it.
+      graphErrorPath: {
+        MicrosoftGraphCollectionError: sync.MicrosoftGraphCollectionError,
+        readGraphOperationalError: sync.readGraphOperationalError,
+        assertTenantVisitLifecycleActive: visit.assertTenantVisitLifecycleActive,
+      },
+    };
+  });
   await lifecycle.phase('seams', async () => {
     state.seams = [];
     const token = 'synthetic-witness-access-token';
@@ -361,20 +379,23 @@ async function construct() {
       state.seams.push({ seam: 'getTenantAccessToken', microsoftTenantId: input?.microsoftTenantId ?? null });
       return token;
     };
-    SyncClass.prototype.fetchGraphPage = async function fetchGraphPage(url, suppliedToken, label) {
-      state.graphCalls.push({ url, label, tokenMatched: suppliedToken === token });
-      if (!url.startsWith('https://graph.microsoft.com/')) {
-        throw new Error(`unexpected provider URL reached the seam: ${url}`);
+    state.graph = { token, errorPath: graphErrorPath };
+    // THE RELEASED fetchGraphPage IS REPLACED, and the transport re-states its
+    // body: the lifecycle checks before and after, the Authorization and
+    // Accept defaults, the 4th argument (method, body, headers, accepted
+    // statuses) and the status gate, with the released classes, so a declared
+    // failure is the failure production would raise. NOT reproduced: what
+    // fetchMicrosoftWithRetry adds around the fetch -- its per-attempt timeout,
+    // deadline check, retry and backoff. Every declared failure status is one
+    // the released retry predicate does not retry (a control asserts it), so
+    // call counts cannot differ for that reason.
+    // A request before the scenario is declared is recorded and refused too.
+    SyncClass.prototype.fetchGraphPage = async function fetchGraphPage(url, suppliedToken, label, options) {
+      if (!graphTransport) {
+        state.beforeScenario.push({ url: String(url), label, tokenMatched: suppliedToken === token });
+        throw new Error(`HAW70_GRAPH_RESPONSE_NOT_DECLARED:no-scenario:${label}:${url}`);
       }
-      const declared = matchGraphResponse(url);
-      if (!declared) {
-        state.unmapped.push({ url, label });
-        throw new Error(`HAW70_GRAPH_RESPONSE_NOT_DECLARED:${label}:${url}`);
-      }
-      return new Response(JSON.stringify(declared.body), {
-        status: declared.status ?? 200,
-        headers: { 'content-type': 'application/json' },
-      });
+      return graphTransport(url, suppliedToken, label, options);
     };
   });
 
@@ -454,24 +475,42 @@ const operations = {
     return lifecycle.startup(construct);
   },
   /**
-   * Declare the synthetic response for one or more endpoints. The scenario is
-   * built from these rather than from one shared payload.
+   * DECLARE THE ONE SCENARIO, once. It is compiled here, so an incoherent
+   * scenario -- an aliased route, an untraced follow-on, an outcome the
+   * representations contradict -- fails before any request.
    */
-  async declareGraphResponses({ responses }) {
-    if (!Array.isArray(responses)) throw new Error('responses must be a list');
-    for (const entry of responses) {
-      if (typeof entry?.prefix !== 'string' || !entry.prefix.startsWith('https://graph.microsoft.com/')) {
-        throw new Error('each response must declare a graph.microsoft.com prefix');
-      }
-      graphResponses.push({ prefix: entry.prefix, body: entry.body ?? {}, status: entry.status ?? 200 });
-    }
-    return { declared: graphResponses.length };
+  async declareGraphScenario({ scenario }) {
+    if (graphLedger) throw new Error('the graph scenario is declared once');
+    if (!state.graph) throw new Error('the seams are not installed');
+    const compiled = compileHaw70GraphScenario(scenario);
+    graphLedger = createHaw70GraphLedger(compiled);
+    graphTransport = createHaw70GraphTransport({
+      ledger: graphLedger, token: state.graph.token, released: state.graph.errorPath,
+    });
+    return { routes: compiled.routes.length, phases: [...compiled.phases] };
   },
-  /** What the collection actually asked for, and what it still needs. */
+  /** Advance to the next declared phase; out of order is refused and thrown. */
+  async enterGraphPhase({ phase }) {
+    if (!graphLedger) throw new Error('no graph scenario is declared');
+    return { phase: graphLedger.enter(phase) };
+  },
+  /** One phase's exact per-route counts, what it missed and what it refused. */
+  async graphPhaseReport({ phase }) {
+    if (!graphLedger) throw new Error('no graph scenario is declared');
+    return graphLedger.report(phase);
+  },
+  /** Every refusal, transition and token check so far; calls by count only. */
   async graphActivity() {
+    const activity = graphLedger?.activity();
     return {
-      calls: state.graphCalls, unmapped: state.unmapped, seams: state.seams,
-      tokenMismatches: state.graphCalls.filter((call) => !call.tokenMatched).length,
+      phase: activity?.phase ?? null,
+      requests: activity?.requests ?? 0,
+      refusals: activity?.refusals ?? [],
+      transitions: activity?.transitions ?? [],
+      tokenMismatches: (activity?.tokenMismatches ?? 0)
+        + state.beforeScenario.filter((call) => !call.tokenMatched).length,
+      beforeScenario: state.beforeScenario,
+      seams: state.seams,
     };
   },
   /** A real signed token for the real guard; the parent never fabricates auth. */
@@ -525,10 +564,12 @@ const operations = {
     if (!hold) throw new Error('no held transaction');
     if (!hold.parked) throw new Error('a hold cannot be released before it parks');
     const settle = hold.settle;
+    const releasedAt = Date.now();
+    const timing = { transactionOpenMs: releasedAt - hold.openedAt, heldMs: releasedAt - hold.parkedAt };
     hold = null;
     if (outcome === 'rollback') settle.reject(new Error('HAW70_RELEASED_OLD_WORK_ROLLBACK'));
     else settle.resolve();
-    return { outcome: outcome === 'rollback' ? 'rollback' : 'commit' };
+    return { outcome: outcome === 'rollback' ? 'rollback' : 'commit', ...timing };
   },
   async outboundAttempts() { return { attempts: denial.attempts(), denied: denial.denied() }; },
   /**

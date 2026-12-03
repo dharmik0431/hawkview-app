@@ -110,8 +110,11 @@ test('external seams are applied before Nest initializes', () => {
       `${seam} must be replaced BEFORE initialization: a connected collection acquires a `
         + 'token before any graph page, so an instance patched after boot cannot isolate it');
   }
-  // The seam refuses rather than reaching a provider.
-  assert.match(code.driver, /unexpected provider URL reached the seam/);
+  // The seam refuses rather than reaching a provider: before a scenario is
+  // declared it records and throws, and afterwards it answers only through
+  // the compiled scenario's transport.
+  assert.match(code.driver, /HAW70_GRAPH_RESPONSE_NOT_DECLARED:no-scenario:/);
+  assert.match(code.driver, /return graphTransport\(url, suppliedToken, label, options\);/);
 });
 
 test('the witness calls only operations the driver still exports', () => {
@@ -207,17 +210,31 @@ test('the token seam is the method a CONNECTED fixture actually takes, returning
   assert.match(code.driver, /tokenMatched: suppliedToken === token/);
 });
 
-test('endpoint responses are per endpoint, and an undeclared endpoint refuses by name', () => {
-  // One shared payload cannot drive a collection that requests a dozen
-  // endpoints in an order where an earlier resource fails before LICENSES.
-  assert.equal(/state\.graphPayload/.test(code.driver), false,
-    'the single shared payload must be gone');
-  assert.match(code.driver, /declareGraphResponses/);
-  assert.match(code.driver, /HAW70_GRAPH_RESPONSE_NOT_DECLARED/);
-  assert.match(code.driver, /state\.unmapped\.push/,
-    'an undeclared endpoint must be recorded so the scenario can name it');
-  // Longest-prefix matching, so a specific path can override a general one.
-  assert.match(code.driver, /entry\.prefix\.length > best\.prefix\.length/);
+test('the Graph seam answers only the one compiled scenario, and refuses everything else by name', () => {
+  // Run 47011182141: a longest-prefix list of JSON bodies left 22 of a full
+  // pass's requests undeclared. The seam now has no matcher of its own, no
+  // response of its own and no default: it compiles the declared scenario
+  // once and delegates every request to the engine's ledger and transport,
+  // whose matcher, serializer and refusals haw70-graph-scenario.test.mjs drives.
+  for (const gone of [/state\.graphPayload/, /graphResponses/, /matchGraphResponse/, /entry\.prefix/,
+    /declareGraphResponses/, /state\.unmapped/, /new Response\(/]) {
+    assert.equal(gone.test(code.driver), false, `the driver must not keep ${gone}`);
+  }
+  assert.match(code.driver, /from '\.\/haw70-graph-scenario\.mjs'/);
+  assert.match(code.driver, /const compiled = compileHaw70GraphScenario\(scenario\);/,
+    'an incoherent scenario fails at declaration, before any request');
+  assert.match(code.driver, /if \(graphLedger\) throw new Error\('the graph scenario is declared once'\)/);
+  assert.match(code.driver, /graphTransport = createHaw70GraphTransport\(\{\s*ledger: graphLedger, token: state\.graph\.token, released: state\.graph\.errorPath,/);
+  // The released error path comes from the application's own module
+  // instances, so a declared failure is thrown as the collector throws it.
+  assert.match(code.driver, /MicrosoftGraphCollectionError: sync\.MicrosoftGraphCollectionError/);
+  assert.match(code.driver, /readGraphOperationalError: sync\.readGraphOperationalError/);
+  assert.match(code.driver, /assertTenantVisitLifecycleActive: visit\.assertTenantVisitLifecycleActive/);
+  // A request before the scenario is declared is recorded, then refused.
+  assert.match(code.driver, /state\.beforeScenario\.push\(/);
+  for (const operation of ['declareGraphScenario', 'enterGraphPhase', 'graphPhaseReport', 'graphActivity']) {
+    assert.match(code.driver, new RegExp(`^\\s{2}async ${operation}\\(`, 'm'), `${operation} is a driver operation`);
+  }
 });
 
 test('owned before listen, close is shared, and confinement is retained through termination', () => {
@@ -278,13 +295,74 @@ test('the primary failure is kept beside every cleanup failure, never replaced',
   assert.match(code.client, /the primary first, then every cleanup failure in order/);
 });
 
-test('the witness declares its scenario and names what is still undeclared', () => {
-  assert.match(code.witness, /declareGraphResponses/);
-  assert.match(code.witness, /subscribedSkus/, 'the LICENSES endpoint must be declared');
-  assert.match(code.witness, /graphActivity/,
-    'the witness must read back what was requested and what was undeclared');
-  assert.match(code.witness, /unmapped/,
-    'an undeclared endpoint must fail the witness with its URL, not pass silently');
+test('the witness declares the one scenario and checks every pass by phase', () => {
+  assert.equal(/declareGraphResponses|unmapped/.test(code.witness), false, 'the prefix list is gone');
+  assert.match(code.witness, /from '\.\.\/\.\.\/scripts\/haw70-graph-scenario\.mjs'/);
+  assert.match(code.witness, /const graph = buildHaw70WitnessScenario\(\{ microsoftTenantId: f\.microsoftTenantId,/);
+  assert.match(code.witness, /send\('declareGraphScenario', \{ scenario: graph\.scenario \}\)/);
+  // Every phase is entered, then verified whole: the exact aggregate, the
+  // phase's Graph accounting, the declared resource outcomes.
+  for (const phase of ['admission', 'held-commit', 'held-rollback', 'after-revert']) {
+    assert.match(code.witness, new RegExp(`send\\('enterGraphPhase', \\{ phase: '${phase}' \\}\\)`), phase);
+    assert.match(code.witness, new RegExp(`await verifyPass\\('${phase}', `), phase);
+  }
+  assert.match(code.witness, /assert\.deepEqual\(counts, EXPECTED_PASS_SUMMARY,/);
+  assert.match(code.witness, /const EXPECTED_PASS_SUMMARY = \{ due: 1, succeeded: 0, partial: 1, failed: 0, skipped: 0 \}/);
+  assert.match(code.witness, /assert\.deepEqual\(report\.refusals, \[\],/);
+  assert.match(code.witness, /assert\.deepEqual\(report\.missing, \[\],/);
+  assert.match(code.witness, /assert\.deepEqual\(haw70StateMismatches\(compiled, phase, states, baseline\), \[\],/);
+  assert.equal(/const stateMismatches =/.test(code.witness), false,
+    'one state oracle, shared with the offline controls that run it against the released writes');
+  assert.match(code.witness, /assert\.equal\(activity\.tokenMismatches, 0,/);
+  assert.match(code.witness, /assert\.deepEqual\(outbound\.denied, \[\],/);
+});
+
+test('the licence oracle is by value in every phase, and the rollback retains the prior success', () => {
+  // A count stays one whether the rolled-back upsert committed or not; the
+  // per-phase values cannot.
+  assert.equal(/licencesBefore|licenseCount\(\), licencesBefore/.test(code.witness), false,
+    'the count-only rollback oracle is gone');
+  // Bound WITH the assertion verb, at the start of a statement line: the
+  // call alone survives a weakened verb (notStrictEqual never fails against
+  // a fresh []) or being moved into a trailing comment.
+  const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  for (const [phase, call] of [['admission', 'licence(afterAdmission.rows'], ['held-commit', 'licence(afterCommit.rows'],
+    ['held-commit', 'licence(afterRollback.rows'], ['after-revert', 'licence(afterLater.rows']]) {
+    assert.match(code.witness, new RegExp(`^\\s*assert\\.deepEqual\\(${escape(call)}, '${phase}'\\), \\[\\],`, 'm'),
+      `${call} must be asserted equal to the ${phase} values`);
+  }
+  assert.match(code.witness, /^\s*assert\.notDeepEqual\(licence\(afterRollback\.rows, 'held-rollback'\), \[\],/m);
+  assert.match(code.witness, /^\s*assert\.deepEqual\(licence\(duringCommit\.rows, 'admission'\), \[\],/m,
+    'the held, uncommitted write is invisible to the separate session');
+  assert.match(code.witness, /assert\.equal\(outer\.last_error_code, HAW70_ROLLBACK_REASON_CODE\)/);
+  assert.match(code.witness, /assert\.equal\(outer\.consecutive_failures, 1\)/);
+  assert.match(code.witness, /the prior lastSuccessfulAt is retained after the failure/);
+  // The retained success is compared with the value read in the rollback
+  // phase BEFORE its hold is armed -- not with a read taken after it.
+  assert.match(code.witness,
+    /assert\.equal\(outer\.last_successful_at\?\.getTime\(\), beforeRollback\.state\?\.last_successful_at\?\.getTime\(\),/);
+  const rollbackPhase = code.witness.indexOf("send('enterGraphPhase', { phase: 'held-rollback' })");
+  const rollbackBaseline = code.witness.indexOf('const beforeRollback = await licenceEvidence()');
+  const rollbackArm = code.witness.indexOf("send('armHold'", rollbackPhase);
+  assert.ok(rollbackPhase > 0 && rollbackBaseline > rollbackPhase && rollbackArm > rollbackBaseline,
+    'the rollback baseline is read after the phase is entered and before the hold is armed');
+  // The read during the held commit is taken while the hold is parked: after
+  // it parks, before it is released.
+  const parkedAt = code.witness.indexOf("send('awaitHoldParked'");
+  const duringAt = code.witness.indexOf('const duringCommit = await licenceEvidence()');
+  const releasedAt = code.witness.indexOf("send('releaseHold', { outcome: 'commit' })");
+  assert.ok(parkedAt > 0 && duringAt > parkedAt && releasedAt > duringAt,
+    'the during-commit read sits between the park and the release');
+  assert.match(code.witness, /assert\.notEqual\(observerPid, parked\.parked\.sessionPid,/);
+  assert.match(code.witness, /assert\.notEqual\(observerPid, parkedForRollback\.parked\.sessionPid,/);
+  // NOT asserted, by instruction: the global authority revision is free to
+  // move on the rollback pass, because other resources commit in it.
+  assert.equal(/source_revision[^\n]*rollback|rollback[^\n]*source_revision/i.test(code.witness), false);
+  const rollbackSlice = code.witness.slice(code.witness.indexOf("send('enterGraphPhase', { phase: 'held-rollback' })"),
+    code.witness.indexOf("send('enterGraphPhase', { phase: 'after-revert' })"));
+  assert.ok(rollbackSlice.length > 0, 'the rollback phase is bounded by the next phase');
+  assert.equal(/source_revision|authority\(/.test(rollbackSlice), false,
+    'nothing in the rollback phase asserts on the global authority revision');
 });
 
 test('the CI confinement is by effective destination, and its rejections are causal', () => {
@@ -1222,7 +1300,7 @@ test('console sessions are released by the exact owned pairs, proved absent, and
 
 test('fixture diagnostics cannot interrupt a release, and scrub the identifiers it created', () => {
   const fixtureSource = code.witness.slice(code.witness.indexOf('async function fixture('),
-    code.witness.indexOf('const licenceResponse'));
+    code.witness.indexOf('const EXPECTED_PASS_SUMMARY'));
   assert.equal((fixtureSource.match(/context\.diagnostic\(/g) ?? []).length, 1, 'only inside the wrapped sink');
   assert.match(fixtureSource, /const say = \(line: string\) => \{\s*\n\s*try \{ context\.diagnostic\(line\) \} catch/);
   assert.equal(/error instanceof Error \? error\.message : String\(error\)/.test(fixtureSource), false,

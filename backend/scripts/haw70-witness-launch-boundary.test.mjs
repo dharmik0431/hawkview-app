@@ -258,6 +258,7 @@ test('THE REAL-LAYOUT QUALIFICATION: the derivation is anchored to the real chec
     'module ../prisma/native-alert-test-database.js',
     'module ../../scripts/haw70-released-app-materializer.mjs',
     'module ../../scripts/haw70-released-app-client.mjs',
+    'module ../../scripts/haw70-graph-scenario.mjs',
     'closure haw70-released-app-client.mjs -> haw70-released-app-driver.mjs',
     'closure haw70-released-app-client.mjs -> ./haw70-startup-lifecycle.mjs',
     'closure haw70-released-app-driver.mjs -> haw70-mixed-version-target.mjs',
@@ -280,9 +281,17 @@ test('THE SPAWNED CHILD CLOSURE is derived from its own bytes, against the real 
   const names = dependencies.map((dependency) => basename(dependency.path))
   for (const expected of ['haw70-released-app-driver.mjs', 'haw70-startup-lifecycle.mjs',
     'haw70-mixed-version-target.mjs', 'haw70-network-denial.mjs',
-    'haw70-released-app-module.mjs']) {
+    'haw70-released-app-module.mjs', 'haw70-graph-scenario.mjs']) {
     assert.ok(names.includes(expected), `${expected} is not measured; the child loads it`)
   }
+  // THE DRIVER'S OWN BYTES name the scenario engine. The derived set holds
+  // one entry per path, and the witness imports the same file, so the child's
+  // need is proved here from the driver alone rather than inherited from it.
+  const childOwn = scriptClosureDependencies(
+    [join(REAL_ROOT, 'backend', 'scripts', 'haw70-released-app-driver.mjs')], REAL_ROOT, fs)
+  assert.ok(childOwn.some((dependency) =>
+    dependency.label === 'closure haw70-released-app-driver.mjs -> ./haw70-graph-scenario.mjs'),
+  'the spawned driver imports the scenario engine, so its closure must name it')
   assert.ok(dependencies.some((dependency) => dependency.label === 'closure package jose'),
     'the driver mints identities with jose, and it was never measured')
   for (const dependency of dependencies) {

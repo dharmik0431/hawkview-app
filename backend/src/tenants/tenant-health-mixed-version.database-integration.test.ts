@@ -12,6 +12,11 @@ import {
   describeHaw70AuthResponse, describeHaw70Failure, finishHaw70Witness, Haw70ReleasedAppClient,
   ownHaw70ConsoleSession, releaseHaw70ConsoleSessions,
 } from '../../scripts/haw70-released-app-client.mjs'
+import {
+  buildHaw70WitnessScenario, compileHaw70GraphScenario, haw70AdmissionWorkMismatches,
+  haw70LicenceReadbackMismatches, haw70LicenceSnapshotMismatches, haw70StateMismatches,
+  HAW70_ROLLBACK_REASON_CODE, HAW70_WITNESS_PHASES,
+} from '../../scripts/haw70-graph-scenario.mjs'
 
 /**
  * OLD AND NEW APPLICATIONS, ONE MIGRATED SCHEMA.
@@ -243,8 +248,11 @@ async function fixture(context: { diagnostic: (message: string) => void }) {
     })
     // ELIGIBLE AND DUE: released selection and collection require the tenant
     // ACTIVE, its organization ACTIVE and its connection CONNECTED.
+    // THE MICROSOFT TENANT ID IS KEPT: the declared organization responses
+    // must name this exact tenant, or the released collectors refuse them.
+    const microsoftTenantId = randomUUID()
     const tenant = await seeder.customerTenant.create({
-      data: { organizationId: organization.id, microsoftTenantId: randomUUID(),
+      data: { organizationId: organization.id, microsoftTenantId,
         displayName: 'Mixed version tenant', status: 'ACTIVE' },
     })
     await seeder.tenantConnection.create({
@@ -292,13 +300,50 @@ async function fixture(context: { diagnostic: (message: string) => void }) {
     const licenseCount = async () => seeder.tenantLicense.count({
       where: { organizationId: organization.id, customerTenantId: tenant.id },
     })
-    const syncState = async () => seeder.syncState.findFirst({
-      where: { organizationId: organization.id, customerTenantId: tenant.id, resourceType: 'LICENSES' },
-      select: { status: true, lastSuccessfulAt: true },
-    })
+    // EXACT READBACKS, through the observer's own session -- so a held
+    // transaction's uncommitted writes are invisible to them -- each scoped to
+    // this fixture's organization and tenant.
+    const scope = [organization.id, tenant.id]
+    /** The licence rows, value by value. */
+    const licenceRows = async () => (await observer!.query(
+      `SELECT microsoft_sku_id::text AS microsoft_sku_id, sku_part_number, consumed_units, enabled_units
+         FROM tenant_licenses
+        WHERE organization_id = $1::uuid AND customer_tenant_id = $2::uuid
+        ORDER BY microsoft_sku_id`, scope)).rows
+    /** Every snapshot baseline, by resource. */
+    const snapshots = async () => new Map<string, { payload: unknown; observedAt: Date }>((await observer!.query(
+      `SELECT resource_type::text AS resource, payload, observed_at
+         FROM tenant_entra_snapshots
+        WHERE organization_id = $1::uuid AND customer_tenant_id = $2::uuid`, scope)).rows
+      .map((row: any) => [row.resource, { payload: row.payload, observedAt: row.observed_at }]))
+    /** Every sync state, by resource. */
+    const syncStates = async () => new Map<string, any>((await observer!.query(
+      `SELECT resource_type::text AS resource, status::text AS status, last_error_code, consecutive_failures,
+              last_attempt_at, last_successful_at, delta_link
+         FROM sync_states
+        WHERE organization_id = $1::uuid AND customer_tenant_id = $2::uuid`, scope)).rows
+      .map((row: any) => [row.resource, row]))
+    /** The directory follow-ons: the declared user, group and membership -- and no domain row. */
+    const directoryWork = async (userId: string, groupId: string, userPrincipalName: string) => (await observer!.query(
+      `SELECT
+         (SELECT count(*)::int FROM directory_users
+           WHERE organization_id = $1::uuid AND customer_tenant_id = $2::uuid
+             AND microsoft_user_id = $3::uuid AND user_principal_name = $5) AS users,
+         (SELECT count(*)::int FROM directory_groups
+           WHERE organization_id = $1::uuid AND customer_tenant_id = $2::uuid
+             AND microsoft_group_id = $4::uuid) AS group_rows,
+         (SELECT count(*)::int FROM directory_group_memberships membership
+            JOIN directory_groups directory_group ON directory_group.id = membership.directory_group_id
+            JOIN directory_users directory_user ON directory_user.id = membership.directory_user_id
+           WHERE membership.organization_id = $1::uuid AND membership.customer_tenant_id = $2::uuid
+             AND directory_group.microsoft_group_id = $4::uuid
+             AND directory_user.microsoft_user_id = $3::uuid) AS memberships,
+         (SELECT count(*)::int FROM tenant_domains
+           WHERE organization_id = $1::uuid AND customer_tenant_id = $2::uuid) AS domains`,
+      [...scope, userId, groupId, userPrincipalName])).rows[0]
     return {
-      observer, organizationId: organization.id, tenantId: tenant.id, subject,
-      authority, licenseCount, syncState,
+      observer, organizationId: organization.id, tenantId: tenant.id, microsoftTenantId, subject,
+      authority, licenseCount, licenceRows, snapshots, syncStates, directoryWork,
       managedRevision: () => owned.revisions[0],
       /** OWNED BEFORE MINTED: allocate and record a session for `subject`. */
       ownConsoleSession: (forSubject: string) => {
@@ -324,11 +369,16 @@ async function fixture(context: { diagnostic: (message: string) => void }) {
   }
 }
 
-const licenceResponse = (sku: string) => [{
-  skuId: sku, skuPartNumber: 'HAW70_MIXED', consumedUnits: 1, capabilityStatus: 'Enabled',
-  prepaidUnits: { enabled: 2, warning: 0, suspended: 0, lockedOut: 0 },
-  servicePlans: [{ servicePlanId: randomUUID(), servicePlanName: 'PLAN', provisioningStatus: 'Success' }],
-}]
+/**
+ * THE AGGREGATE EVERY NATURAL SCHEDULED PASS RETURNS HERE. Exactly one tenant
+ * is due -- this fixture's; any other would raise `due` -- and it ends PARTIAL:
+ * DOMAINS is intentionally answered 206, the released collection then defers
+ * DNS health, and with no DNS-health row the tenant is due for a full
+ * inventory again on the next pass.
+ */
+const EXPECTED_PASS_SUMMARY = { due: 1, succeeded: 0, partial: 1, failed: 0, skipped: 0 }
+/** Prisma's default interactive-transaction timeout; saveSnapshot passes none. */
+const PRISMA_INTERACTIVE_TIMEOUT_MS = 5_000
 
 test('HAW-70 mixed-version: the released application and the candidate share one migrated schema',
   { skip: !RUN, timeout: 900_000 }, async (context) => {
@@ -414,28 +464,23 @@ test('HAW-70 mixed-version: the released application and the candidate share one
       }
 
       // ----------------------------------------------------------------
-      // THE SCENARIO, DECLARED PER ENDPOINT. A scheduled collection requests
-      // many endpoints in an order where an earlier resource fails before
-      // LICENSES, so one shared payload cannot drive it. Anything not declared
-      // here is refused BY NAME, and this witness fails with that URL rather
-      // than passing on an empty page -- so the first registered run reports
-      // exactly which endpoints the scenario still needs.
+      // ONE DECLARED GRAPH SCENARIO, built by haw70-graph-scenario.mjs -- the
+      // module whose nonconnecting controls replay the released collectors
+      // against it for every Graph-reading resource; the USERS state row and
+      // the M365_AUDIT, DIRECTORY_ROLES and DOMAIN_DNS_HEALTH outcomes are
+      // proved only here -- and compiled in the child before any request. A request
+      // is answered only by its one exact route, in the current phase, within
+      // that route's count. Anything else is refused BY NAME, and each pass
+      // below fails on it. There is no prefix match and no default page.
       // ----------------------------------------------------------------
       const witnessSku = randomUUID()
-      await old.send('declareGraphResponses', { responses: [
-        // The USERS delta checkpoint is already known to be required: without a
-        // deltaLink the users resource fails before LICENSES is reached.
-        { prefix: 'https://graph.microsoft.com/v1.0/users/delta',
-          body: { value: [], '@odata.deltaLink':
-            'https://graph.microsoft.com/v1.0/users/delta?$deltatoken=haw70-witness' } },
-        { prefix: 'https://graph.microsoft.com/v1.0/subscribedSkus', body: { value: [{
-          skuId: witnessSku, skuPartNumber: 'HAW70_MIXED', consumedUnits: 1,
-          capabilityStatus: 'Enabled',
-          prepaidUnits: { enabled: 2, warning: 0, suspended: 0, lockedOut: 0 },
-          servicePlans: [{ servicePlanId: randomUUID(), servicePlanName: 'PLAN',
-            provisioningStatus: 'Success' }],
-        }] } },
-      ] })
+      const graphIds = { userId: randomUUID(), groupId: randomUUID() }
+      const graph = buildHaw70WitnessScenario({ microsoftTenantId: f.microsoftTenantId, skuId: witnessSku,
+        servicePlanId: randomUUID(), ...graphIds })
+      const compiled = compileHaw70GraphScenario(graph.scenario)
+      const declared = await old.send('declareGraphScenario', { scenario: graph.scenario })
+      assert.deepEqual(declared.phases, [...HAW70_WITNESS_PHASES], 'the child compiled the declared phases')
+      assert.equal(declared.routes, compiled.routes.length, 'the child compiled every declared route')
 
       // ----------------------------------------------------------------
       // THE REAL GUARD REJECTS, before any source work. Each control names
@@ -472,6 +517,9 @@ test('HAW-70 mixed-version: the released application and the candidate share one
         'wrong scheduler token')
       assert.equal(seen('scheduler, wrong scheme', await api.scheduled('Basic x')).status, 401, 'wrong scheme')
       assert.equal(await f.licenseCount(), 0, 'a refused admission wrote nothing')
+      const quiet = await old.send('graphActivity')
+      assert.equal(quiet.requests, 0, 'no refused request reached the Graph seam')
+      assert.deepEqual(quiet.beforeScenario, [], 'nothing reached the Graph seam before the scenario')
 
       // ----------------------------------------------------------------
       // OLD API SERVES, through the real guard and the real route.
@@ -489,103 +537,212 @@ test('HAW-70 mixed-version: the released application and the candidate share one
       assert.equal(servedBefore.body.tenants[0].id, f.tenantId)
 
       // ----------------------------------------------------------------
-      // OLD SCHEDULED WORK REALLY HAPPENS. Not `admitted: true`: the provider
-      // seam must have been reached, inventory must exist, and the authority's
-      // effective revision must have advanced.
+      // THE PER-PASS ORACLES. A 201, an unchanged count or a generic
+      // authority advance can each come from the wrong pass, a caught failure
+      // or another resource's attempt state; none of them stands in for the
+      // checks below.
       // ----------------------------------------------------------------
+      const licenceEvidence = async () => {
+        const rows = await f.licenceRows()
+        const snapshot = (await f.snapshots()).get('LICENSES')
+        const state = (await f.syncStates()).get('LICENSES')
+        return { rows, snapshot, state }
+      }
+      const licence = (rows: unknown, phase: string) =>
+        haw70LicenceReadbackMismatches(rows, { skuId: witnessSku, phase })
+      const licenceSnapshot = (payload: unknown, phase: string) =>
+        haw70LicenceSnapshotMismatches(payload, { skuId: witnessSku, phase })
+      const later = (after: Date | null | undefined, before: Date | null | undefined) =>
+        after instanceof Date && (!(before instanceof Date) || after.getTime() > before.getTime())
+      /**
+       * ONE NATURAL SCHEDULED PASS, checked whole: the exact aggregate (one due
+       * tenant, PARTIAL), the phase's exact Graph accounting, no refusal, token
+       * or egress defect, every declared resource outcome, and USERS terminal --
+       * which, with DNS health deferred, is what makes the next pass due.
+       */
+      const verifyPass = async (phase: string, response: { status: number; body: any },
+        baseline: Map<string, any>) => {
+        assert.equal(response.status, 201, `${phase}: the scheduled pass must be admitted and complete`)
+        const { checkedAt, ...counts } = response.body ?? {}
+        assert.equal(typeof checkedAt, 'string', `${phase}: the released aggregate carries its check time`)
+        assert.deepEqual(counts, EXPECTED_PASS_SUMMARY, `${phase}: the aggregate must be one due tenant, PARTIAL`)
+        const report = await old!.send('graphPhaseReport', { phase })
+        assert.deepEqual(report.refusals, [],
+          `${phase}: requests outside the declared scenario: ${JSON.stringify(report.refusals)}`)
+        assert.deepEqual(report.missing, [],
+          `${phase}: declared routes the pass did not request: ${JSON.stringify(report.missing)}`)
+        const activity = await old!.send('graphActivity')
+        assert.equal(activity.phase, phase)
+        assert.deepEqual(activity.refusals, [], `${phase}: no refusal in any phase so far`)
+        assert.equal(activity.transitions.some((transition: any) => transition.refusal), false,
+          `${phase}: no refused phase transition`)
+        assert.equal(activity.tokenMismatches, 0, `${phase}: every request carried the seamed token`)
+        assert.deepEqual(activity.beforeScenario, [])
+        assert.ok(activity.seams.some((seam: any) => seam.seam === 'getCapturedManagedAccessToken'),
+          `${phase}: the managed connected path acquired its token through the real method`)
+        const outbound = await old!.send('outboundAttempts')
+        assert.deepEqual(outbound.denied, [], `${phase}: the released application reached no denied destination`)
+        const states = await f.syncStates()
+        assert.deepEqual(haw70StateMismatches(compiled, phase, states, baseline), [], `${phase}: declared resource outcomes`)
+        const users = states.get('USERS')
+        assert.equal(users?.delta_link, graph.expected.deltaLink, `${phase}: USERS kept the declared checkpoint`)
+        assert.equal(states.has('DOMAIN_DNS_HEALTH'), false,
+          `${phase}: DNS health stays deferred, so the next pass is a full inventory again`)
+        return states
+      }
+
+      // ================================================================
+      // PASS 1 -- ADMISSION. The fixture token admits a natural scheduled
+      // pass; the released scheduler selects this tenant and collects it.
+      // ================================================================
+      await old.send('enterGraphPhase', { phase: 'admission' })
+      const admissionBaseline = await f.syncStates()
+      const beforeAdmission = await licenceEvidence()
+      assert.deepEqual(beforeAdmission.rows, [], 'admission baseline: no licence row')
+      assert.equal(beforeAdmission.snapshot, undefined, 'admission baseline: no LICENSES snapshot')
       const authorityBefore = await f.authority()
       const admitted = seen('scheduler, fixture token', await api.scheduled(`Bearer ${schedulerSecret}`))
       assert.equal(admitted.status, 201,
         'admission must accept the fixture token; the redacted refusal stage is reported above')
-      const seams = await old.send('outboundAttempts')
-      assert.deepEqual(seams.denied, [], 'the released application reached no denied destination')
-
-      // THE INTENDED-WORK ORACLE. A 201 and an advanced revision can both come
-      // from a caught failure or from another resource's attempt state, so
-      // neither is evidence that LICENSES succeeded. What is evidence: the
-      // token seam was reached, the licence endpoint was requested with THAT
-      // token, and the exact declared SKU is now persisted for this scope.
-      const activity = await old.send('graphActivity')
-      assert.deepEqual(activity.unmapped, [],
-        `the scenario must declare every endpoint the collection requests; undeclared: `
-          + `${JSON.stringify(activity.unmapped)}`)
-      assert.equal(activity.tokenMismatches, 0, 'every request carried the seamed token')
-      assert.ok(activity.seams.some((seam: any) => seam.seam === 'getCapturedManagedAccessToken'),
-        'the managed connected path must have acquired its token through the real method')
-      assert.ok(activity.calls.some((call: any) => call.url.includes('subscribedSkus')),
-        'the licence endpoint must actually have been requested')
-      const persisted = Number((await f.observer.query(
-        `SELECT count(*)::text AS count FROM tenant_licenses
-          WHERE organization_id = $1::uuid AND customer_tenant_id = $2::uuid
-            AND microsoft_sku_id = $3::uuid`,
-        [f.organizationId, f.tenantId, witnessSku])).rows[0].count)
-      assert.equal(persisted, 1, 'the exact declared SKU must be persisted for this scope')
+      await verifyPass('admission', admitted, admissionBaseline)
+      // THE LICENSES ORACLE: the exact declared SKU, with this pass's values,
+      // in the rows and in the baseline the same transaction wrote.
+      const afterAdmission = await licenceEvidence()
+      assert.deepEqual(licence(afterAdmission.rows, 'admission'), [], 'admission: the declared licence values')
+      assert.deepEqual(licenceSnapshot(afterAdmission.snapshot?.payload, 'admission'), [],
+        'admission: the LICENSES baseline carries the declared values')
       const authorityAfter = await f.authority()
       assert.ok(BigInt(authorityAfter.source_revision) > BigInt(authorityBefore.source_revision),
         `the scheduled work must advance the effective revision: `
           + `${authorityBefore.source_revision} -> ${authorityAfter.source_revision}`)
       assert.equal(authorityAfter.live, true)
-      context.diagnostic(`scheduled work: effective ${authorityBefore.source_revision}`
-        + ` -> ${authorityAfter.source_revision}; state ${(await f.syncState())?.status}`)
+      // THE FOLLOW-ONS a prefix list never reached, read from persistence.
+      const admissionSnapshots = await f.snapshots()
+      assert.deepEqual(haw70AdmissionWorkMismatches(Object.fromEntries([...admissionSnapshots]
+        .map(([resource, snapshot]) => [resource, snapshot.payload])), graph.expected), [],
+      'admission: the declared follow-ons reached persistence')
+      assert.deepEqual(await f.directoryWork(graphIds.userId, graphIds.groupId, graph.expected.upn),
+        { users: 1, group_rows: 1, memberships: 1, domains: 0 },
+        'admission: the declared user, group and membership persisted; the refused DOMAINS wrote no domain')
+      context.diagnostic(`admission: effective ${authorityBefore.source_revision}`
+        + ` -> ${authorityAfter.source_revision}`)
 
-      // ----------------------------------------------------------------
-      // OLD WORK IN FLIGHT, parked on the intended write, observed before
-      // release, during a real scheduled request.
-      // ----------------------------------------------------------------
+      // ================================================================
+      // PASS 2 -- OLD WORK IN FLIGHT, parked on the intended write in a
+      // separate session, observed before release, then committed.
+      // ================================================================
+      await old.send('enterGraphPhase', { phase: 'held-commit' })
+      const commitBaseline = await f.syncStates()
+      const beforeCommit = await licenceEvidence()
+      assert.deepEqual(licence(beforeCommit.rows, 'admission'), [], 'held-commit baseline: the admission values')
       await old.send('armHold', { relation: 'tenantLicense',
         organizationId: f.organizationId, customerTenantId: f.tenantId })
       const inFlight = api.scheduled(`Bearer ${schedulerSecret}`)
-      const parked = await old.send('awaitHoldParked', { timeoutMs: 180_000 })
+      const parked = await old.send('awaitHoldParked', { timeoutMs: 90_000 })
       assert.equal(parked.parked.touched[0].relation, 'tenantLicense')
       assert.equal(parked.parked.touched[0].operation, 'upsert',
         'the parked write is the intended upsert, not a later broad delete')
       assert.ok(parked.parked.touched[0].key.includes('customerTenantId_microsoftSkuId'))
       const observerPid = Number((await f.observer.query('SELECT pg_backend_pid() AS pid')).rows[0].pid)
       assert.notEqual(observerPid, parked.parked.sessionPid, 'separate sessions, or there is no overlap')
-      await old.send('releaseHold', { outcome: 'commit' })
-      assert.equal((await inFlight).status, 201, 'the released request completed after release')
+      // UNCOMMITTED IS INVISIBLE to the other session: it still reads the
+      // admission values while the released session holds this pass's write.
+      const duringCommit = await licenceEvidence()
+      assert.deepEqual(licence(duringCommit.rows, 'admission'), [], 'held: the uncommitted upsert is not visible')
+      assert.deepEqual(licenceSnapshot(duringCommit.snapshot?.payload, 'admission'), [],
+        'held: the uncommitted baseline is not visible')
+      const committed = await old.send('releaseHold', { outcome: 'commit' })
+      context.diagnostic(`held-commit: transaction open ${committed.transactionOpenMs}ms, held ${committed.heldMs}ms`)
+      assert.ok(committed.transactionOpenMs < PRISMA_INTERACTIVE_TIMEOUT_MS,
+        'released before the interactive-transaction timeout, so the commit is the hold\'s, not an expiry')
+      await verifyPass('held-commit', seen('scheduler, fixture token, held commit', await inFlight), commitBaseline)
+      // THE COMMIT APPEARS, by value.
+      const afterCommit = await licenceEvidence()
+      assert.deepEqual(licence(afterCommit.rows, 'held-commit'), [], 'held-commit: the committed values')
+      assert.deepEqual(licenceSnapshot(afterCommit.snapshot?.payload, 'held-commit'), [],
+        'held-commit: the LICENSES baseline moved with the rows')
+      assert.ok(later(afterCommit.snapshot?.observedAt, beforeCommit.snapshot?.observedAt),
+        'held-commit: the baseline observation advanced')
 
-      // ----------------------------------------------------------------
-      // A FAILED SCHEDULED WRITE: inner rollback, outer attempt state kept.
-      // ----------------------------------------------------------------
-      const licencesBefore = await f.licenseCount()
+      // ================================================================
+      // PASS 3 -- A FAILED SCHEDULED WRITE: the held transaction is rolled
+      // back with distinguishable values, and the outer attempt state, which
+      // commits in its own transaction, records the failure.
+      // ================================================================
+      await old.send('enterGraphPhase', { phase: 'held-rollback' })
+      const rollbackBaseline = await f.syncStates()
+      const beforeRollback = await licenceEvidence()
+      assert.deepEqual(licence(beforeRollback.rows, 'held-commit'), [], 'held-rollback baseline: the committed values')
       await old.send('armHold', { relation: 'tenantLicense',
         organizationId: f.organizationId, customerTenantId: f.tenantId })
       const failing = api.scheduled(`Bearer ${schedulerSecret}`)
-      await old.send('awaitHoldParked', { timeoutMs: 180_000 })
-      await old.send('releaseHold', { outcome: 'rollback' })
-      await failing
-      assert.equal(await f.licenseCount(), licencesBefore,
-        'the inner transaction rolled back, so no new inventory row survives')
-      // THE EXACT OUTER STATE, not merely that a row exists. The collector's
-      // own transitions commit in their own transactions, so an inner rollback
-      // leaves the attempt recorded as FAILED while the source bytes are gone.
-      // Accepting any surviving row -- or the state a previous success left --
-      // would pass on exactly the wrong outcome.
-      const outer = await f.syncState()
-      assert.ok(outer !== null, 'the outer attempt state must persist')
+      const parkedForRollback = await old.send('awaitHoldParked', { timeoutMs: 90_000 })
+      assert.equal(parkedForRollback.parked.touched[0].operation, 'upsert')
+      assert.notEqual(observerPid, parkedForRollback.parked.sessionPid, 'separate sessions, or there is no overlap')
+      const rolledBack = await old.send('releaseHold', { outcome: 'rollback' })
+      context.diagnostic(`held-rollback: transaction open ${rolledBack.transactionOpenMs}ms`)
+      assert.ok(rolledBack.transactionOpenMs < PRISMA_INTERACTIVE_TIMEOUT_MS,
+        'released before the interactive-transaction timeout, so the failure is the injected rollback')
+      await verifyPass('held-rollback', seen('scheduler, fixture token, held rollback', await failing),
+        rollbackBaseline)
+      // THE ROLLBACK DOES NOT SURVIVE, by value: the rows and the baseline
+      // still carry the committed pass's values, and not this pass's.
+      const afterRollback = await licenceEvidence()
+      assert.deepEqual(licence(afterRollback.rows, 'held-commit'), [], 'held-rollback: the committed values remain')
+      assert.notDeepEqual(licence(afterRollback.rows, 'held-rollback'), [],
+        'held-rollback: the rolled-back values must not be visible')
+      assert.deepEqual(licenceSnapshot(afterRollback.snapshot?.payload, 'held-commit'), [],
+        'held-rollback: the LICENSES baseline did not move')
+      assert.equal(afterRollback.snapshot?.observedAt.getTime(), beforeRollback.snapshot?.observedAt.getTime(),
+        'held-rollback: the baseline observation did not move')
+      // THE EXACT OUTER STATE, not merely that a row exists. Accepting any
+      // surviving row -- or the state a previous success left -- would pass on
+      // exactly the wrong outcome.
+      const outer = afterRollback.state
+      assert.ok(outer !== undefined, 'the outer attempt state must persist')
       assert.equal(outer.status, 'FAILED',
         `the outer attempt must be recorded FAILED after the inner rollback, not ${outer.status}`)
-      context.diagnostic(`outer attempt after inner rollback: ${outer.status}`
-        + ` lastSuccessfulAt=${String(outer.lastSuccessfulAt)}`)
+      assert.equal(outer.last_error_code, HAW70_ROLLBACK_REASON_CODE)
+      assert.equal(outer.consecutive_failures, 1)
+      assert.equal(outer.last_successful_at?.getTime(), beforeRollback.state?.last_successful_at?.getTime(),
+        'held-rollback: the prior lastSuccessfulAt is retained after the failure')
 
-      // ----------------------------------------------------------------
-      // REVERT: the released application still authenticates, serves and
-      // writes on the migrated schema.
-      // ----------------------------------------------------------------
+      // ================================================================
+      // PASS 4 -- A LATER WRITE. The released application still
+      // authenticates, serves and writes on the migrated schema after the
+      // failed pass. (A later pass, not a deployment-revert proof.)
+      // ================================================================
       const afterRevert = seen('signed aal2, member, after revert',
         await api.tenants(`Bearer ${identity.token}`), memberSecrets)
       assert.equal(afterRevert.status, 200)
       assert.equal(afterRevert.body.tenants.length, 1)
-      assert.equal(seen('scheduler, fixture token, after revert',
-        await api.scheduled(`Bearer ${schedulerSecret}`)).status, 201,
-        'old writers keep working after a revert')
+      await old.send('enterGraphPhase', { phase: 'after-revert' })
+      const revertBaseline = await f.syncStates()
+      const beforeRevert = await licenceEvidence()
+      await verifyPass('after-revert', seen('scheduler, fixture token, after revert',
+        await api.scheduled(`Bearer ${schedulerSecret}`)), revertBaseline)
+      // THE LATER WRITE APPEARS, and the success clock moves past the one the
+      // failed pass retained.
+      const afterLater = await licenceEvidence()
+      assert.deepEqual(licence(afterLater.rows, 'after-revert'), [], 'after-revert: the later values')
+      assert.deepEqual(licenceSnapshot(afterLater.snapshot?.payload, 'after-revert'), [],
+        'after-revert: the LICENSES baseline moved with the rows')
+      assert.ok(later(afterLater.state?.last_successful_at, beforeRevert.state?.last_successful_at),
+        'after-revert: the success clock advanced past the retained one')
       assert.equal((await f.authority()).live, true)
 
+      // THE WHOLE RUN: the phases in declared order, each entered once, and
+      // nothing refused, denied or resolved outside the scenario.
+      const final = await old.send('graphActivity')
+      assert.deepEqual(final.transitions, HAW70_WITNESS_PHASES.map((phase, index) =>
+        ({ from: HAW70_WITNESS_PHASES[index - 1] ?? null, to: phase })), 'the declared phases, in order, once each')
+      assert.deepEqual(final.refusals, [])
       const outbound = await old.send('outboundAttempts')
       for (const attempt of outbound.denied) {
         assert.fail(`the released application attempted ${attempt.transport} to ${attempt.target}`)
       }
+      assert.equal(outbound.attempts.some((attempt: any) => String(attempt.target).endsWith(graph.expected.domain)),
+        false, 'DNS health stayed deferred: nothing resolved the declared domain')
       context.diagnostic(`outbound attempts observed: ${outbound.attempts.length}`)
     } catch (error) {
       // THE PRIMARY FAILURE IS KEPT, NOT REPLACED. It is settled below beside
