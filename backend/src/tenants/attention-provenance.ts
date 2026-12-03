@@ -16,6 +16,7 @@ export type TenantFindingKind = 'MICROSOFT_ACTIVE_RISK' | 'MFA_REGISTRATION_COVE
  *  separate: tagging an unread audit window as a sign-in limitation would
  *  misreport the gap to every consumer that routes or attributes by kind. */
 export type EvidenceLimitationKind = 'LIMITED_SIGN_IN_EVIDENCE' | 'INCOMPLETE_AUDIT_EVIDENCE'
+  | 'UNCONFIRMED_SOURCE_AUTHORITY'
 export type AttentionProvenance = { version: 1 } & (
   | { origin: 'TENANT_FINDING'; kind: TenantFindingKind; remediationOwner: 'CUSTOMER_ADMIN' }
   | { origin: 'ACCESS_CONFIGURATION'; kind: 'CONNECTION_UNAVAILABLE' | 'AUTHORIZATION_REQUIRED'; remediationOwner: 'CUSTOMER_ADMIN' | 'UNDETERMINED' }
@@ -44,6 +45,11 @@ export const limitedEvidenceProvenance = (): AttentionProvenance => ({ version: 
 /** The tenant audit window was not read completely. Missing evidence, never an
  *  observed tenant finding and never a customer permission request. */
 export const auditEvidenceLimitationProvenance = (): AttentionProvenance => ({ version: 1, origin: 'EVIDENCE_LIMITATION', kind: 'INCOMPLETE_AUDIT_EVIDENCE', remediationOwner: 'UNDETERMINED' })
+/** The evaluation could not be confirmed as the tenant's CURRENT health by the
+ *  source authority: the sources moved, the scope is unauthorized or dead, or
+ *  the publication could not be performed. Missing currency, never an observed
+ *  tenant finding and never a customer permission request. */
+export const sourceAuthorityLimitationProvenance = (): AttentionProvenance => ({ version: 1, origin: 'EVIDENCE_LIMITATION', kind: 'UNCONFIRMED_SOURCE_AUTHORITY', remediationOwner: 'UNDETERMINED' })
 
 /** Historical/malformed/future tags are unclassified, not permission to drop an item. */
 export function readAttentionProvenance(value: unknown): AttentionProvenance {
@@ -66,6 +72,7 @@ export function readAttentionProvenance(value: unknown): AttentionProvenance {
     // whichever limitation happens to be listed first.
     if (v.kind === 'LIMITED_SIGN_IN_EVIDENCE') return limitedEvidenceProvenance()
     if (v.kind === 'INCOMPLETE_AUDIT_EVIDENCE') return auditEvidenceLimitationProvenance()
+    if (v.kind === 'UNCONFIRMED_SOURCE_AUTHORITY') return sourceAuthorityLimitationProvenance()
   }
   return unknownAttentionProvenance()
 }

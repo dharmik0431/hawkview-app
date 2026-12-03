@@ -13,6 +13,14 @@ RUN npm ci
 COPY prisma ./prisma
 COPY prisma.config.ts tsconfig.json ./
 COPY src ./src
+# `npm run build` begins with `tsc -p tsconfig.json --noEmit`, whose program is
+# `src/**/*.ts`. One file in that program -- the HAW-70 mixed-version witness --
+# imports its materializer from `scripts/`, so without this the image build
+# typechecks a program it cannot resolve and fails on TS2307 while the identical
+# CI typecheck passes. Copied into the BUILDER only: the runtime stage still
+# takes just the three scripts it actually runs, so the shipped image is
+# unchanged.
+COPY scripts ./scripts
 
 RUN npm run db:generate
 RUN npm run build

@@ -169,7 +169,12 @@ function fixture(options: {
   service.mapTenant = (tenant: { displayName: string }) => {
     assert.equal(db.active, false)
     if (db.failAt === 'mapper') db.fail('injected-mapper')
-    return { name: tenant.displayName }
+    // See the note in connection-verification.test.ts: the serving boundary
+    // gates `tenantHealth` on every path, so the stub must supply one.
+    return {
+      name: tenant.displayName,
+      tenantHealth: { overallStatus: 'UNKNOWN', legacyHealthStatus: 'attention', attention: [] },
+    }
   }
   return { db, dispatch, providerArgs, accessed, verifierInputs, service,
     run: (id = TEN) => service.verifyConnectionForIdentity(identity, id) }
@@ -184,7 +189,36 @@ async function superseded(run: () => Promise<unknown>) {
 
 test('A1 clean customer success publishes with captured dispatch, grants and unchanged incarnation', async () => {
   const f = fixture(), response = await f.run()
-  assert.deepEqual(response, { connected: true, tenant: { name: 'Verified tenant' } })
+  assert.equal(response.connected, true)
+  assert.equal(response.tenant.name, 'Verified tenant')
+  // THE SERVING BOUNDARY FAILS CLOSED, and this fixture proves it without
+  // being written for it: its database double has no publication surface, so
+  // the publication cannot be performed, and the response therefore reports the
+  // evaluation as NOT confirmed current rather than returning calculated health
+  // as the tenant's health. Before the serving gate this path returned the
+  // calculated projection regardless of the publication outcome.
+  assert.deepEqual(response.tenant.tenantHealth.sourceAuthority,
+    { current: false, reason: 'PUBLICATION_UNAVAILABLE' })
+  assert.equal(response.tenant.tenantHealth.overallStatus, 'UNKNOWN')
+  assert.equal(response.tenant.tenantHealth.legacyHealthStatus, 'attention')
+  assert.equal(response.tenant.tenantHealth.attention.length, 1)
+  assert.equal(response.tenant.tenantHealth.attention[0].key, 'evidence-source-authority')
+  // BOTH REPRESENTATIONS. The mapper spreads the health projection into the top
+  // level as well as naming it under `tenantHealth`, so the serving gate has to
+  // reach both: replacing only the nested copy left top-level `overallStatus`
+  // and `legacyHealthStatus` reassuring while the nested copy said otherwise.
+  const served = response.tenant as unknown as Record<string, unknown>
+  const nested = response.tenant.tenantHealth as unknown as Record<string, unknown>
+  for (const field of Object.keys(nested).filter(key => key !== 'sourceAuthority')) {
+    assert.deepEqual(served[field], nested[field], `top-level ${field} disagrees`)
+  }
+  assert.deepEqual(served.sourceAuthority, nested.sourceAuthority)
+  assert.notEqual(served.overallStatus, 'HEALTHY')
+  assert.notEqual(served.legacyHealthStatus, 'healthy')
+  // And nothing beyond the projection and the stub's own field is added.
+  assert.deepEqual(Object.keys(response).sort(), ['connected', 'tenant'])
+  assert.deepEqual(Object.keys(response.tenant).sort(),
+    ['attention', 'legacyHealthStatus', 'name', 'overallStatus', 'sourceAuthority', 'tenantHealth'])
   assert.deepEqual(f.dispatch, ['legacy'])
   assert.deepEqual(f.verifierInputs, [{ microsoftTenantId: MSFT, connectionMode: 'CUSTOMER_MANAGED', clientId: CLIENT_OLD, credentialReference: REF_OLD }])
   assert.deepEqual(f.providerArgs, [[MSFT, { clientId: CLIENT_OLD, clientSecret: 'resolved-secret' }]])

@@ -7,6 +7,7 @@ import {
   AUDIT_EVIDENCE_TENANT_CAP,
 } from './tenant-health-audit-evidence.js'
 import { TenantsService } from './tenants.service.js'
+import { createHealthPublicationDouble, syntheticAuthority } from './tenant-health-publication-test-double.js'
 
 /**
  * Tenant-list audit evidence: saved-expiry boundary, event window, exact
@@ -102,6 +103,27 @@ function fixture(
   const reads: AuditRead[] = []
   const events: string[] = []
   const tenants = options.tenants ?? [tenantRow(TENANT_A, ORG_A, 'a')]
+  // One live, unmoved authority per fixture tenant, so every evaluation this
+  // factory produces publishes. Cases that need a moved or absent source pass
+  // their own `authority`.
+  // A SEEDED PREDECESSOR NOW IMPLIES A POINTER. Dedupe is bound to the snapshot
+  // the authority CURRENTLY points at, because selecting any tagged row let an
+  // older evaluation suppress the first valid observation of a NEWER revision
+  // and leave a scope permanently unpointed. These fixtures seeded "there is a
+  // previous row" without the pointer that makes it the current answer, which
+  // was the latent assumption; pointing the synthetic authority at it states
+  // the precondition instead of relying on it.
+  const publication = createHealthPublicationDouble({
+    scopesFor: (organizationId) =>
+      tenants.filter(t => t.organization.id === organizationId).map(t => t.id),
+    authority: (scope) => syntheticAuthority(previous.has(scope.customerTenantId)
+      ? { currentSnapshotId: `synthetic-previous-${scope.customerTenantId}`,
+        currentObservationSequence: 1n }
+      : {}),
+    // Above the seeded pointer's sequence, so a capture is NEWER than the
+    // predecessor it is compared against rather than being refused as stale.
+    firstObservation: 2n,
+  })
   const prisma: any = {
     user: { findUnique: async ({ where, select }: any) => {
       assert.equal(where.authProviderUserId, 'list-owner')
@@ -118,6 +140,12 @@ function fixture(
         .sort((a, b) => a.displayName.localeCompare(b.displayName))
     } },
     $queryRawUnsafe: async (sql: string, ...params: unknown[]) => {
+      // The authority protocol is answered first and deliberately does NOT
+      // enter `reads` or `events`. Those sequences measure audit-evidence
+      // reads; counting publication statements as reads would change what the
+      // existing coverage and ordering assertions mean.
+      const answered = await publication.answer(sql, params)
+      if (answered !== undefined) return answered
       const read = decodeRead(sql, params)
       const index = reads.length
       reads.push(read)
@@ -132,13 +160,14 @@ function fixture(
       create: async ({ data }: any) => {
         events.push(`write:${data.customerTenantId}`)
         writes.push(data)
-        return data
+        return { id: `synthetic-snapshot-${writes.length}` }
       },
     },
   }
+  ;(prisma as any).$transaction = async (run: (tx: unknown) => Promise<unknown>) => run(prisma)
   const service = new TenantsService(prisma, consent as never, {} as never)
   ;(service as any).logger = { debug() {}, warn() {} }
-  return { service, writes, previous, reads, events, rows }
+  return { service, writes, previous, reads, events, rows, publication }
 }
 
 /**

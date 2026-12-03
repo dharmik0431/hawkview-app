@@ -23,6 +23,21 @@ import {
   SyncResourceType,
 } from '../generated/prisma/enums.js'
 import type { Prisma } from '../generated/prisma/client.js'
+import {
+  UNAVAILABLE_PUBLICATION,
+  captureSourceObservation,
+  captureSourceObservations,
+  publishTenantHealthObservation,
+  sourceObservationKey,
+  type HealthPublicationQuery,
+  type HealthPublicationStore,
+  type HealthPublicationTx,
+  type PreviousHealthEvaluation,
+  type PublicationOutcome,
+  type SourceObservation,
+} from './tenant-health-source-publication.js'
+import { serveTenantHealth, type ServedTenantHealth } from './tenant-health-serving.js'
+import { TenantFleetCollector, TenantFleetEmission, type TenantFleetSink, type TenantFleetSlot } from './tenant-fleet-response.js'
 import { CapturedVerificationCredentialsUnavailable, CustomerVerificationCredentialsUnavailable, MicrosoftConsentService } from '../microsoft/microsoft-consent.service.js'
 import { issueConsentOperation, claimConsentOperation, finishConsentOperation, type ConsentOperationKey, type ConsentTerminal, type PreparedConsentResult } from '../microsoft/consent-operation-store.js'
 import { applyManagedConsentEffects } from '../microsoft/managed-consent-effects.js'
@@ -102,17 +117,57 @@ export const preserveOptionalExchangeConsent = (
   ]),
 ]
 
+/**
+ * A mapped tenant whose health has passed the serving boundary, in BOTH
+ * representations the response carries.
+ *
+ * `mapTenant` spreads the health projection into the top level AND names it
+ * under `tenantHealth`. Replacing only the nested copy left the established
+ * top-level `overallStatus`, `legacyHealthStatus` and `attention` at their raw
+ * values, so a refused publication still served a reassuring HEALTHY result to
+ * every caller reading the legacy fields. The served projection is therefore
+ * applied once and spread over both, which is also why this type intersects it:
+ * a future field added to the projection is covered without another edit here.
+ */
+type ServedHealthRow<Row> = Omit<Row, 'tenantHealth'> & ServedTenantHealth
+  & { tenantHealth: ServedTenantHealth }
+
 /** How long an unchanged evaluation suppresses a new history row. */
 const HEALTH_HISTORY_DEDUPE_WINDOW_MS = 15 * 60 * 1000
 
-/** Per-service freshness identity, unchanged from the previous contract. */
+/**
+ * Per-service freshness identity.
+ *
+ * ORDER-INDEPENDENT, which is the whole correction here. The previous form
+ * returned `Object.values(...)` in the evaluation's own key insertion order and
+ * the signature was then `JSON.stringify`d. A saved snapshot's payload is a
+ * `jsonb` column, and `jsonb` does not preserve object key order: it stores
+ * keys sorted by length and then bytewise. The six service keys
+ * (`office365, entraId, exchange, sharePointOneDrive, signInLogs, auditLogs`)
+ * come back as `entraId, exchange, auditLogs, office365, signInLogs,
+ * sharePointOneDrive`, so the signature recovered from a saved row could never
+ * equal the signature of an identical fresh evaluation.
+ *
+ * The consequence was measured, not theorised: every poll's dedupe comparison
+ * failed, so an unchanged tenant gained a history row and a new pointer on
+ * every list poll, and the bounded untrusted-evidence path wrote one untagged
+ * row per poll instead of one per change. No in-memory test could see it,
+ * because only a real `jsonb` round trip reorders the keys.
+ *
+ * Both the entries and each service's partial-failure collectors are sorted, so
+ * the identity depends on the SET of per-service states and not on the order
+ * any producer or storage layer happened to use.
+ */
 function freshnessSignature(syncFreshness: TenantSyncFreshness) {
-  return Object.values(syncFreshness.services).map((service) => ({
-    service: service.service,
-    status: service.status,
-    freshness: service.freshnessStatus,
-    failures: service.partialFailures.map((failure) => failure.collector),
-  }))
+  return Object.values(syncFreshness.services)
+    .map((service) => ({
+      service: service.service,
+      status: service.status,
+      freshness: service.freshnessStatus,
+      failures: [...service.partialFailures.map((failure) => failure.collector)].sort(),
+    }))
+    .sort((left, right) => (left.service < right.service ? -1
+      : left.service > right.service ? 1 : 0))
 }
 
 /**
@@ -157,7 +212,7 @@ function findingSignature(attention: unknown) {
  * every observed finding's identity and classification, so a changed meaning
  * behind an unchanged status is not swallowed.
  */
-function healthHistorySignature(input: {
+export function healthHistorySignature(input: {
   healthModelVersion: number
   auditEvidence: TenantAuditEvidenceSummary | undefined
   attention: unknown
@@ -174,7 +229,7 @@ function healthHistorySignature(input: {
 /** The same identity, recovered from a previously saved snapshot row. Returns
  *  null when the saved payload cannot supply one, which never compares equal to
  *  a current signature and therefore never suppresses a write. */
-function savedHealthHistorySignature(previous: {
+export function savedHealthHistorySignature(previous: {
   payload: unknown
   healthModelVersion?: number | null
 } | null): string | null {
@@ -716,16 +771,13 @@ export class TenantsService {
           'HawkView could not access this Microsoft tenant. Reauthorize the connection or remove the tenant.'
         )
       }
-      const refreshed = await this.prisma.customerTenant.findUniqueOrThrow({
-        where: { id: captured.tenant.id },
-        select: this.tenantSelect(),
-      })
       // VERIFICATION-1 of 7 mapper calls. No audit read happens on this path, so
       // the mapper is told so explicitly: the evaluation reports an UNREAD window
-      // rather than inferring a complete one from an empty event list. Adding a
-      // second database read here is deliberately out of scope, and no provider,
-      // verification or reconnect semantics change.
-      return { tenant: this.mapTenant(refreshed, null, new Date()), connected: published.connected }
+      // rather than inferring a complete one from an empty event list. No
+      // provider, verification or reconnect semantics change.
+      return { tenant: await this.captureThenServe(
+        { organizationId: captured.tenant.organizationId, customerTenantId: captured.tenant.id },
+        null, new Date()), connected: published.connected }
     }
 
     const capture = await captureConnectionVerification(this.prisma, {
@@ -758,16 +810,13 @@ export class TenantsService {
         'HawkView could not access this Microsoft tenant. Reauthorize the connection or remove the tenant.'
       )
     }
-    const refreshed = await this.prisma.customerTenant.findUniqueOrThrow({
-      where: { id: tenant.id },
-      select: this.tenantSelect(),
-    })
     // VERIFICATION-2 of 7 mapper calls. No audit read happens on this path, so
     // the mapper is told so explicitly: the evaluation reports an UNREAD window
-    // rather than inferring a complete one from an empty event list. Adding a
-    // second database read here is deliberately out of scope, and no provider,
-    // verification or reconnect semantics change.
-    return { tenant: this.mapTenant(refreshed, null, new Date()), connected: published.connected }
+    // rather than inferring a complete one from an empty event list. No
+    // provider, verification or reconnect semantics change.
+    return { tenant: await this.captureThenServe(
+      { organizationId: tenant.organizationId, customerTenantId: tenant.id },
+      null, new Date()), connected: published.connected }
   }
 
   private tenantSelect() {
@@ -850,6 +899,88 @@ export class TenantsService {
   }
 
   /**
+   * The storage boundary for the saved-health publication protocol.
+   *
+   * The authority statements are the installed Prisma raw path, exactly as the
+   * audit reader uses it, and come from `tenant-health-source-publication.ts`
+   * unchanged: nothing is interpolated, added or reordered here. The history
+   * row itself stays on the Prisma model API inside the same transaction, so
+   * the existing synthetic witnesses that measure the history read and write --
+   * and how many of each are in flight at once -- keep measuring them.
+   *
+   * `latestTagged` is the version-aware replacement for the previous
+   * `orderBy: { evaluatedAt: 'desc' }`: tagged rows of the given incarnation
+   * only, ordered by observation sequence. `candidate` is bound once per
+   * evaluation so the recorded row cannot drift from the one that was judged.
+   */
+  private healthPublicationStore(
+    scope: { organizationId: string; customerTenantId: string },
+    candidate: {
+      healthModelVersion: number
+      overallStatus: string
+      payload: Prisma.InputJsonValue
+      evaluatedAt: Date
+    },
+  ): HealthPublicationStore {
+    type RawClient = { $queryRawUnsafe<Row>(sql: string, ...values: unknown[]): Promise<Row> }
+    type SnapshotClient = Pick<PrismaService, 'tenantHealthSnapshot'>
+    const query = (client: RawClient): HealthPublicationQuery['query'] =>
+      (sql, params) => client.$queryRawUnsafe<unknown[]>(sql, ...params) as Promise<never[]>
+    const bind = (client: RawClient & SnapshotClient): HealthPublicationTx => ({
+      query: query(client),
+      // The snapshot the authority CURRENTLY points at, matched on EVERY
+      // component of the exact pointer. Any mismatch returns null, which
+      // publishes rather than suppresses.
+      pointed: async (pointer) => client.tenantHealthSnapshot.findFirst({
+        where: {
+          id: pointer.snapshotId,
+          organizationId: scope.organizationId,
+          customerTenantId: scope.customerTenantId,
+          sourceIncarnation: pointer.incarnation,
+          sourceRevision: pointer.sourceRevision,
+          observationSequence: pointer.observationSequence,
+        },
+        select: { overallStatus: true, evaluatedAt: true, payload: true, healthModelVersion: true },
+      }),
+      // The newest row of the same class, used ONLY to bound repeated identical
+      // non-current evidence. Untagged rows carry no sequence, so they order by
+      // their creation clock -- acceptable because this never establishes
+      // currency, only whether the same untrusted observation was already
+      // recorded.
+      latestOfClass: async (tag) => client.tenantHealthSnapshot.findFirst({
+        where: {
+          organizationId: scope.organizationId,
+          customerTenantId: scope.customerTenantId,
+          ...(tag === null
+            ? { sourceIncarnation: null }
+            : { sourceIncarnation: tag.incarnation, sourceRevision: tag.sourceRevision }),
+        },
+        orderBy: tag === null ? { createdAt: 'desc' } : { observationSequence: 'desc' },
+        select: { overallStatus: true, evaluatedAt: true, payload: true, healthModelVersion: true },
+      }),
+      record: async (tag) => (await client.tenantHealthSnapshot.create({
+        data: {
+          organizationId: scope.organizationId,
+          customerTenantId: scope.customerTenantId,
+          healthModelVersion: candidate.healthModelVersion,
+          overallStatus: candidate.overallStatus,
+          payload: candidate.payload,
+          evaluatedAt: candidate.evaluatedAt,
+          sourceIncarnation: tag?.incarnation ?? null,
+          sourceRevision: tag === null ? null : tag.sourceRevision,
+          observationSequence: tag === null ? null : tag.observationSequence,
+        },
+        select: { id: true },
+      })).id,
+    })
+    return {
+      query: query(this.prisma),
+      transaction: (work) => this.prisma.$transaction(
+        (transaction) => work(bind(transaction as unknown as RawClient & SnapshotClient))),
+    }
+  }
+
+  /**
    * Map one already-read audit page onto its exact tenants and persist each
    * resulting snapshot, then return so the generator may acquire the next page.
    *
@@ -861,10 +992,11 @@ export class TenantsService {
    */
   private async mapAuditEvidencePage(
     tenants: readonly Parameters<typeof this.mapTenant>[0][],
-    mapped: Array<ReturnType<typeof this.mapTenant> | undefined>,
+    mapped: Array<TenantFleetSlot<ServedHealthRow<ReturnType<typeof this.mapTenant>>>>,
     page: readonly AuditEvidenceForTenant[],
     offset: number,
     assessmentAt: Date,
+    observations: ReadonlyMap<string, SourceObservation>,
   ) {
     await Promise.all(page.map(async (evidence, index) => {
       const position = offset + index
@@ -876,19 +1008,77 @@ export class TenantsService {
       const matched =
         evidence.scope.organizationId === tenant.organization.id &&
         evidence.scope.customerTenantId === tenant.id
-      const row = this.mapTenant(tenant, matched ? evidence : {
+      // Assigned AFTER publication, so the stored row is the SERVED projection.
+      // Storing the calculated row first and persisting afterwards is exactly
+      // how the response came to ignore the publication outcome.
+      mapped[position] = await this.serveTenant(tenant, matched ? evidence : {
         scope: { organizationId: tenant.organization.id, customerTenantId: tenant.id },
         status: 'UNREAD', reason: 'SCOPE_MISMATCH',
         observations: [], capReached: false, withheldPayloads: 0,
-      }, assessmentAt)
-      mapped[position] = row
-      await this.persistTenantHealthSnapshot(tenant, row.tenantHealth, row.syncFreshness)
+      }, assessmentAt, observations.get(sourceObservationKey({
+        organizationId: tenant.organization.id, customerTenantId: tenant.id,
+      })) ?? null)
     }))
   }
 
+  /**
+   * The fleet as one array: the `{ tenants }` the route used to return, kept
+   * as the in-process entrypoint and as the parity oracle for the HTTP reply.
+   */
   async listForIdentity(identity: AuthenticatedIdentity, internals: { now?: () => Date } = {}) {
+    const collector = new TenantFleetCollector<ServedHealthRow<ReturnType<typeof this.mapTenant>>>()
+    await this.traverseFleet(identity, internals, collector)
+    return { tenants: collector.rows }
+  }
+
+  /**
+   * GET /api/tenants: the same traversal, each served row handed to `sink` as
+   * soon as its page has settled, instead of the whole fleet being held until
+   * the end. There is deliberately no `internals`: the route hands over the
+   * authenticated identity and an output, never a clock or any other input.
+   */
+  async serveFleetForIdentity(
+    identity: AuthenticatedIdentity,
+    sink: TenantFleetSink<ServedHealthRow<ReturnType<typeof this.mapTenant>>>,
+  ) {
+    await this.traverseFleet(identity, {}, sink)
+  }
+
+  /**
+   * ONE TRAVERSAL for both entrypoints. Rows reach `sink` exactly once, in the
+   * tenant query's order; see `TenantFleetEmission` for when. Every read and
+   * every publication it awaits completes before this returns, whatever the
+   * sink does (a page that rejects can leave stragglers publishing, as before),
+   * and a sink failure is thrown only then.
+   */
+  private async traverseFleet(
+    identity: AuthenticatedIdentity,
+    internals: { now?: () => Date },
+    sink: TenantFleetSink<ServedHealthRow<ReturnType<typeof this.mapTenant>>>,
+  ) {
     const organizationIds = await this.getAccessibleOrganizationIds(identity)
-    if (organizationIds.length === 0) return { tenants: [] }
+    if (organizationIds.length === 0) return
+
+    // ONE statement, BEFORE the tenant read, allocating one observation per
+    // authorized scope and capturing each effective source version. It has to
+    // precede the read it describes: a version captured afterwards cannot
+    // distinguish "the sources did not move" from "the sources moved while I
+    // was reading them". Scoped by organization because the tenant ids are
+    // exactly what the following read produces, and kept to one statement so a
+    // fleet-sized request does not pay a per-tenant round trip.
+    //
+    // A capture failure must not make the tenant list unavailable. Every scope
+    // then publishes as untagged untrusted history, which is the same outcome
+    // as a scope with no authority row.
+    let observations: ReadonlyMap<string, SourceObservation> = new Map()
+    try {
+      observations = await captureSourceObservations({
+        query: (sql, params) => this.prisma.$queryRawUnsafe<unknown[]>(sql, ...params) as Promise<never[]>,
+      }, organizationIds)
+    } catch (error) {
+      this.logger.warn(`Tenant health source observation capture was unusable: ${
+        error instanceof Error ? error.message : 'unknown error'}`)
+    }
 
     const tenants = await this.prisma.customerTenant.findMany({
       where: { organizationId: { in: organizationIds } },
@@ -911,7 +1101,9 @@ export class TenantsService {
       customerTenantId: tenant.id,
     }))
 
-    const mapped: Array<ReturnType<typeof this.mapTenant> | undefined> = new Array(tenants.length)
+    const mapped: Array<TenantFleetSlot<ServedHealthRow<ReturnType<typeof this.mapTenant>>>> =
+      new Array(tenants.length)
+    const emission = new TenantFleetEmission(mapped, sink)
     // No authorized tenants means no audit query at all.
     if (scopes.length > 0) {
       const metrics = newAuditEvidenceReadMetrics()
@@ -924,7 +1116,12 @@ export class TenantsService {
         for await (const page of readTenantAuditEvidencePages(
           this.auditEvidenceStore(), scopes, assessmentAt, metrics,
         )) {
-          await this.mapAuditEvidencePage(tenants, mapped, page.tenants, offset, assessmentAt)
+          // Held while the page settles. A page that rejects stays held: its
+          // stragglers may still assign, so its rows are read only at the end.
+          emission.hold()
+          await this.mapAuditEvidencePage(tenants, mapped, page.tenants, offset, assessmentAt,
+            observations)
+          emission.release()
           offset += page.tenants.length
         }
       } catch (error) {
@@ -943,25 +1140,133 @@ export class TenantsService {
     for (let index = 0; index < tenants.length; index += 1) {
       if (mapped[index]) continue
       const tenant = tenants[index]!
-      const row = this.mapTenant(tenant, null, assessmentAt)
-      mapped[index] = row
-      await this.persistTenantHealthSnapshot(tenant, row.tenantHealth, row.syncFreshness)
+      mapped[index] = await this.serveTenant(tenant, null, assessmentAt,
+        observations.get(sourceObservationKey({
+          organizationId: tenant.organization.id, customerTenantId: tenant.id,
+        })) ?? null)
+      emission.advance()
     }
 
-    return { tenants: mapped as Array<ReturnType<typeof this.mapTenant>> }
+    emission.finish()
   }
 
+  /** The raw read boundary the observation captures use. */
+  private publicationQuery(): HealthPublicationQuery {
+    return {
+      query: (sql, params) =>
+        this.prisma.$queryRawUnsafe<unknown[]>(sql, ...params) as Promise<never[]>,
+    }
+  }
+
+  /**
+   * Capture ONE scope's observation and effective source version.
+   *
+   * WHERE THIS MUST BE CALLED. After the last write whose effect the
+   * evaluation's inputs reflect, and before the read that produces them. On a
+   * path that writes and reads in the SAME statement there is no gap, so the
+   * capture goes immediately after that statement -- capturing before it would
+   * make every such response report itself superseded by its own write.
+   *
+   * A capture failure is not a reason to fail the request: it yields null, and
+   * the evaluation is then served as unconfirmed rather than as health.
+   */
+  private async captureOneObservation(
+    scope: { organizationId: string; customerTenantId: string },
+  ): Promise<SourceObservation | null> {
+    try {
+      return await captureSourceObservation(this.publicationQuery(), scope)
+    } catch (error) {
+      this.logger.warn(`Tenant health source observation capture was unusable: ${
+        error instanceof Error ? error.message : 'unknown error'}`)
+      return null
+    }
+  }
+
+  /**
+   * Evaluate, publish and SERVE one tenant.
+   *
+   * Every `mapTenant` caller goes through this, which is what makes the
+   * response gated by construction rather than by remembering to gate it. The
+   * evaluation handed to persistence is the UNGATED one -- history records what
+   * the sources said, tagged with the version it describes -- while the
+   * response carries the currency verdict.
+   */
+  private async serveTenant(
+    tenant: Parameters<typeof this.mapTenant>[0],
+    audit: AuditEvidenceForTenant | null,
+    now: Date,
+    observation: SourceObservation | null,
+  ): Promise<ServedHealthRow<ReturnType<typeof this.mapTenant>>> {
+    const row = this.mapTenant(tenant, audit, now)
+    const outcome = await this.persistTenantHealthSnapshot(
+      tenant, row.tenantHealth, row.syncFreshness, observation)
+    const served = serveTenantHealth(row.tenantHealth, tenant.id, outcome.currency)
+    // BOTH REPRESENTATIONS, from ONE projection. `mapTenant` spreads the health
+    // fields into the top level as well as naming them under `tenantHealth`, so
+    // replacing only the nested copy left top-level `overallStatus` and
+    // `legacyHealthStatus` reassuring while the nested copy said otherwise. The
+    // spread order is what guarantees agreement: the row's raw health keys
+    // first, then every key of the served projection over them.
+    return { ...row, ...served, tenantHealth: served }
+  }
+
+  /**
+   * CAPTURE, THEN READ, THEN SERVE: the single-tenant serving path.
+   *
+   * The ordering is the whole point and it is enforced here rather than at each
+   * call site, because getting it wrong at a call site is invisible. The capture
+   * must come AFTER this request's own writes -- otherwise the response reports
+   * itself superseded by its own work -- and BEFORE the final read of the
+   * inputs, otherwise inputs read earlier are labelled with a version that
+   * already includes a later change and are served as CURRENT when they are
+   * not.
+   *
+   * Three paths got that wrong by reading their input inside the same statement
+   * that wrote it and capturing afterwards: two of them then marked the USERS
+   * sync state between the read and the capture, so the version recorded
+   * strictly post-dated the inputs with no concurrency at all, and the third
+   * left a window in which another writer could commit between the select and
+   * the capture. A write-and-select statement does NOT close that window: the
+   * capture is a separate statement.
+   *
+   * The cost is one extra read on these paths, which are onboarding, reconnect
+   * and verification rather than the tenant list.
+   */
+  private async captureThenServe(
+    scope: { organizationId: string; customerTenantId: string },
+    audit: AuditEvidenceForTenant | null,
+    now: Date,
+  ): Promise<ServedHealthRow<ReturnType<typeof this.mapTenant>>> {
+    const observation = await this.captureOneObservation(scope)
+    const tenant = await this.prisma.customerTenant.findUniqueOrThrow({
+      where: { id: scope.customerTenantId },
+      select: this.tenantSelect(),
+    })
+    return this.serveTenant(tenant, audit, now, observation)
+  }
+
+  /**
+   * Write one evaluation under the source-authority protocol.
+   *
+   * `observation` is the source version this evaluation was computed from,
+   * captured BEFORE the tenant read. A null observation means the scope has no
+   * authority row, which is written as the untagged untrusted form rather than
+   * silently tagged with whatever the sources look like now.
+   *
+   * Dedupe is unchanged in substance -- same signature, same window -- but it
+   * now compares against the latest TAGGED evaluation of the current
+   * incarnation, read inside the locked publication transaction. The previous
+   * `orderBy: { evaluatedAt: 'desc' }` compared against whichever row carried
+   * the largest derived assessment time, which is not a fact about the sources
+   * and cannot order two concurrent evaluations of one tenant.
+   */
   private async persistTenantHealthSnapshot(
     tenant: { id: string; microsoftTenantId: string; organization: { id: string } },
     health: ReturnType<typeof deriveTenantHealth>,
     syncFreshness: TenantSyncFreshness,
-  ) {
+    observation: SourceObservation | null,
+  ): Promise<PublicationOutcome> {
     try {
-      const previous = await this.prisma.tenantHealthSnapshot.findFirst({
-        where: { organizationId: tenant.organization.id, customerTenantId: tenant.id },
-        orderBy: { evaluatedAt: 'desc' },
-        select: { overallStatus: true, evaluatedAt: true, payload: true, healthModelVersion: true },
-      })
       const evaluatedAt = new Date(health.evaluatedAt)
       const currentSignature = healthHistorySignature({
         healthModelVersion: health.healthModelVersion,
@@ -969,27 +1274,53 @@ export class TenantsService {
         attention: health.attention,
         syncFreshness,
       })
-      const previousSignature = savedHealthHistorySignature(previous)
       // Keep evidence history without producing a row on every tenant-list
       // poll. A changed model version, a changed audit-window completeness or
       // a changed observed finding is a changed evaluation even when the
       // overall status and the per-service freshness are identical.
-      if (previous?.overallStatus === health.overallStatus &&
-        previousSignature !== null && previousSignature === currentSignature &&
-        evaluatedAt.getTime() - previous.evaluatedAt.getTime() < HEALTH_HISTORY_DEDUPE_WINDOW_MS) return
-      await this.prisma.tenantHealthSnapshot.create({
-        // Preserve the existing health fields for snapshot consumers; freshness
-        // is additive rather than wrapping the prior payload shape.
-        data: { organizationId: tenant.organization.id, customerTenantId: tenant.id, healthModelVersion: health.healthModelVersion, overallStatus: health.overallStatus, payload: { ...health, syncFreshness }, evaluatedAt },
-      })
+      //
+      // No tagged predecessor means WRITE, not suppress: an absent comparison
+      // is not evidence that the evaluation is unchanged.
+      const supersedes = (previous: PreviousHealthEvaluation) => {
+        if (previous === null) return true
+        const previousSignature = savedHealthHistorySignature(previous)
+        return !(previous.overallStatus === health.overallStatus &&
+          previousSignature !== null && previousSignature === currentSignature &&
+          evaluatedAt.getTime() - previous.evaluatedAt.getTime() < HEALTH_HISTORY_DEDUPE_WINDOW_MS)
+      }
+      const scope = { organizationId: tenant.organization.id, customerTenantId: tenant.id }
+      const outcome = await publishTenantHealthObservation(
+        this.healthPublicationStore(scope, {
+          healthModelVersion: health.healthModelVersion,
+          overallStatus: health.overallStatus,
+          // Preserve the existing health fields for snapshot consumers;
+          // freshness is additive rather than wrapping the prior payload shape.
+          payload: { ...health, syncFreshness } as unknown as Prisma.InputJsonValue,
+          evaluatedAt,
+        }),
+        scope,
+        observation,
+        supersedes,
+      )
+      if (outcome.action === 'deduplicated' || outcome.action === 'refused') return outcome
       this.logger.debug({
         event: 'tenant_health_evaluated',
         workspaceId: tenant.organization.id,
         customerTenantId: tenant.id,
         microsoftTenantId: tenant.microsoftTenantId,
         healthModelVersion: health.healthModelVersion,
-        previousStatus: previous?.overallStatus ?? null,
         newStatus: health.overallStatus,
+        // What the protocol actually did with this evaluation. A recorded
+        // outcome is history that can never become the current pointer, and
+        // its reason says why.
+        publication: outcome.action,
+        publicationCurrent: outcome.currency.current,
+        publicationReason: outcome.currency.current ? null : outcome.currency.reason,
+        foldedAppends: outcome.foldedAppends.toString(),
+        sourceRevision: outcome.currency.current ? outcome.currency.sourceRevision.toString() : null,
+        observationSequence: outcome.currency.current
+          ? outcome.currency.observationSequence.toString()
+          : null,
         triggeringEvidence: {
           connection: health.connection.status,
           data: health.data.status,
@@ -1006,8 +1337,13 @@ export class TenantsService {
         })),
         evaluatedAt: health.evaluatedAt,
       })
+      return outcome
     } catch (error) {
+      // FAIL CLOSED. A publication this process could not perform is not
+      // evidence that the calculated evaluation is current, so the caller
+      // serves it as unconfirmed rather than as the tenant's health.
       this.logger.warn(`Tenant health snapshot persistence failed for tenant ${tenant.id}: ${error instanceof Error ? error.message : 'unknown error'}`)
+      return UNAVAILABLE_PUBLICATION
     }
   }
 
@@ -1110,22 +1446,26 @@ export class TenantsService {
         await this.markInitialSyncDue(tenant.id, organizationIds[0])
         // RECONNECT-1 of 7 mapper calls. No audit read happens on this path, so the
         // mapper is told so explicitly: the evaluation reports an UNREAD window
-        // rather than inferring a complete one from an empty event list. Adding a
-        // second database read here is deliberately out of scope, and no provider,
-        // verification or reconnect semantics change.
-        return { tenant: this.mapTenant(tenant, null, new Date()), requiresConsent: false }
+        // rather than inferring a complete one from an empty event list. No
+        // provider, verification or reconnect semantics change.
+        //
+        // The tenant selected INSIDE the update above is deliberately not the
+        // object served: `markInitialSyncDue` wrote the USERS sync state after
+        // that select, so capturing afterwards would label pre-marking inputs
+        // with the post-marking version and serve them as current. The helper
+        // captures after this request's writes and re-reads the inputs.
+        return { tenant: await this.captureThenServe(
+          { organizationId: organizationIds[0], customerTenantId: tenant.id },
+          null, new Date()), requiresConsent: false }
       }
 
-      const tenant = await this.prisma.customerTenant.findUniqueOrThrow({
-        where: { id: existing.id },
-        select: this.tenantSelect(),
-      })
       // RECONNECT-2 of 7 mapper calls. No audit read happens on this path, so the
       // mapper is told so explicitly: the evaluation reports an UNREAD window
-      // rather than inferring a complete one from an empty event list. Adding a
-      // second database read here is deliberately out of scope, and no provider,
-      // verification or reconnect semantics change.
-      return { tenant: this.mapTenant(tenant, null, new Date()), requiresConsent: true }
+      // rather than inferring a complete one from an empty event list. No
+      // provider, verification or reconnect semantics change.
+      return { tenant: await this.captureThenServe(
+        { organizationId: organizationIds[0], customerTenantId: existing.id },
+        null, new Date()), requiresConsent: true }
     }
 
     if (input.connectionMode === 'CUSTOMER_MANAGED') {
@@ -1165,10 +1505,15 @@ export class TenantsService {
       await this.markInitialSyncDue(tenant.id, organizationIds[0])
       // RECONNECT-3 of 7 mapper calls. No audit read happens on this path, so the
       // mapper is told so explicitly: the evaluation reports an UNREAD window
-      // rather than inferring a complete one from an empty event list. Adding a
-      // second database read here is deliberately out of scope, and no provider,
-      // verification or reconnect semantics change.
-      return { tenant: this.mapTenant(tenant, null, new Date()), requiresConsent: false }
+      // rather than inferring a complete one from an empty event list. No
+      // provider, verification or reconnect semantics change.
+      //
+      // Same ordering defect as RECONNECT-1: the tenant selected inside the
+      // create above predates `markInitialSyncDue`, so it is not the object
+      // served.
+      return { tenant: await this.captureThenServe(
+        { organizationId: organizationIds[0], customerTenantId: tenant.id },
+        null, new Date()), requiresConsent: false }
     }
 
     const tenant = await this.prisma.customerTenant.create({
@@ -1185,10 +1530,17 @@ export class TenantsService {
 
     // RECONNECT-4 of 7 mapper calls. No audit read happens on this path, so the
     // mapper is told so explicitly: the evaluation reports an UNREAD window
-    // rather than inferring a complete one from an empty event list. Adding a
-    // second database read here is deliberately out of scope, and no provider,
-    // verification or reconnect semantics change.
-    return { tenant: this.mapTenant(tenant, null, new Date()), requiresConsent: true }
+    // rather than inferring a complete one from an empty event list. No
+    // provider, verification or reconnect semantics change.
+    //
+    // The previous comment here claimed that because the tenant is created by
+    // the statement above, nothing could have mutated it before the capture.
+    // That was WRONG: the create and the capture are two statements, so another
+    // writer can commit in between and the selected object would then be served
+    // as current at a version that already includes their change.
+    return { tenant: await this.captureThenServe(
+      { organizationId: organizationIds[0], customerTenantId: tenant.id },
+      null, new Date()), requiresConsent: true }
   }
 
   async removeTenantForIdentity(
