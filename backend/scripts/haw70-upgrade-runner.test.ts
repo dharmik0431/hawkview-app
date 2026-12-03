@@ -15,7 +15,7 @@ import {
 } from './haw70-upgrade-runner.js'
 import {
   HAW70_BOUNDARY_OBSERVER, HAW70_BOUNDARY_OBSERVER_REMOVAL, HAW70_PROVIDER_FIXTURE,
-  HAW70_PROVIDER_PRIVATE_OBJECTS, HAW70_PROVIDER_SENTINELS, HAW70_WITNESS_QUERIES,
+  HAW70_PROVIDER_ALLOWLIST, HAW70_PROVIDER_PRIVATE_OBJECTS, HAW70_PROVIDER_SENTINELS, HAW70_WITNESS_QUERIES,
 } from './haw70-upgrade-witness.js'
 import type {
   Haw70DeployOutcome, Haw70DeployRequest, Haw70QualifyRequest, Haw70Session,
@@ -391,6 +391,41 @@ const PROVIDER_TARGETS = RESTRICTIONS.flatMap(({ migration, targets }) =>
   targets.map(target => ({ ...target, migration })))
   .filter((target, index, all) => all.findIndex(other =>
     other.kind === target.kind && other.identity === target.identity) === index)
+/**
+ * THE PURE-HELPER ALLOWLIST GUARD, read the same way: each entry names a
+ * helper its transaction creates and the digest of its exact reviewed body.
+ * Those helpers keep the provider's default EXECUTE, so the fake carries that
+ * grant for them from the commit of the migration whose guard names them.
+ */
+/**
+ * THE STATEMENT-LEVEL SOURCE FUNCTIONS: every HAW-70 trigger function a
+ * statement on a source table fires once per statement, so with empty
+ * transition tables when it changes no row. The static test reads every
+ * committed version of each.
+ */
+const STATEMENT_SOURCE_FUNCTIONS: readonly string[] = [
+  'tenant_health_discard_on_organization_delete', 'tenant_health_invalidate_on_audit_change',
+  'tenant_health_invalidate_on_input_snapshot_change', 'tenant_health_invalidate_on_sync_state_change',
+  'tenant_health_invalidate_on_tenant_input_change', 'tenant_health_invalidate_on_tenant_update',
+  'tenant_health_tombstone_on_tenant_delete',
+]
+const ALLOWLIST_BEGIN = '-- haw70:provider-allowlist:begin\n'
+const ALLOWLIST_END = '-- haw70:provider-allowlist:end\n'
+/** The guard's code with its two entries removed, as reviewed. */
+const ALLOWLIST_GUARD_SHA256 = 'c9caee12c1d5a2b3a988b89d537ab2e31d7ff5a51b5c2e9ffe9ff8ebad25297b'
+const allowlistBlocks = (root: string): { migration: string; block: string
+  entries: { identity: string; digest: string }[] }[] =>
+  readdirSync(root).filter(name => /^[0-9]{14}_/.test(name)).sort().flatMap(migration => {
+    const text = readFileSync(join(root, migration, 'migration.sql'), 'utf8')
+    if (!text.includes(ALLOWLIST_BEGIN) && !text.includes(ALLOWLIST_END)) return []
+    const block = text.slice(text.indexOf(ALLOWLIST_BEGIN), text.indexOf(ALLOWLIST_END) + ALLOWLIST_END.length)
+    return [{ migration, block, entries: [...block
+      .matchAll(/^ {4}\['(public\.[^']+)', '([0-9a-f]{64})'\],?$/gm)]
+      .map(match => ({ identity: match[1], digest: match[2] })) }]
+  })
+const ALLOWLISTS = allowlistBlocks(join(stagedRoot, 'candidate', 'migrations'))
+const PROVIDER_ALLOWED = ALLOWLISTS.flatMap(({ migration, entries }) =>
+  entries.map(entry => ({ kind: 'function', identity: entry.identity, migration })))
 
 const PROVIDER_PRIVILEGES: Record<string, string[]> = {
   table: ['DELETE', 'INSERT', 'REFERENCES', 'SELECT', 'TRIGGER', 'TRUNCATE', 'UPDATE'],
@@ -411,10 +446,14 @@ const PROVIDER_BASELINE = [
   providerRow('table', 'public.directory_audit_logs', true),
   providerRow('table', 'public.tenant_entra_snapshots', true),
 ].sort((a, b) => a.identity < b.identity ? -1 : 1)
-/** After the candidate: main's objects unchanged, the private objects carrying nothing. */
+/**
+ * After the candidate: main's objects unchanged, the private objects carrying
+ * nothing, and the two allowlisted helpers exactly the default EXECUTE.
+ */
 const PROVIDER_CANDIDATE = [
   ...PROVIDER_BASELINE,
   ...PROVIDER_TARGETS.map(({ kind, identity }) => providerRow(kind, identity, false)),
+  ...PROVIDER_ALLOWED.map(({ kind, identity }) => providerRow(kind, identity, true)),
 ].sort((a, b) => a.identity < b.identity ? -1 : 1)
 const PROVIDER_DEFAULTS = Object.entries({ r: PROVIDER_PRIVILEGES.table, S: PROVIDER_PRIVILEGES.sequence,
   f: PROVIDER_PRIVILEGES.function }).flatMap(([object_type, privileges]) => privileges.map(privilege_type => ({
@@ -430,8 +469,9 @@ const PROVIDER_ROLE_PRESENT = { present: true, superuser: false, can_login: fals
  * its history: per pending migration, the start (the state a failure there
  * leaves), a step update, and the finish (the state it committed). At every
  * one, main's objects carry the default and every private object that exists
- * carries nothing. Each private object first exists at the finish of the
- * migration whose block first names it.
+ * carries nothing, except an allowlisted helper, which carries exactly the
+ * default EXECUTE. Each private object first exists at the finish of the
+ * migration whose block or allowlist guard first names it.
  */
 const BASELINE_NAMES = new Set(stageMigrations('baseline').map(row => row.migration_name))
 const ADDITIONS = stageMigrations('candidate').map(row => row.migration_name)
@@ -442,8 +482,10 @@ const providerBoundaryRows = (): Record<string, unknown>[] => {
   const event = (migration: string, operation: string, finished: boolean, upTo: number) => {
     ordinal += 1
     const existing = PROVIDER_TARGETS.filter(target => ADDITIONS.indexOf(target.migration) < upTo)
+    const allowed = PROVIDER_ALLOWED.filter(target => ADDITIONS.indexOf(target.migration) < upTo)
     for (const row of [...PROVIDER_BASELINE,
-      ...existing.map(({ kind, identity }) => providerRow(kind, identity, false))]) {
+      ...existing.map(({ kind, identity }) => providerRow(kind, identity, false)),
+      ...allowed.map(({ kind, identity }) => providerRow(kind, identity, true))]) {
       rows.push({ ordinal, migration_name: migration, operation, finished, rolled_back: false, ...row })
     }
   }
@@ -457,6 +499,7 @@ const providerBoundaryRows = (): Record<string, unknown>[] => {
 const PROVIDER_BOUNDARIES = providerBoundaryRows()
 const AUTHORITY_MIGRATION = '20261109150300_tenant_health_source_authority_table'
 const LEDGER_MIGRATION = '20261130190000_tenant_health_source_invalidation_log'
+const INPUT_WRITERS_MIGRATION = '20261130190200_tenant_health_remaining_input_writers'
 const isPrivateRow = (row: Record<string, unknown>): boolean =>
   /^public\.tenant_health_/.test(String(row.identity)) && row.identity !== 'public.tenant_health_snapshots'
 
@@ -970,9 +1013,12 @@ test('a correct fake progression crosses every stage in order with three deploym
   // way: strip what cannot be a statement before scanning.
   const withoutLiterals = (sql: string): string => sql.replace(/'[^']*'/g, "''")
   const destructive = /\bTRUNCATE\b|\bDROP\s+(TABLE|SCHEMA)\b|\bDISABLE\s+TRIGGER\b|\bALTER\s+TABLE\b|\bCREATE\s+(TABLE|INDEX|TRIGGER|FUNCTION|SEQUENCE)\b/i
-  // The boundary observer is the one exception, and an exact one: its
-  // statements create and drop ONLY its own schema and the one history
-  // trigger, and are pinned below to the frozen constants byte for byte.
+  // The boundary observer is the one exception, by name: its statements
+  // create and drop ONLY its own schema and the one history trigger. Below,
+  // what the driver sends is compared with the constants, AND the constants
+  // are pinned to reviewed literal digests, and the record body may use only
+  // an allowlisted vocabulary -- so the exemption cannot carry a changed or
+  // self-masking statement past this suite.
   const observerStatements = new Set(['observer:begin', 'observer:commit', 'observer:remove',
     ...HAW70_BOUNDARY_OBSERVER.map(statement => `observer:${statement.name}`)])
   for (const query of harness.queries) {
@@ -1043,6 +1089,22 @@ test('a correct fake progression crosses every stage in order with three deploym
   }
   assert.equal(harness.queries.find(query => query.name === 'observer:remove')?.sql,
     HAW70_BOUNDARY_OBSERVER_REMOVAL)
+  // PINNED AS REVIEWED LITERALS, not only against the constants the driver
+  // itself sends: a change to what the observer creates, records -- the
+  // catalog read it embeds included -- or removes fails here until reviewed.
+  const digest = (text: string) => createHash('sha256').update(text).digest('hex')
+  assert.deepEqual(Object.fromEntries(HAW70_BOUNDARY_OBSERVER.map(statement =>
+    [statement.name, digest(statement.sql)])), {
+    schema: '5e3e92a8503f9a3d3633ca86f5162b659646d1cd60b18aeafad66e49cb0bdf7e',
+    ordinal: '86f651fb0993b0d41d8df877db9210a8e5b4886091c8d0c20b14fd9f08dfd48e',
+    events: '839c1c99a11be9631cbc87e9136f8079b0ea1468c24a920e4663ac3acd9b1cf9',
+    acl: '8178c59221aeafd93dd5d13132813b94dafa90fb9a8514525ab135edab30408b',
+    record: 'b6e17bd6bad29b947c95646f8b02f592320c19491f2eb90ab144452056c1a202',
+    trigger: '510768ef3f3b400a9eb05bfbaafe2f0aa7df375d86940f37108d44184e535d55',
+  })
+  assert.equal(HAW70_BOUNDARY_OBSERVER_REMOVAL, 'DROP SCHEMA "haw70_boundary_observer" CASCADE')
+  assert.equal(digest(HAW70_BOUNDARY_OBSERVER_REMOVAL),
+    'bc3c06958275ca07e436e5c671a5546885848845c38a67f7e6f8f5a49cdcff31')
   assert.ok(order('commit') < order('observer:begin'))
   // Between installing it and removing it the driver reads nothing else: the
   // candidate deployment runs in its own process meanwhile.
@@ -1065,6 +1127,18 @@ test('a correct fake progression crosses every stage in order with three deploym
   // table alone. The begin/commit pair is exactly that.
   const recordBody = withoutLiterals(HAW70_BOUNDARY_OBSERVER.find(statement => statement.name === 'record')!.sql)
   assert.doesNotMatch(recordBody, /\bTRUNCATE\b|\bDELETE\b|\bUPDATE\s+"?[A-Za-z_]|\bDROP\b|\bALTER\b/i)
+  // ALLOWLISTED, not only denylisted: outside the catalog read it embeds,
+  // the record body uses exactly these words -- no EXECUTE, GRANT, REVOKE,
+  // PERFORM, SET or any other statement that could change what it measures.
+  const catalogRead = withoutLiterals(HAW70_WITNESS_QUERIES.providerAcl)
+  assert.ok(recordBody.includes(catalogRead))
+  assert.deepEqual([...new Set(recordBody.replace(catalogRead, '').match(/\b[A-Za-z_]+\b/g))].sort(), [
+    'AS', 'BEGIN', 'CREATE', 'DECLARE', 'END', 'FROM', 'FUNCTION', 'INSERT', 'INTO', 'IS', 'LANGUAGE',
+    'NEW', 'NOT', 'NULL', 'RETURN', 'RETURNS', 'SELECT', 'TG_OP', 'VALUES', 'acl', 'bigint', 'events',
+    'finished', 'finished_at', 'identity', 'migration_name', 'nextval', 'object_kind', 'observed',
+    'observed_ordinal', 'observer', 'operation', 'ordinal', 'owner', 'pg_catalog', 'plpgsql',
+    'provider_column_grants', 'provider_effective', 'provider_grants', 'record', 'rolled_back',
+    'rolled_back_at', 'trigger'])
   assert.deepEqual([...recordBody.matchAll(/\bINSERT\s+INTO\s+("[^"]+"\."[^"]+")/gi)].map(match => match[1]),
     ['"haw70_boundary_observer"."events"', '"haw70_boundary_observer"."acl"'])
   assert.match(HAW70_BOUNDARY_OBSERVER.find(statement => statement.name === 'trigger')!.sql,
@@ -1331,6 +1405,26 @@ test('each independently authored defect fails at its own check and stops the ru
     ['private view access not observed', { providerAcl: ctx => ctx.call === 1 ? ctx.base
       : ctx.base.map(row => row.identity === 'public.tenant_health_source_authority_state'
         ? { ...row, provider_effective: null } : row) }, 'provider private access'],
+    // THE ALLOWLIST is exactly the default EXECUTE on the two pure helpers:
+    // no grant option, no second grantor, still executable, and no other
+    // function -- a mutating one above all -- shares it.
+    ['an allowlisted helper carrying a grant option', { providerAcl: ctx => ctx.call === 1 ? ctx.base
+      : ctx.base.map(row => row.identity === 'public.tenant_health_input_columns(regclass)'
+        ? { ...row, provider_grants: 'EXECUTE*/hawkview_ci' } : row) }, 'provider private allowlist grant'],
+    ['an allowlisted helper also granted by another grantor', { providerAcl: ctx => ctx.call === 1
+      ? ctx.base : ctx.base.map(row => row.identity === 'public.tenant_health_input_projection(jsonb, text[])'
+        ? { ...row, provider_grants: 'EXECUTE/hawkview_ci,EXECUTE/other_grantor' } : row) },
+    'provider private allowlist grant'],
+    ['an allowlisted helper restricted after all', { providerAcl: ctx => ctx.call === 1 ? ctx.base
+      : ctx.base.map(row => row.identity === 'public.tenant_health_input_columns(regclass)'
+        ? { ...row, provider_grants: '', provider_effective: false } : row) }, 'provider private allowlist grant'],
+    ['an allowlisted helper the provider cannot execute', { providerAcl: ctx => ctx.call === 1 ? ctx.base
+      : ctx.base.map(row => row.identity === 'public.tenant_health_input_projection(jsonb, text[])'
+        ? { ...row, provider_effective: false } : row) }, 'provider private allowlist access'],
+    ['a mutating helper carrying the provider default', { providerAcl: ctx => ctx.call === 1 ? ctx.base
+      : ctx.base.map(row => row.identity === 'public.tenant_health_invalidate_on_tenant_update()'
+        ? { ...row, provider_grants: 'EXECUTE/hawkview_ci', provider_effective: true } : row) },
+    'provider private grant'],
     ['private object absent', { providerAcl: ctx => ctx.call === 1 ? ctx.base
       : ctx.base.filter(row => row.identity !== 'public.tenant_health_input_projection(jsonb, text[])') },
     'provider private object presence'],
@@ -1385,6 +1479,24 @@ test('each independently authored defect fails at its own check and stops the ru
     ['the state an aborted final migration leaves is reachable', { providerBoundaries: ctx => ctx.base.map(row =>
       isPrivateRow(row) && row.migration_name === ADDITIONS[ADDITIONS.length - 1] && row.operation === 'INSERT'
         ? { ...row, provider_effective: true } : row) }, 'provider boundary access'],
+    ['an allowlisted helper with a grant option at its own commit', { providerBoundaries: ctx => ctx.base.map(row =>
+      row.migration_name === INPUT_WRITERS_MIGRATION && row.finished === true
+        && row.identity === 'public.tenant_health_input_projection(jsonb, text[])'
+        ? { ...row, provider_grants: 'EXECUTE*/hawkview_ci' } : row) }, 'provider boundary allowlist grant'],
+    // The 4305677 defect, at one boundary: the helper lost its default.
+    ['an allowlisted helper restricted at a later commit', { providerBoundaries: ctx => ctx.base.map(row =>
+      row.migration_name === ADDITIONS[ADDITIONS.length - 1] && row.finished === true
+        && row.identity === 'public.tenant_health_input_columns(regclass)'
+        ? { ...row, provider_grants: '', provider_effective: false } : row) }, 'provider boundary allowlist grant'],
+    ['an allowlisted helper the provider cannot execute at its own commit', { providerBoundaries: ctx =>
+      ctx.base.map(row => row.migration_name === INPUT_WRITERS_MIGRATION && row.finished === true
+        && row.identity === 'public.tenant_health_input_columns(regclass)'
+        ? { ...row, provider_effective: false } : row) }, 'provider boundary allowlist access'],
+    ['the allowlist migration leaves a mutating helper executable', { providerBoundaries: ctx => ctx.base.map(row =>
+      row.migration_name === INPUT_WRITERS_MIGRATION && row.finished === true
+        && row.identity === 'public.tenant_health_invalidate_on_tenant_input_change()'
+        ? { ...row, provider_grants: 'EXECUTE/hawkview_ci', provider_effective: true } : row) },
+    'provider boundary grant'],
     ['a column grant at one boundary', { providerBoundaries: ctx => ctx.base.map(row =>
       row.migration_name === LEDGER_MIGRATION && row.finished === true
         && row.identity === 'public.tenant_health_source_invalidations'
@@ -1799,26 +1911,60 @@ test('every HAW-70 transaction that creates a private object restricts exactly w
     .filter(Boolean).map(argument => named ? argument.split(/\s+/).slice(1).join(' ') : argument.split(/\s+/).join(' '))
     .join(', ')
   interface Event { readonly at: number; readonly op: 'create' | 'replace' | 'drop'; readonly key: string }
-  const events = (sql: string): Event[] => {
-    const found: Event[] = []
-    for (const match of sql.matchAll(new RegExp(String.raw`^[ \t]*DROP\s+(${kinds})\s+(?:IF\s+EXISTS\s+)?(${name})\s*(\([^)]*\))?`, 'gim'))) {
-      const kind = kindOf(match[1])
-      found.push({ at: match.index, op: 'drop',
-        key: `${kind}:${qualified(match[2])}${kind === 'function' ? `(${signature(match[3] ?? '()', false)})` : ''}` })
+  // A COMMENT OR A QUOTED LITERAL CREATES NOTHING: both are blanked first,
+  // keeping every offset and line break, so a statement is found wherever it
+  // starts -- at a line start or after another statement's `;` on the same
+  // line -- and a word inside a literal or a comment is not. A dollar-quoted
+  // body is NOT blanked: a CREATE a DO block runs as static SQL is read like
+  // any other, and one it builds as an EXECUTE string stays unread, as below.
+  const blank = (text: string) => text.replace(/[^\n]/g, ' ')
+  const masked = (sql: string) => sql.replace(/--[^\n]*|\/\*[\s\S]*?\*\/|'(?:[^']|'')*'/g, blank)
+  const start = String.raw`(?:^|;)[ \t]*`
+  // A column name as PostgreSQL reads it: folded unless quoted, digits and
+  // `$` allowed after the first character.
+  const column = String.raw`("?)([A-Za-z_][\w$]*)\1`
+  const columnName = (quote: string, raw: string) => quote === '"' ? raw : raw.toLowerCase()
+  const identityColumn = String.raw`\s+(?:(?:small|big)?serial\b|[^,;]*?\bGENERATED\s+(?:ALWAYS|BY\s+DEFAULT)\s+AS\s+IDENTITY)`
+  // The text inside the parenthesis that opens at `open`, nesting included,
+  // so a one-line table and a column default with its own parentheses are
+  // both read to their real end.
+  const inner = (text: string, open: number): string => {
+    let depth = 0
+    for (let index = open; index < text.length; index += 1) {
+      if (text[index] === '(') depth += 1
+      else if (text[index] === ')' && (depth -= 1) === 0) return text.slice(open + 1, index)
     }
-    for (const match of sql.matchAll(new RegExp(String.raw`^[ \t]*CREATE\s+(OR\s+REPLACE\s+)?(?:(?:UNLOGGED|TEMP|TEMPORARY)\s+)?(${kinds})\s+(?:IF\s+NOT\s+EXISTS\s+)?(${name})\s*(\([^)]*\))?`, 'gim'))) {
+    return text.slice(open + 1)
+  }
+  const withoutCommentsOrLiterals = masked
+  const events = (raw: string): Event[] => {
+    const sql = masked(raw)
+    const found: Event[] = []
+    for (const match of sql.matchAll(new RegExp(String.raw`${start}(DROP\s+(${kinds})\s+(?:IF\s+EXISTS\s+)?(${name})\s*(\([^)]*\))?)`, 'gim'))) {
       const kind = kindOf(match[2])
-      const identity = qualified(match[3])
-      found.push({ at: match.index, op: match[1] === undefined ? 'create' : 'replace',
-        key: `${kind}:${identity}${kind === 'function' ? `(${signature(match[4] ?? '()', true)})` : ''}` })
+      found.push({ at: match.index + match[0].length - match[1].length, op: 'drop',
+        key: `${kind}:${qualified(match[3])}${kind === 'function' ? `(${signature(match[4] ?? '()', false)})` : ''}` })
+    }
+    for (const match of sql.matchAll(new RegExp(String.raw`${start}(CREATE\s+(OR\s+REPLACE\s+)?(?:(?:UNLOGGED|TEMP|TEMPORARY)\s+)?(${kinds})\s+(?:IF\s+NOT\s+EXISTS\s+)?(${name})\s*(\([^)]*\))?)`, 'gim'))) {
+      const kind = kindOf(match[3])
+      const identity = qualified(match[4])
+      const at = match.index + match[0].length - match[1].length
+      found.push({ at, op: match[2] === undefined ? 'create' : 'replace',
+        key: `${kind}:${identity}${kind === 'function' ? `(${signature(match[5] ?? '()', true)})` : ''}` })
       if (kind !== 'table') continue
-      const body = sql.slice(match.index, sql.indexOf('\n);', match.index))
-      for (const column of body.matchAll(/^\s+"?([a-z_]+)"?\s+(?:(?:small|big)?serial\b|[^,\n]*\bGENERATED\s+(?:ALWAYS|BY\s+DEFAULT)\s+AS\s+IDENTITY)/gim)) {
-        found.push({ at: match.index, op: 'create', key: `sequence:${identity}_${column[1]}_seq` })
+      const open = at + match[1].length - (match[5]?.length ?? 0)
+      if (sql[open] !== '(') continue
+      for (const definition of inner(sql, open).matchAll(new RegExp(String.raw`(?:^|,)\s*${column}${identityColumn}`, 'gi'))) {
+        found.push({ at, op: 'create', key: `sequence:${identity}_${columnName(definition[1], definition[2])}_seq` })
       }
     }
-    for (const match of sql.matchAll(new RegExp(String.raw`ALTER\s+TABLE\s+(?:ONLY\s+)?(${name})[^;]*?\bADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?"?([a-z_]+)"?\s+(?:(?:small|big)?serial\b|[^,;]*\bGENERATED\s+(?:ALWAYS|BY\s+DEFAULT)\s+AS\s+IDENTITY)`, 'gi'))) {
-      found.push({ at: match.index, op: 'create', key: `sequence:${qualified(match[1])}_${match[2]}_seq` })
+    // EVERY clause of an ALTER TABLE, not only its first: an added serial or
+    // identity column, and an existing column turned into an identity.
+    for (const match of sql.matchAll(new RegExp(String.raw`\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(${name})([^;]*)`, 'gi'))) {
+      for (const clause of match[2].matchAll(new RegExp(String.raw`\bADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?${column}${identityColumn}|\bALTER\s+(?:COLUMN\s+)?("?)([A-Za-z_][\w$]*)\3\s+ADD\s+GENERATED\s+(?:ALWAYS|BY\s+DEFAULT)\s+AS\s+IDENTITY`, 'gi'))) {
+        const [quote, raw] = clause[2] !== undefined ? [clause[1], clause[2]] : [clause[3], clause[4]]
+        found.push({ at: match.index, op: 'create', key: `sequence:${qualified(match[1])}_${columnName(quote, raw)}_seq` })
+      }
     }
     return found.sort((a, b) => a.at - b.at)
   }
@@ -1830,6 +1976,19 @@ test('every HAW-70 transaction that creates a private object restricts exactly w
     'create table:public.tenant_health_y', 'create sequence:public.tenant_health_y_id_seq',
     'create sequence:public.tenant_health_y_n_seq', 'create sequence:public.tenant_health_y_z_seq',
     'drop function:public.tenant_health_x(uuid, bigint)', 'create materialized view:public.tenant_health_m',
+  ])
+  // The shapes an earlier, line-anchored reader missed: a statement after
+  // another on one line, an identity added to an existing column, several
+  // ADD clauses in one ALTER, digits and quoted case in a column name, a
+  // one-line table whose column types carry their own parentheses. And the
+  // other direction: a CREATE inside a comment or a string literal is none.
+  assert.deepEqual(events(`SET LOCAL statement_timeout = '15s'; CREATE FUNCTION public.haw70_leak() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;\nALTER TABLE public.tenant_health_r ALTER COLUMN leak ADD GENERATED ALWAYS AS IDENTITY;\nALTER TABLE public.tenant_health_r ADD COLUMN leak2 bigserial, ADD COLUMN "Leak3" smallserial;\nCREATE TABLE tenant_health_one (id2 serial, v numeric(10,2) DEFAULT 0, w bigint GENERATED BY DEFAULT AS IDENTITY (START WITH 5));\n-- CREATE TABLE tenant_health_commented (id serial);\nSELECT 'x; CREATE TABLE tenant_health_quoted (id serial)';\nCREATE TABLE tenant_health_d (\n  id uuid DEFAULT gen_random_uuid(),\n  c3 bigserial\n);\n`)
+    .map(event => `${event.op} ${event.key}`), [
+    'create function:public.haw70_leak()', 'create sequence:public.tenant_health_r_leak_seq',
+    'create sequence:public.tenant_health_r_leak2_seq', 'create sequence:public.tenant_health_r_Leak3_seq',
+    'create table:public.tenant_health_one', 'create sequence:public.tenant_health_one_id2_seq',
+    'create sequence:public.tenant_health_one_w_seq', 'create table:public.tenant_health_d',
+    'create sequence:public.tenant_health_d_c3_seq',
   ])
   const existing = new Set<string>()
   const createdBy = new Map<string, { key: string; at: number }[]>()
@@ -1861,18 +2020,33 @@ test('every HAW-70 transaction that creates a private object restricts exactly w
     }
     restricting.push(migration)
     assert.ok(restriction !== undefined, `${migration} creates ${objects.map(o => o.key).join(', ')}`)
+    // THE ALLOWLIST GUARD, where there is one, names exactly the allowlisted
+    // helpers this transaction creates and sits directly before the block.
+    const allowlist = ALLOWLISTS.find(entry => entry.migration === migration)
+    const allowed = objects.filter(object => object.key.startsWith('function:')
+      && HAW70_PROVIDER_ALLOWLIST.includes(object.key.slice('function:'.length)))
+    if (allowed.length === 0) {
+      assert.equal(allowlist, undefined, `${migration} creates no allowlisted helper`)
+    } else {
+      assert.ok(allowlist !== undefined, `${migration} creates ${allowed.map(o => o.key).join(', ')}`)
+      assert.deepEqual(allowlist.entries.map(entry => `function:${entry.identity}`).sort(),
+        allowed.map(object => object.key).sort(), migration)
+    }
     // ONE transaction, and the block is the last thing in it before COMMIT.
     assert.equal(sql.match(/^BEGIN;$/gm)?.length, 1, `${migration}: one BEGIN`)
     assert.equal(sql.match(/^COMMIT;$/gm)?.length, 1, `${migration}: one COMMIT`)
-    assert.ok(sql.endsWith(`${restriction.block}COMMIT;\n`), `${migration}: block, then COMMIT, then nothing`)
+    assert.ok(sql.endsWith(`${allowlist?.block ?? ''}${restriction.block}COMMIT;\n`),
+      `${migration}: guard, block, then COMMIT, then nothing`)
     const begin = /^BEGIN;$/m.exec(sql)!.index
     const block = sql.indexOf(RESTRICTION_BEGIN)
     for (const object of objects) {
       assert.ok(begin < object.at && object.at < block, `${migration}: ${object.key} in the same transaction`)
     }
-    // EXACTLY what it creates: nothing missing and nothing borrowed.
+    // EXACTLY what it creates, less the allowlist: nothing missing and
+    // nothing borrowed.
     assert.deepEqual(restriction.targets.map(target => `${target.kind}:${target.identity}`).sort(),
-      [...new Set(objects.map(object => object.key))].sort(), migration)
+      [...new Set(objects.filter(object => !allowed.includes(object)).map(object => object.key))].sort(),
+      migration)
   }
   assert.deepEqual(RESTRICTIONS.map(entry => entry.migration), restricting)
   assert.equal(restricting.length, 13)
@@ -1887,10 +2061,173 @@ test('every HAW-70 transaction that creates a private object restricts exactly w
   // A PL/pgSQL IF condition ends at its first top-level THEN, so a CASE in
   // one must be parenthesised; a bare one does not compile. No block has one.
   assert.doesNotMatch(skeletons[0], /^\s*(?:ELS)?IF\s+CASE\b/im)
-  // The witness's independent list agrees with the blocks, creator included.
+  // The witness's independent list agrees with the blocks and the guard,
+  // creator included.
   const key = (entry: { kind: string; identity: string; migration: string }) =>
     `${entry.migration}|${entry.kind}:${entry.identity}`
-  assert.deepEqual(PROVIDER_TARGETS.map(key).sort(), HAW70_PROVIDER_PRIVATE_OBJECTS.map(key).sort())
+  assert.deepEqual([...PROVIDER_TARGETS, ...PROVIDER_ALLOWED].map(key).sort(),
+    HAW70_PROVIDER_PRIVATE_OBJECTS.map(key).sort())
+  // THE ALLOWLIST ITSELF, written out: one guard, in the migration that
+  // creates both helpers, and these two pure helpers only -- the witness's
+  // list, the guard's list and this literal agree.
+  assert.deepEqual(ALLOWLISTS.map(entry => entry.migration), [INPUT_WRITERS_MIGRATION])
+  assert.deepEqual([...HAW70_PROVIDER_ALLOWLIST].sort(), ['public.tenant_health_input_columns(regclass)',
+    'public.tenant_health_input_projection(jsonb, text[])'])
+  assert.deepEqual(PROVIDER_ALLOWED.map(entry => entry.identity).sort(), [...HAW70_PROVIDER_ALLOWLIST].sort())
+  // Each digest is the body as committed -- the text between its dollar
+  // quotes, which is what the guard hashes in the catalog -- and the source
+  // declares what the guard re-checks there: non-volatile, no SECURITY
+  // DEFINER, pinned to pg_catalog, sql or plpgsql.
+  const writers = readFileSync(join(root, INPUT_WRITERS_MIGRATION, 'migration.sql'), 'utf8')
+  for (const entry of ALLOWLISTS[0].entries) {
+    const bare = entry.identity.replace(/^public\./, '').replace(/\(.*$/, '')
+    const definition = new RegExp(String.raw`^CREATE FUNCTION public\.${bare}\(([^)]*)\)\n([\s\S]*?)\nAS \$\$([\s\S]*?)\$\$;$`, 'm')
+      .exec(writers)
+    assert.ok(definition !== null, entry.identity)
+    assert.equal(createHash('sha256').update(definition[3]).digest('hex'), entry.digest, entry.identity)
+    assert.match(definition[2], /^LANGUAGE (?:sql|plpgsql)$/m, entry.identity)
+    assert.match(definition[2], /^(?:STABLE|IMMUTABLE)$/m, entry.identity)
+    assert.match(definition[2], /^SET search_path = pg_catalog$/m, entry.identity)
+    assert.deepEqual(definition[2].match(/^SET\b.*$/gm), ['SET search_path = pg_catalog'], entry.identity)
+    assert.doesNotMatch(definition[2], /SECURITY\s+DEFINER|\bSETOF\b|\bRETURNS\s+TABLE\b/i, entry.identity)
+    // And the body reads no relation: its only FROM items are two built-in
+    // set-returning functions, and it issues no other kind of statement.
+    const body = definition[3].replace(/'(?:[^']|'')*'/g, "''")
+    assert.deepEqual([...body.matchAll(/\bFROM\s+([\w.]+)/gi)].map(match => match[1])
+      .filter(item => item !== 'unnest' && item !== 'jsonb_each'), [], entry.identity)
+    assert.doesNotMatch(body,
+      /\b(?:INSERT|UPDATE|DELETE|MERGE|EXECUTE|PERFORM|CALL|COPY|JOIN|TABLE|LOCK|NOTIFY)\b/i, entry.identity)
+  }
+  // NOTHING LATER CHANGES EITHER HELPER, so the reviewed body and the
+  // default the guard checked are what any later boundary holds. No other
+  // migration names either helper at all -- read as raw bytes, so DDL built
+  // in a string or an EXECUTE is not missed -- and in the creating one, apart
+  // from the two definitions, the only statements that alter, grant, revoke,
+  // comment on or drop one revoke PUBLIC's default. That one is read with its
+  // literals kept for the same reason.
+  const helperNames = HAW70_PROVIDER_ALLOWLIST.map(identity =>
+    identity.replace(/^public\./, '').replace(/\(.*$/, ''))
+  assert.deepEqual(helperNames, ['tenant_health_input_columns', 'tenant_health_input_projection'])
+  for (const migration of readdirSync(root).filter(entry => /^[0-9]{14}_/.test(entry)).sort()) {
+    const raw = readFileSync(join(root, migration, 'migration.sql'), 'utf8')
+    const touched = events(withoutCommentsOrLiterals(raw)).filter(event => event.key.startsWith('function:')
+      && HAW70_PROVIDER_ALLOWLIST.includes(event.key.slice('function:'.length)))
+    assert.deepEqual(touched.map(event => event.op), migration === INPUT_WRITERS_MIGRATION
+      ? ['create', 'create'] : [], migration)
+    if (migration !== INPUT_WRITERS_MIGRATION) {
+      for (const helper of helperNames) assert.ok(!raw.includes(helper), `${migration} names ${helper}`)
+      continue
+    }
+    const statements = helperNames.flatMap(helper => [...raw.replace(/--[^\n]*/g, '')
+      .matchAll(new RegExp(String.raw`\b(?:ALTER|GRANT|REVOKE|COMMENT|DROP)\b[^;]*\b${helper}\b[^;]*`, 'gi'))]
+      .map(statement => statement[0].replace(/\s+/g, ' ')))
+    assert.deepEqual(statements, [
+      'REVOKE ALL ON FUNCTION public.tenant_health_input_columns(regclass) FROM PUBLIC',
+      'REVOKE ALL ON FUNCTION public.tenant_health_input_projection(jsonb, text[]) FROM PUBLIC',
+    ], migration)
+  }
+  // NO INSTALLED VERSION PLANS PRIVATE STATE FOR AN EMPTY STATEMENT. A
+  // deployment stopped between two commits runs whichever version of each
+  // statement-level source function the last one installed, so every version
+  // is read as committed. Each private name it holds -- the two allowlisted
+  // helpers aside -- must come after a return on an empty transition table
+  // or an empty collected scope, in its own TG_OP branch, or sit inside a
+  // loop whose query reads only transition tables, which an empty statement
+  // never enters. PL/pgSQL plans a statement when it first runs it, so such a
+  // name is never planned. A loop query may also read `public.organizations`,
+  // the parent-survival read below, which is no private name. The database
+  // suite replays every version.
+  // The list is the inventory's own: every statement-level writer on a
+  // source relation, the protocol's own tables aside.
+  assert.deepEqual([...new Set(WRITER_TRIGGERS.filter(trigger => trigger.mode === 'STATEMENT'
+    && !trigger.relname.startsWith('tenant_health_')).map(trigger => trigger.function_name))].sort(),
+  [...STATEMENT_SOURCE_FUNCTIONS].sort())
+  const statementVersions: string[] = []
+  // EVERY DELETE PATH, IN EVERY VERSION, LEAVES OUT A SCOPE WHOSE
+  // ORGANIZATION THE STATEMENT DELETED, before any protocol access. Within
+  // the path, each read of the transition table is either its one bare
+  // emptiness check -- first, so a zero-row DELETE reads no organization --
+  // or a read aliased `deleted` and filtered by this exact predicate. And the
+  // version runs with row_security off, so a role row level security would
+  // filter is refused at that read instead of seeing no organization and
+  // skipping its scope.
+  const PARENT_SURVIVES = 'EXISTS (SELECT 1 FROM public.organizations AS parent WHERE parent.id = deleted.organization_id)'
+  const parentFiltered: string[] = []
+  for (const migration of readdirSync(root).filter(entry => /^[0-9]{14}_/.test(entry)).sort()) {
+    const sql = readFileSync(join(root, migration, 'migration.sql'), 'utf8')
+    for (const version of sql.matchAll(
+      /^CREATE (?:OR REPLACE )?FUNCTION public\.(tenant_health_\w+)\(\)\nRETURNS trigger\n[\s\S]*?\nAS \$\$([\s\S]*?)\n\$\$;$/gm)) {
+      if (!STATEMENT_SOURCE_FUNCTIONS.includes(version[1])) continue
+      statementVersions.push(`${migration.slice(0, 14)} ${version[1]}`)
+      const code = version[2].replace(/--[^\n]*/g, '')
+      const deleteBranch = code.search(/\bELSIF TG_OP = 'DELETE' THEN\b/)
+      const deletePath = deleteBranch >= 0
+        ? code.slice(deleteBranch, deleteBranch + 1 + code.slice(deleteBranch + 1).search(/\b(?:ELS)?IF TG_OP = '\w+' THEN\b|$/))
+        : version[1] === 'tenant_health_tombstone_on_tenant_delete' ? code : ''
+      if (deletePath !== '') {
+        const label = `${migration}: ${version[1]}`
+        parentFiltered.push(`${migration.slice(0, 14)} ${version[1]}`)
+        assert.match(version[0].slice(0, version[0].indexOf('\nAS $$')), /\nSET row_security = off(?:\n|$)/, label)
+        const reads = [...deletePath.matchAll(/\bFROM (\w+_rows)\b/g)]
+        const tables = new Set(reads.map(read => read[1]))
+        assert.equal(tables.size, 1, `${label}: one transition table`)
+        const [table] = tables
+        const bare = [...deletePath.matchAll(new RegExp(String.raw`\bIF NOT EXISTS \(SELECT 1 FROM ${table}(?:\s+WHERE resource_type IN \('AUTH_REGISTRATIONS', 'RISKY_USERS'\))?\) THEN\s+RETURN NULL;\s+END IF;`, 'g'))]
+        const aliased = [...deletePath.matchAll(new RegExp(String.raw`\bFROM ${table} AS deleted\b`, 'g'))]
+        const filters = deletePath.split(PARENT_SURVIVES).length - 1
+        assert.equal(bare.length, 1, `${label}: one bare emptiness check`)
+        assert.equal(reads.length, bare.length + aliased.length, `${label}: every other read is aliased`)
+        assert.ok(aliased.length > 0 && filters === aliased.length, `${label}: each aliased read is filtered`)
+        assert.ok(bare[0].index < deletePath.indexOf(PARENT_SURVIVES), `${label}: emptiness first`)
+        const firstPrivate = deletePath.search(/public\.tenant_health_(?!input_columns\(|input_projection\()\w+/)
+        assert.ok(firstPrivate < 0 || deletePath.indexOf(PARENT_SURVIVES) < firstPrivate,
+          `${label}: the parent read comes before any protocol name`)
+      }
+      for (const name of code.matchAll(/public\.tenant_health_(?!input_columns\(|input_projection\()\w+/g)) {
+        const before = code.slice(0, name.index)
+        const branch = before.slice(Math.max(0,
+          ...[...before.matchAll(/\b(?:ELS)?IF TG_OP = '\w+' THEN\b/g)].map(match => match.index)))
+        const returned = /\bIF NOT EXISTS \(SELECT 1 FROM \w+_rows(?:\s+WHERE resource_type IN \('AUTH_REGISTRATIONS', 'RISKY_USERS'\))?\) THEN\s+RETURN NULL;\s+END IF;/.test(branch)
+          || /\bIF changed_orgs IS NULL OR cardinality\(changed_orgs\) = 0 THEN RETURN NULL; END IF;/.test(branch)
+        const loopAt = Math.max(-1, ...[...before.matchAll(/\bFOR \w+ IN\b/g)].map(match => match.index))
+        const loop = loopAt < 0 ? '' : before.slice(loopAt)
+        const looped = loop !== '' && /\bLOOP\b/.test(loop) && !/\bEND LOOP;/.test(loop)
+          && [...loop.slice(0, loop.search(/\bLOOP\b/)).matchAll(/\bFROM\s+([\w.]+)/g)]
+            .every(match => /^\w+_rows$/.test(match[1]) || match[1] === 'public.organizations')
+        assert.ok(returned || looped, `${migration}: ${version[1]} plans ${name[0]} for an empty statement`)
+      }
+    }
+  }
+  assert.deepEqual(statementVersions, [
+    '20261113021500 tenant_health_tombstone_on_tenant_delete',
+    '20261113031300 tenant_health_invalidate_on_audit_change',
+    '20261114191500 tenant_health_invalidate_on_sync_state_change',
+    '20261116024500 tenant_health_invalidate_on_input_snapshot_change',
+    '20261130190000 tenant_health_discard_on_organization_delete',
+    '20261130190100 tenant_health_tombstone_on_tenant_delete',
+    '20261130190200 tenant_health_invalidate_on_tenant_input_change',
+    '20261130190200 tenant_health_invalidate_on_tenant_update',
+    '20261130190300 tenant_health_invalidate_on_audit_change',
+    '20261130190300 tenant_health_invalidate_on_sync_state_change',
+    '20261130190300 tenant_health_invalidate_on_input_snapshot_change',
+    '20261203120000 tenant_health_tombstone_on_tenant_delete',
+  ])
+  assert.deepEqual(parentFiltered, [
+    '20261113021500 tenant_health_tombstone_on_tenant_delete',
+    '20261113031300 tenant_health_invalidate_on_audit_change',
+    '20261114191500 tenant_health_invalidate_on_sync_state_change',
+    '20261116024500 tenant_health_invalidate_on_input_snapshot_change',
+    '20261130190100 tenant_health_tombstone_on_tenant_delete',
+    '20261130190200 tenant_health_invalidate_on_tenant_input_change',
+    '20261130190300 tenant_health_invalidate_on_audit_change',
+    '20261130190300 tenant_health_invalidate_on_sync_state_change',
+    '20261130190300 tenant_health_invalidate_on_input_snapshot_change',
+    '20261203120000 tenant_health_tombstone_on_tenant_delete',
+  ])
+  // The guard is ONE design too: its code, entries aside, is pinned here as
+  // reviewed, so a weakened property check cannot pass unnoticed.
+  assert.equal(createHash('sha256').update(ALLOWLISTS[0].block
+    .replace(/^ {4}\['public\.[^']+', '[0-9a-f]{64}'\],?\n/gm, '')).digest('hex'), ALLOWLIST_GUARD_SHA256)
   // AND NOTHING ELSE GRANTS THE PROVIDER: no migration, main's interleaved
   // ones included, names the role outside a block or GRANTS through a default
   // privilege -- main's lockdown only REVOKEs defaults from anon/authenticated

@@ -247,9 +247,24 @@ BEGIN
       INTO changed_orgs, changed_tenants
       FROM (SELECT DISTINCT organization_id, customer_tenant_id FROM audit_new_rows) AS changed;
   ELSIF TG_OP = 'DELETE' THEN
+    IF NOT EXISTS (SELECT 1 FROM audit_old_rows) THEN
+      RETURN NULL;
+    END IF;
+    -- ONLY SCOPES WHOSE ORGANIZATION SURVIVES THIS STATEMENT. A row deleted by
+    -- its organization's own cascade leaves nothing here to invalidate: the
+    -- authority's validated foreign key to `organizations` removes the scope's
+    -- authority in the same statement, and the organization discard its pending
+    -- appends. So such a scope is left out before any protocol object is named,
+    -- and a statement that deleted only such rows returns without planning
+    -- protocol access. The read is schema-qualified, and with row_security off
+    -- it refuses a role that row level security would filter rather than
+    -- seeing no organization; a role that may not read `organizations` is
+    -- refused outright.
     SELECT array_agg(changed.organization_id), array_agg(changed.customer_tenant_id)
       INTO changed_orgs, changed_tenants
-      FROM (SELECT DISTINCT organization_id, customer_tenant_id FROM audit_old_rows) AS changed;
+      FROM (SELECT DISTINCT deleted.organization_id, deleted.customer_tenant_id
+              FROM audit_old_rows AS deleted
+             WHERE EXISTS (SELECT 1 FROM public.organizations AS parent WHERE parent.id = deleted.organization_id)) AS changed;
   ELSIF TG_OP = 'UPDATE' THEN
     -- A scope-changing correction must invalidate both source and destination.
     -- No-op updates conservatively invalidate; they cannot retain stale health.
@@ -288,9 +303,24 @@ BEGIN
       INTO changed_orgs, changed_tenants
       FROM (SELECT DISTINCT organization_id, customer_tenant_id FROM sync_state_new_rows) AS changed;
   ELSIF TG_OP = 'DELETE' THEN
+    IF NOT EXISTS (SELECT 1 FROM sync_state_old_rows) THEN
+      RETURN NULL;
+    END IF;
+    -- ONLY SCOPES WHOSE ORGANIZATION SURVIVES THIS STATEMENT. A row deleted by
+    -- its organization's own cascade leaves nothing here to invalidate: the
+    -- authority's validated foreign key to `organizations` removes the scope's
+    -- authority in the same statement, and the organization discard its pending
+    -- appends. So such a scope is left out before any protocol object is named,
+    -- and a statement that deleted only such rows returns without planning
+    -- protocol access. The read is schema-qualified, and with row_security off
+    -- it refuses a role that row level security would filter rather than
+    -- seeing no organization; a role that may not read `organizations` is
+    -- refused outright.
     SELECT array_agg(changed.organization_id), array_agg(changed.customer_tenant_id)
       INTO changed_orgs, changed_tenants
-      FROM (SELECT DISTINCT organization_id, customer_tenant_id FROM sync_state_old_rows) AS changed;
+      FROM (SELECT DISTINCT deleted.organization_id, deleted.customer_tenant_id
+              FROM sync_state_old_rows AS deleted
+             WHERE EXISTS (SELECT 1 FROM public.organizations AS parent WHERE parent.id = deleted.organization_id)) AS changed;
   ELSIF TG_OP = 'UPDATE' THEN
     SELECT array_agg(changed.organization_id), array_agg(changed.customer_tenant_id)
       INTO changed_orgs, changed_tenants
@@ -334,11 +364,26 @@ BEGIN
               FROM health_input_snapshot_new_rows
              WHERE resource_type IN ('AUTH_REGISTRATIONS', 'RISKY_USERS')) AS changed;
   ELSIF TG_OP = 'DELETE' THEN
+    IF NOT EXISTS (SELECT 1 FROM health_input_snapshot_old_rows
+                    WHERE resource_type IN ('AUTH_REGISTRATIONS', 'RISKY_USERS')) THEN
+      RETURN NULL;
+    END IF;
+    -- ONLY SCOPES WHOSE ORGANIZATION SURVIVES THIS STATEMENT. A row deleted by
+    -- its organization's own cascade leaves nothing here to invalidate: the
+    -- authority's validated foreign key to `organizations` removes the scope's
+    -- authority in the same statement, and the organization discard its pending
+    -- appends. So such a scope is left out before any protocol object is named,
+    -- and a statement that deleted only such rows returns without planning
+    -- protocol access. The read is schema-qualified, and with row_security off
+    -- it refuses a role that row level security would filter rather than
+    -- seeing no organization; a role that may not read `organizations` is
+    -- refused outright.
     SELECT array_agg(changed.organization_id), array_agg(changed.customer_tenant_id)
       INTO changed_orgs, changed_tenants
-      FROM (SELECT DISTINCT organization_id, customer_tenant_id
-              FROM health_input_snapshot_old_rows
-             WHERE resource_type IN ('AUTH_REGISTRATIONS', 'RISKY_USERS')) AS changed;
+      FROM (SELECT DISTINCT deleted.organization_id, deleted.customer_tenant_id
+              FROM health_input_snapshot_old_rows AS deleted
+             WHERE deleted.resource_type IN ('AUTH_REGISTRATIONS', 'RISKY_USERS')
+               AND EXISTS (SELECT 1 FROM public.organizations AS parent WHERE parent.id = deleted.organization_id)) AS changed;
   ELSIF TG_OP = 'UPDATE' THEN
     SELECT array_agg(changed.organization_id), array_agg(changed.customer_tenant_id)
       INTO changed_orgs, changed_tenants

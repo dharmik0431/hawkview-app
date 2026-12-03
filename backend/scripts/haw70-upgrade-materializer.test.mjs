@@ -195,7 +195,10 @@ test('actual committed source stages exactly the pinned 83 and 103 file sets and
   // RE-MEASURED again for the provider restriction blocks in the thirteen
   // creating transactions: the same method sums to 478_371, and reproduces
   // 422_887 at 8750187.
-  assert.equal(result.receipt.stages.candidate.bytes, 478_371);
+  // RE-MEASURED for the provider compatibility correction (the two lifecycle
+  // early returns and the pure-helper allowlist guard): the same method sums
+  // to 496_143, and reproduces 478_371 at 4305677.
+  assert.equal(result.receipt.stages.candidate.bytes, 496_143);
   assert.equal(candidateSource.sql.filter(path => !baselineSource.sql.includes(path)).length, 20);
 
   // ACTUAL copied bytes: every staged file equals the raw Git blob it came from.

@@ -9,6 +9,7 @@ CREATE FUNCTION public.tenant_health_invalidate_on_sync_state_change()
 RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog
+SET row_security = off
 AS $$
 DECLARE
   changed record;
@@ -28,9 +29,24 @@ BEGIN
          AND authority.live;
     END LOOP;
   ELSIF TG_OP = 'DELETE' THEN
+    IF NOT EXISTS (SELECT 1 FROM sync_state_old_rows) THEN
+      RETURN NULL;
+    END IF;
+    -- ONLY SCOPES WHOSE ORGANIZATION SURVIVES THIS STATEMENT. A row deleted by
+    -- its organization's own cascade leaves nothing here to invalidate: the
+    -- authority's validated foreign key to `organizations` removes the scope's
+    -- authority in the same statement, and the organization discard its pending
+    -- appends. So such a scope is left out before any protocol object is named,
+    -- and a statement that deleted only such rows returns without planning
+    -- protocol access. The read is schema-qualified, and with row_security off
+    -- it refuses a role that row level security would filter rather than
+    -- seeing no organization; a role that may not read `organizations` is
+    -- refused outright.
     -- One lock at a time in the same scope order, including both ends of moves.
     FOR changed IN
-      SELECT DISTINCT organization_id, customer_tenant_id FROM sync_state_old_rows
+      SELECT DISTINCT deleted.organization_id, deleted.customer_tenant_id
+        FROM sync_state_old_rows AS deleted
+       WHERE EXISTS (SELECT 1 FROM public.organizations AS parent WHERE parent.id = deleted.organization_id)
       ORDER BY organization_id, customer_tenant_id
     LOOP
       UPDATE public.tenant_health_source_authorities AS authority

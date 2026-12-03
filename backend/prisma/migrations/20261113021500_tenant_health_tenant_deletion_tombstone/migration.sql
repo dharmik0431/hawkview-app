@@ -11,14 +11,38 @@ CREATE FUNCTION public.tenant_health_tombstone_on_tenant_delete()
 RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog
+SET row_security = off
 AS $$
 BEGIN
+  -- NOTHING DELETED, NOTHING PLANNED. A zero-row DELETE still fires this
+  -- statement trigger, with an empty transition table. It returns before the
+  -- authority is named, so that statement plans no protocol access and takes
+  -- no lock, and a role holding no protocol privilege can still issue it while
+  -- this version is installed. Any deleted tenant is unchanged.
+  IF NOT EXISTS (SELECT 1 FROM tenant_deleted_rows) THEN
+    RETURN NULL;
+  END IF;
+  -- ONLY SCOPES WHOSE ORGANIZATION SURVIVES THIS STATEMENT. A row deleted by
+  -- its organization's own cascade leaves nothing here to retire: the
+  -- authority's validated foreign key to `organizations` removes the scope's
+  -- authority in the same statement, and the organization discard its pending
+  -- appends. So such a scope is left out before any protocol object is named,
+  -- and a statement that deleted only such rows returns without planning
+  -- protocol access. The read is schema-qualified, and with row_security off
+  -- it refuses a role that row level security would filter rather than
+  -- seeing no organization; a role that may not read `organizations` is
+  -- refused outright.
+  IF NOT EXISTS (SELECT 1 FROM tenant_deleted_rows AS deleted
+                  WHERE EXISTS (SELECT 1 FROM public.organizations AS parent WHERE parent.id = deleted.organization_id)) THEN
+    RETURN NULL;
+  END IF;
   UPDATE public.tenant_health_source_authorities AS authority
      SET source_revision = authority.source_revision + 1,
          live = false,
          current_snapshot_id = NULL,
          current_observation_sequence = 0
-    FROM (SELECT DISTINCT organization_id, id FROM tenant_deleted_rows) AS deleted
+    FROM (SELECT DISTINCT deleted.organization_id, deleted.id FROM tenant_deleted_rows AS deleted
+           WHERE EXISTS (SELECT 1 FROM public.organizations AS parent WHERE parent.id = deleted.organization_id)) AS deleted
    WHERE authority.organization_id = deleted.organization_id
      AND authority.customer_tenant_id = deleted.id;
   RETURN NULL;

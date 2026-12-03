@@ -119,12 +119,14 @@ against a real disposable database in a registered CI job:
 
 ### Two further behaviours worth knowing
 
-**`retained` is populated only on the fully successful path.** A run that
-fails after the fixture has committed returns `retained: []`, so the
-inventory is not the way to learn that rows were left behind. `completed:
-false` together with the exact `phase` and `counts.fixtureTenants` /
-`counts.fixtureSnapshots` — both set before the INSERTs and preserved into the
-failure outcome — is what tells you a fixture may still be present.
+**`retained` names the fixture rows only on the fully successful path.** A
+run that fails returns only what had been named before the failure: the
+provider model once its transaction has committed, and the boundary observer
+while it is installed. So `retained` is not the way to learn that fixture rows
+were left behind. `completed: false` together with the exact `phase` and
+`counts.fixtureTenants` / `counts.fixtureSnapshots` — both set before the
+INSERTs and preserved into the failure outcome — is what tells you a fixture
+may still be present.
 
 **The staged scratch root is never deleted.** The core creates one `mkdtemp`
 directory under the OS temp directory per invocation and materializes into it;
@@ -156,7 +158,14 @@ Four things are retained on purpose and reported in `outcome.retained`:
 
 The committed-boundary observer is NOT retained: it is removed straight after
 the candidate deployment. A run that stops while it is installed reports it in
-`outcome.retained` as well, so nothing the driver made goes unreported.
+`outcome.retained` as well. The exceptions are a lost reply and the driver's
+own timeout. Each is named only after its `COMMIT` returns. If that reply is
+lost, or the 60-second query timeout abandons the wait, the transaction may
+still have committed unnamed. The provider model and the observer are both
+exposed to this. Conversely, a removal whose reply is lost stays named
+although it may have run. So after a failure in phase `provider-fixture` or
+`boundary-observer`, either may be present whatever `retained` says. After a
+failure in `candidate-boundaries`, the observer may already be gone.
 
 ### The retained revisions are 2, 3 and 2 — not all 2
 
@@ -471,9 +480,18 @@ which also drops the trigger) and proves it gone, and only then judges:
   additions — each started once, finished before the next starts, none rolled
   back — so no boundary is missing;
 - at **every** boundary, every `tenant_health_` object that exists (derived from
-  the catalog, so an unlisted one is still found) is a listed private object,
-  owned by the applying role, with no `service_role` entry from any grantor, no
-  column grant and no effective privilege by any route;
+  the catalog, so an unlisted one is still found) is a listed private object
+  owned by the applying role. Each gives `service_role` no entry from any
+  grantor, no column grant, and no effective privilege that `has_*_privilege`
+  reports: its own, `PUBLIC`'s, or one inherited through a membership. A
+  `SET ROLE`-only route is not one of those. The exception is the two
+  allowlisted pure helpers, `tenant_health_input_columns(regclass)` and
+  `tenant_health_input_projection(jsonb, text[])`. Each must hold exactly the
+  modelled default `EXECUTE` from the applying role, without a grant option
+  and with no column grant, and must stay executable. A helper that lost its
+  default fails `provider boundary allowlist grant` or `... allowlist access`.
+  Any other object that kept one fails `provider boundary grant` or
+  `... access`. So the two cases are told apart;
 - at every boundary, every baseline object keeps its provider answer exactly,
   and any other new object keeps the default;
 - **non-vacuity**: each private object first appears at the finish of the
@@ -505,10 +523,39 @@ counts as one. It requires:
 - no migration, main's interleaved ones included, to name `service_role` outside
   a block or grant through a default privilege (main's lockdown only revokes
   defaults from `anon` and `authenticated`), and none of main's to name a
-  private object.
+  private object;
+- the allowlist guard of `20261130190200` to be the reviewed code, by digest
+  with its two entries aside. Each entry's digest must equal the committed
+  helper body. Each helper's header must be `sql` or `plpgsql`, `STABLE` or
+  `IMMUTABLE`, with exactly one `SET`, `search_path = pg_catalog`, and no
+  `SECURITY DEFINER`, `SETOF` or `RETURNS TABLE`. Its body must read no
+  relation (its only `FROM` items are `unnest` and `jsonb_each`) and issue no
+  data-modifying, dynamic, locking or notifying statement;
+- no other migration to name either helper, read as raw bytes. In
+  `20261130190200`, apart from the two definitions, the only statements that
+  alter, grant, revoke, comment on or drop one must be the two revokes from
+  `PUBLIC`;
+- the early-return rule over every version of every statement-level source
+  trigger function, twelve versions. In each, every private name it holds must
+  follow a return on an empty transition table or an empty collected scope, in
+  its own `TG_OP` branch, or lie in a loop whose query reads only transition
+  tables and `organizations`. PL/pgSQL plans a statement when it first runs it,
+  so such a name is never planned for a statement that changed no row. The
+  function list is the trigger inventory's own;
+- the parent-read rule over the ten of those versions with a DELETE path. In
+  each, every read of the transition table is either its one emptiness check,
+  which comes first, or is aliased `deleted` and filtered by the exact
+  organization-survival predicate before any protocol name. The version must
+  also set `row_security = off`.
 
-Statements built inside `EXECUTE` strings are not parsed; no HAW-70 addition
-creates an object that way.
+The reader has limits. It recognises the object kinds listed above and their
+`DROP`s, and no others: no type, domain, schema, aggregate, foreign table or
+large object, and no `ALTER ... RENAME`. A text scan of the candidate
+migrations finds no create or alter of those kinds and no rename. It does not
+parse statements built inside `EXECUTE` strings. Every such string in the
+candidate's migrations and in main's two interleaved ones, nineteen sites, is
+a `REVOKE`, read for this revision. So the reader misses nothing here, but it
+would not see a later object created that way.
 
 **What this does not establish.** The order of Prisma's history writes (start,
 step, finish, per migration) comes from the schema engine's behaviour; the
@@ -522,7 +569,8 @@ above, which pins what each transaction creates and restricts, and not by an
 observed run. The database suite's per-block replay restricts the real objects
 block by block, but it observes no boundary and runs no interleaved migration.
 `anon` and `authenticated` are not modelled here. Nothing here reads, or claims
-anything about, a production role, grant or default.
+anything about, a production role, grant or default. Neither the staged
+upgrade nor the database suite has run on this revision.
 
 ## How this is registered in CI
 

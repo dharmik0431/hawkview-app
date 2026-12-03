@@ -1101,6 +1101,45 @@ export const HAW70_PROVIDER_PRIVATE_OBJECTS: readonly {
   ].map(([kind, identity, migration]) => Object.freeze({ kind, identity, migration })))
 
 /**
+ * THE PURE-HELPER ALLOWLIST: the only private objects the provider role may
+ * still reach after the migration that creates them commits, and only by the
+ * EXECUTE its default gave -- nothing granted, nothing more. Both are pure,
+ * non-volatile, SECURITY INVOKER helpers pinned to `pg_catalog`: the
+ * invalidators call them on every write that changes a row, so restricting
+ * them refused harmless provider writes. They read no protocol or customer
+ * row and can write nothing, so EXECUTE on them gives no private-state
+ * authority. Their creating migration checks the exact reviewed body and those
+ * properties before it commits; every other object in the list above, and
+ * every table, sequence and mutating function, must still give the provider
+ * nothing at every boundary.
+ */
+export const HAW70_PROVIDER_ALLOWLIST: readonly string[] = Object.freeze([
+  'public.tenant_health_input_columns(regclass)',
+  'public.tenant_health_input_projection(jsonb, text[])',
+])
+
+/**
+ * WHAT ONE PRIVATE OBJECT MAY GIVE THE PROVIDER ROLE: exactly the default
+ * EXECUTE from the applying role, without grant option, for an allowlisted
+ * function; nothing at all for everything else. The two kinds fail at
+ * checks of their own, so a helper that lost its default and an object that
+ * kept one are told apart.
+ */
+function assertPrivateProviderRow(row: Haw70ProviderAclRow, applier: string, scope: string): void {
+  if (row.object_kind === 'function' && HAW70_PROVIDER_ALLOWLIST.includes(row.identity)) {
+    if (grantSet(row.provider_grants)
+        !== canonical(PROVIDER_DEFAULT_PRIVILEGES.function.map(p => `${p}/${applier}`).sort())
+      || row.provider_column_grants !== 0) {
+      fail(`${scope} allowlist grant`)
+    }
+    if (row.provider_effective !== true) fail(`${scope} allowlist access`)
+    return
+  }
+  if (row.provider_grants !== '' || row.provider_column_grants !== 0) fail(`${scope} grant`)
+  if (row.provider_effective !== false) fail(`${scope} access`)
+}
+
+/**
  * Objects released main already ships whose provider grants must SURVIVE the
  * upgrade, named so the baseline check cannot pass over an empty or unrelated
  * inventory: the protocol's own input and output relations, main's
@@ -1231,7 +1270,11 @@ export function assertProviderBaseline(rows: readonly Haw70ProviderAclRow[], app
  *
  *  - every HAW-70 private object exists once, as the kind listed, owned by the
  *    applying role, with NO `service_role` entry from any grantor, no column
- *    grant, and no effective privilege by any route;
+ *    grant, and no effective privilege -- its own grants, PUBLIC's, and what
+ *    it inherits, which is what `has_*_privilege` answers. A role it could
+ *    only SET ROLE to without inheriting is not that answer; the fixture
+ *    grants it membership in nothing. The two allowlisted helpers are the one
+ *    exception: each holds exactly the default EXECUTE from the applying role;
  *  - the private set derived from the catalog equals the written list, so an
  *    object the correction omitted cannot hide behind a list that omits it too;
  *  - every object the baseline carried keeps its provider grants and its
@@ -1255,8 +1298,7 @@ export function assertProviderContainment(observed: {
     const row = byKey.get(providerKey(target))
     if (row === undefined) fail('provider private object presence')
     if (row.owner !== applier) fail('provider private object owner')
-    if (row.provider_grants !== '' || row.provider_column_grants !== 0) fail('provider private grant')
-    if (row.provider_effective !== false) fail('provider private access')
+    assertPrivateProviderRow(row, applier, 'provider private')
   }
   const derived = observed.acl
     .filter(row => /^public\.tenant_health_/.test(row.identity)
@@ -1397,7 +1439,8 @@ const isPrivateIdentity = (identity: string): boolean =>
  *  - at EVERY boundary, every `tenant_health_` object that exists (derived from
  *    the catalog, so an unlisted one is still found) is a listed private
  *    object, owned by the applying role, with no provider entry, no column
- *    grant and no effective privilege;
+ *    grant and no effective privilege -- or, for an allowlisted helper,
+ *    exactly the default EXECUTE and nothing else;
  *  - at every boundary, every baseline object keeps its provider answer
  *    exactly, and any other new object keeps the default, so nothing outside
  *    the private set was restricted mid-deployment either;
@@ -1478,8 +1521,7 @@ export function assertProviderBoundaries(rows: readonly Haw70ProviderBoundaryRow
       if (isPrivateIdentity(row.identity)) {
         if (!privateKeys.has(key)) fail('provider boundary inventory')
         if (row.owner !== applier) fail('provider boundary owner')
-        if (row.provider_grants !== '' || row.provider_column_grants !== 0) fail('provider boundary grant')
-        if (row.provider_effective !== false) fail('provider boundary access')
+        assertPrivateProviderRow(row, applier, 'provider boundary')
         continue
       }
       const privileges = PROVIDER_DEFAULT_PRIVILEGES[row.object_kind]

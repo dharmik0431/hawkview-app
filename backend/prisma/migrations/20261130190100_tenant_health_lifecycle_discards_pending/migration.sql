@@ -73,6 +73,31 @@ SET search_path = pg_catalog
 SET row_security = off
 AS $$
 BEGIN
+  -- 0. NOTHING DELETED, NOTHING PLANNED. A zero-row DELETE still fires this
+  --    statement trigger, with an empty transition table. It returns before
+  --    the authority or the log is named, so that statement plans no protocol
+  --    access and takes no lock, and a role holding no protocol privilege can
+  --    still issue it while this version is installed. Any deleted tenant is
+  --    unchanged.
+  IF NOT EXISTS (SELECT 1 FROM tenant_deleted_rows) THEN
+    RETURN NULL;
+  END IF;
+
+  -- ONLY SCOPES WHOSE ORGANIZATION SURVIVES THIS STATEMENT. A row deleted by
+  -- its organization's own cascade leaves nothing here to retire: the
+  -- authority's validated foreign key to `organizations` removes the scope's
+  -- authority in the same statement, and the organization discard its pending
+  -- appends. So such a scope is left out before any protocol object is named,
+  -- and a statement that deleted only such rows returns without planning
+  -- protocol access. The read is schema-qualified, and with row_security off
+  -- it refuses a role that row level security would filter rather than
+  -- seeing no organization; a role that may not read `organizations` is
+  -- refused outright.
+  IF NOT EXISTS (SELECT 1 FROM tenant_deleted_rows AS deleted
+                  WHERE EXISTS (SELECT 1 FROM public.organizations AS parent WHERE parent.id = deleted.organization_id)) THEN
+    RETURN NULL;
+  END IF;
+
   -- 1. THE AUTHORITY ROWS FIRST, in a stable order, as their own statement. A
   --    publisher holding one of them blocks here, before this transaction has
   --    taken a single pending row, so the two paths can only queue.
@@ -83,7 +108,8 @@ BEGIN
   PERFORM 1 FROM public.tenant_health_source_authorities AS authority
    WHERE EXISTS (SELECT 1 FROM tenant_deleted_rows AS deleted
                   WHERE deleted.organization_id = authority.organization_id
-                    AND deleted.id = authority.customer_tenant_id)
+                    AND deleted.id = authority.customer_tenant_id
+                    AND EXISTS (SELECT 1 FROM public.organizations AS parent WHERE parent.id = deleted.organization_id))
    ORDER BY authority.organization_id, authority.customer_tenant_id
      FOR UPDATE;
 
@@ -105,7 +131,9 @@ BEGIN
   --    exactly once and always to completion, and only its own RETURNING rows
   --    are counted, so nothing can be discarded without being counted.
   WITH deleted AS (
-    SELECT DISTINCT organization_id, id AS customer_tenant_id FROM tenant_deleted_rows
+    SELECT DISTINCT deleted.organization_id, deleted.id AS customer_tenant_id
+      FROM tenant_deleted_rows AS deleted
+     WHERE EXISTS (SELECT 1 FROM public.organizations AS parent WHERE parent.id = deleted.organization_id)
   ), drained AS (
     DELETE FROM public.tenant_health_source_invalidations AS invalidation
      USING deleted

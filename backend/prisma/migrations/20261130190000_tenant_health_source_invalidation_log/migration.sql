@@ -154,13 +154,49 @@ END $$;
 -- so by the time this runs the affected authority rows have already been taken
 -- by that cascade. A publisher holding one of them therefore blocks the
 -- cascade, not this drain, and the two paths can only queue.
+--
+-- WITH ITS OWNER'S RIGHTS, AND ONLY FOR THIS CLEANUP. The cascade it replaces
+-- ran as the referencing table's owner, as every foreign key action does, so
+-- deleting an organization never needed the deleting role to hold a right on
+-- this table. Run as the invoker, the discard made it need one: a role allowed
+-- to delete an organization but not to touch this log was refused every
+-- non-empty deletion, a never-tenanted organization's included. So this one
+-- function runs as its owner, and what that lets a caller do is what the
+-- cascade did, nothing more:
+--   - it is a trigger function, which PostgreSQL refuses to call directly, and
+--     EXECUTE on it is revoked below from PUBLIC and from the provider-facing
+--     roles, so it is no callable predicate, count or oracle, and returns
+--     nothing;
+--   - it removes only the rows whose organization is in the statement's
+--     transition table: organizations the caller's own authorized DELETE has
+--     just removed;
+--   - its one statement is static and schema-qualified, the path is pinned to
+--     pg_catalog with pg_temp searched last, and it grants no role anything.
+-- The statement and its lock order are unchanged. It is NOT a tenant
+-- lifecycle path. PostgreSQL runs a foreign key action's own query as the
+-- referencing table's owner, but defers the AFTER triggers that query fires
+-- to the end of the outer statement, under the caller's identity. So the
+-- tenant tombstone and every source invalidator a cascade fires still run as
+-- the deleting role. Each leaves out a scope whose organization the statement
+-- deleted, by reading `organizations` itself; a row whose organization
+-- survives still needs a role that may retire or invalidate tenant state.
 CREATE FUNCTION public.tenant_health_discard_on_organization_delete()
 RETURNS trigger
 LANGUAGE plpgsql
-SET search_path = pg_catalog
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
 SET row_security = off
 AS $$
 BEGIN
+  -- NOTHING DELETED, NOTHING PLANNED. A zero-row DELETE still fires this
+  -- statement trigger, with an empty transition table, and returns before the
+  -- log is named. A DELETE that removed any organization retires its pending
+  -- appends below: only the log can say whether there are any -- having no
+  -- tenant today does not -- and the cascade this replaces removed them the
+  -- same way.
+  IF NOT EXISTS (SELECT 1 FROM organization_deleted_rows) THEN
+    RETURN NULL;
+  END IF;
   DELETE FROM public.tenant_health_source_invalidations AS invalidation
    USING (SELECT DISTINCT id FROM organization_deleted_rows) AS deleted
    WHERE invalidation.organization_id = deleted.id;

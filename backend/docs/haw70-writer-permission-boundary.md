@@ -121,6 +121,10 @@ explicit ownership, minimum privileges, safe name resolution and adversarial
 temporary-object tests; it is not approved by this audit.
 [Function security](https://www.postgresql.org/docs/16/sql-createfunction.html)
 
+One HAW-70 function later adopts it: the organization discard, under
+*Organization deletion* below, with its ownership, path and temporary-object
+test stated there. Every other HAW-70 function runs with its invoker's rights.
+
 ## Operations that bypass ordinary invalidation
 
 TRUNCATE requires its own privilege and fires TRUNCATE triggers instead of DELETE
@@ -182,18 +186,21 @@ bypasses row level security. The HAW-70 migrations revoke `PUBLIC`, `anon` and
 `authenticated`, but on such a database `service_role` would still receive
 direct DML, sequence and EXECUTE rights on the private protocol state.
 
-**Scope.** Exactly the 24 HAW-70 private protocol objects: the authority, append
-log and reconciliation-marker tables, the effective-state view, the observation
-and append-id sequences, and the eighteen protocol functions. Nothing released
-main ships is touched, so `service_role` keeps every grant it holds on main's
-objects, `tenant_health_snapshots` included, and on anything outside `public`
-such as the provider's authentication schema. No default privilege is altered.
+**Scope.** The 24 HAW-70 private protocol objects: the authority, append-log and
+reconciliation-marker tables, the effective-state view, the observation and
+append-id sequences, and the eighteen protocol functions. Twenty-two are
+restricted. The two pure input helpers are allowlisted (see below) and keep
+exactly the provider's default `EXECUTE`. Nothing released main ships is
+touched, so `service_role` keeps every grant it holds on main's objects,
+`tenant_health_snapshots` included, and on anything outside `public`, such as
+the provider's authentication schema. No default privilege is altered, and
+nothing is granted.
 
 **Placement: inside each creating transaction.** A single revoke at the end of
 the candidate would leave each earlier committed state exposed, both while the
 deployment runs and after a later migration fails. So each of the thirteen
 migrations that creates a private object ends with one block, immediately before
-its `COMMIT`, naming exactly the objects that transaction creates.
+its `COMMIT`, naming exactly the restricted objects that transaction creates.
 `20261130190300` drops and re-creates `tenant_health_begin_publication(uuid,
 uuid)`, which gives it a fresh default, so its block restricts it again. The
 block is the same code in every migration; only its target list differs. It:
@@ -205,49 +212,338 @@ block is the same code in every migration; only its target list differs. It:
   because a non-owner `REVOKE` only warns and revokes nothing;
 - revokes `ALL` from `service_role` by catalog-derived identity;
 - then refuses if `service_role` still holds any grant entry from any grantor,
-  any column grant, or any effective privilege by any route, which also covers
-  rights inherited through a role membership.
+  any column grant, or any effective privilege that `has_*_privilege` reports:
+  its own grants, `PUBLIC`'s, and those it inherits through a membership.
 
 A refusal aborts that migration's transaction, so its objects never commit and
 the deployment stops before the application starts.
 
-**Consequences.** After the restriction, `service_role` and anything that
-inherits it or `SET ROLE`s to it cannot read or write the private state or call
-the protocol functions. Every HAW-70 function is `SECURITY INVOKER`, so a
-`service_role` write that reaches an HAW-70 invalidator on an input table is
-refused with `42501` and rolls back as a whole. It is never accepted without its
-invalidation. The repository's own service-key use goes to the provider's
-authentication API, and supported data writes go through Prisma as the owning
-role. Out-of-repository use of `service_role` for data writes is not attested
-here.
+**The pure-helper allowlist.** `tenant_health_input_columns(regclass)` and
+`tenant_health_input_projection(jsonb, text[])` are not restricted. The input
+invalidators call the first on every firing and the second for each updated
+row, before they know whether a registered column changed. Restricting them
+made `service_role` fail on harmless writes: an unregistered column, or a
+statement that changed no row. Both helpers are pure. The first maps a source
+table to its constant list of registered columns. The second projects a JSON
+value onto given keys. Neither reads a table row, and neither can write.
+
+`20261130190200` checks them before it commits, with or without a provider, in
+a guard directly before its restriction block. The guard refuses (`42501`,
+naming the helper) unless each helper:
+
+- is the exact reviewed body, by SHA-256 of its source;
+- is `SECURITY INVOKER`;
+- is `IMMUTABLE` or `STABLE`, and so cannot run a data-modifying statement;
+- is not set-returning;
+- is pinned to `search_path = pg_catalog`;
+- is written in `sql` or `plpgsql`;
+- is owned by the applying role itself, not merely by a role it can act as
+  (a superuser applier can act as any role);
+- carries no grant, to any role, with a grant option.
+
+No later migration replaces, drops, alters or grants either helper; the runner
+suite's static check reads that from the bytes, along with the guard's
+digests against the committed bodies.
+
+**Early returns on an empty transition table.** A statement-level trigger fires
+even on a statement that changed no row. Privileges are checked when a
+statement is planned, and PL/pgSQL plans each statement the first time it runs
+it. So a trigger body that reaches a private object on every firing refuses a
+zero-row statement for a role without access, and one that reaches it only
+inside a loop over the transition rows does not. Every trigger-function version
+a deployment can leave installed, twelve in all, now takes one of three forms:
+
+- **It returns first when its transition table is empty.** Five definitions
+  did not, and now do:
+  - the audit invalidator's first version (`20261113031300`), in each event's
+    branch;
+  - the tenant tombstone's three versions (`20261113021500`,
+    `20261130190100`, `20261203120000`);
+  - the organization discard (`20261130190000`).
+- **It returns first when the scope it collects is empty.** The input
+  invalidators of `20261130190200`, and the audit, sync-state and
+  input-snapshot invalidators that `20261130190300` retrofits, derive their
+  changed scopes from the transition tables and the two helpers. They return
+  before naming the log or the authority.
+- **It reaches private state only inside a loop over transition rows.** The
+  first sync-state and input-snapshot invalidators (`20261114191500`,
+  `20261116024500`). A statement that changed no row never enters the loop.
+  Their bytes change only for the organization filter below, which gives their
+  DELETE branch an emptiness check and adds the parent read to its loop query.
+
+Row-level triggers, such as the one that creates a tenant's authority, never
+fire on a statement that changed no row. None of the edited migrations is on
+released main (`origin/main` 8acedbf, 2026-11-30, holds none of them), and each
+is re-pinned.
+
+**Consequences.** After the deployment, `service_role` keeps every harmless and
+unrelated operation. That covers:
+
+- writes to unregistered columns;
+- statements that change no row on any source table;
+- writes that leave every registered value unchanged;
+- deleting an organization, whether it never had a tenant, its tenants were
+  deleted earlier, or it still has live tenants, whose rows its cascade
+  deletes;
+- main's other tables and the authentication schema;
+- calls to the two helpers.
+
+It is refused (`42501`) every read or write of private state and every write
+that must invalidate or retire it. That covers a registered-column change and
+the tenant lifecycle: creating a tenant, and deleting a tenant, or any source
+row, whose organization survives the statement. Every HAW-70 function except
+the organization discard is `SECURITY INVOKER`, so the refusal comes from the
+statement that names the private object. The whole source statement rolls
+back with it, and it is never accepted without its invalidation. The
+repository's own service-key use goes to the provider's authentication API.
+Supported data writes go through Prisma as the owning role. Out-of-repository
+use of `service_role` for data writes is not attested here.
+
+**Organization deletion.** Released main installs no HAW-70 trigger, so a role
+allowed to delete an organization deletes it and its foreign keys cascade.
+HAW-70 adds state such a deletion must retire: the organization's authorities,
+which their organization foreign key cascades, and its pending log entries.
+The log has no foreign key to `organizations`. An earlier design with one
+formed a lock cycle, which the frozen physical witness demonstrated, and it is
+not reintroduced. The discard trigger retires the entries instead.
+
+Run as the invoker, the discard made every non-empty organization deletion
+need a right on the log, which `service_role` no longer has. So it refused
+deletions that released main allows, a never-tenanted organization's included.
+Only the log can say whether an organization has entries to retire. Having no
+tenant today does not say so: a tenant's deletion drains its pending entries,
+but an append that commits after that drain stays in the log.
+
+The discard now runs with its owner's rights. What that lets a caller do is
+what a foreign key cascade does. PostgreSQL runs a cascade's own query as the
+referencing table's owner, so a cascade never needs the deleting role to hold a
+right on the referencing table. The owner holds full rights on the log; what
+bounds the function is its body and how it can be reached:
+
+- it is a trigger function, which PostgreSQL refuses to call directly
+  (`0A000`). EXECUTE on it is revoked from `PUBLIC`, `anon`, `authenticated`
+  and `service_role` in the transaction that creates it. So it is no callable
+  predicate, count or oracle, and it returns nothing;
+- it reads only the statement's transition table: the organizations the
+  caller's own authorized DELETE has just removed. An unqualified name in a
+  trigger body resolves to the transition table before any schema is
+  searched, so a table a caller plants under that name is not read;
+- its one statement is static and schema-qualified. Its path is `pg_catalog`
+  with `pg_temp` searched last, it sets `row_security = off`, and it grants
+  nothing;
+- the statement, its lock order and the log's lack of an organization foreign
+  key are unchanged.
+
+So `service_role` deletes a never-tenanted organization, and one whose tenants
+were all deleted earlier. The dead authority goes by its foreign key, and an
+append that committed after the drain goes by the discard. Every source row
+carries a non-null tenant key with a cascade, so such an organization has no
+source rows left whose deletion would need invalidating.
+
+**Organizations with a live tenant: their cascade leaves out deleted
+organizations' scopes.** Deleting such an organization cascades to
+`customer_tenants` and to every source table. PostgreSQL 16 runs each cascade's
+own query as the referencing table's owner, with triggers not fired from within
+it. The statement triggers those queries queue are AFTER triggers. They run at
+the end of the outer statement, after the original identity is restored:
+`ri_PerformCheck` in `src/backend/utils/adt/ri_triggers.c` and
+`SPI_execute_snapshot` in `src/backend/executor/spi.c`, both REL_16_STABLE. So
+every DELETE path the cascade reaches runs as the deleting role. An earlier
+draft refused `service_role` the deletion there, at the tenant tombstone.
+Released main does not refuse it.
+
+Such a path has nothing left to do for a scope whose organization the
+statement deleted. The authority's organization foreign key is validated and
+cascades (`20261109150300`), so that authority is already gone when the
+trigger runs, and the discard removes the scope's pending log entries. So each
+DELETE path, in every version a deployment can leave installed, now leaves
+those scopes out before it names any protocol object. It reads:
+
+```sql
+EXISTS (SELECT 1 FROM public.organizations AS parent WHERE parent.id = deleted.organization_id)
+```
+
+That covers ten definitions: the tenant tombstone's three versions, both
+versions of the audit, sync-state and input-snapshot invalidators, and the
+input invalidator of `20261130190200`. A statement whose deleted rows all
+belong to deleted organizations returns before planning protocol access. Every
+other row keeps its path. Within a DELETE path, every read of the transition
+table is either its one emptiness check, which runs first, or is filtered by
+that predicate.
+
+This adds no trust boundary:
+
+- the read is inline in the invoker's own trigger body. There is no
+  `SECURITY DEFINER`, new function, grant, session marker or trigger-depth
+  test, and no callable predicate or count. It is schema-qualified and reads
+  only `organizations`, which `service_role` may already read;
+- it runs with `row_security = off`. A role that row level security applies
+  to is refused at that read (`42501`, "query would be affected by row-level
+  security policy"), whatever its grants or policies, rather than seeing no
+  organization and skipping its scope. A role exempt from row level security
+  but without `SELECT` on `organizations` is refused by the table ACL. Three
+  early versions lacked `row_security = off` in their own definitions
+  (`20261113021500`, `20261113031300`, `20261114191500`) and gained it only at
+  `20261114233000`. They now carry it themselves;
+- a direct deletion of a tenant, or of any source row, whose organization
+  survives the statement keeps the invoker path, and `service_role` is refused
+  it. The filter is per scope. A statement that deletes an organization and
+  also directly deletes a tenant of a surviving organization keeps that
+  tenant's scope, and the whole statement is refused. A tenant deleted
+  directly beside its own organization is part of the same deletion, and
+  applies;
+- the emptiness check keeps a zero-row DELETE from reading `organizations` at
+  all, so a role that cannot read it still runs those statements.
+
+The read takes an `AccessShareLock` on `organizations` and no row lock, after
+the emptiness check, in DELETE paths only. It never waits on a row lock, and
+conflicts only with an `ACCESS EXCLUSIVE` lock on `organizations`. The lock
+order, authority before pending rows, is unchanged, and so are the frozen
+lock-order and deadlock witnesses. One thing changes for a role that row level
+security applies to: its DELETE on a source table is now refused at
+`organizations` instead of at the authority. The restricted-writer tests assert
+that refusal by message and originating function. They keep the authority
+refusal for inserts and updates.
+
+This design is validated offline only, in in-memory PGlite (PostgreSQL 17.5,
+WASM). That is an aid, not PostgreSQL 16 and not qualification. Under a
+provider-like default, inside a rolled-back transaction, it was run at
+released main and after each of the 20 HAW-70 migrations:
+
+- as `service_role`, deleting one populated organization, or two, applies.
+  It retires the organization's tenants, its rows in all seven source
+  tables, its authorities and its log entries. Other organizations'
+  revisions and log entries do not move;
+- zero-row deletions apply;
+- a direct tenant or audit deletion is refused from the commit that installs
+  its path, and so is the mixed statement;
+- with the predicate replaced by `true`, the populated deletion is refused
+  from `20261113021500` on.
+
+The provider section of the database suite passes there with the checks
+listed below. Neither the registered database suite nor the staged upgrade has
+run on this revision.
+
+**During a deployment.** Every version a deployment can leave installed,
+including one stopped before its final migration, has one of the three forms
+above. So at every commit `service_role` keeps the statements that change no
+row and every organization deletion, with or without a live tenant: each
+DELETE-path version leaves out the deleted organizations' scopes, and from
+`20261130190000` on, where the log first exists, the discard clears their
+entries. The discard has
+one version, and each tombstone version returns on an empty set. What it is
+refused at an intermediate commit is what it is refused afterwards: a semantic
+write and a tenant lifecycle change, each refused whole. Each restriction block
+and the guard commit with what they check, so no commit leaves a private object
+or the discard reachable. These refusals never grant access.
 
 **What the registered suites check, source and disposable CI only.** The
-database suite replays each block from its migration's committed bytes, in
-deployment order, in one rolled-back transaction with a provider-like role and
-default. It checks:
+database suite replays each block and the guard from their migrations'
+committed bytes, in deployment order, in one rolled-back transaction with a
+provider-like role and default. It checks:
 
 - each block restricts exactly the objects it lists, against the real objects;
 - objects listed later keep the default until their own block runs;
+- the two helpers hold exactly the default at every step;
 - nothing else moves, including main's objects and a modelled authentication
   schema owned by another role;
-- intentional unrelated reads and writes and the authentication model survive;
-- a `service_role` input write is refused atomically, with the tenant row,
-  authority, append log and the non-transactional append-id sequence unchanged;
+- of the 24 private objects, `service_role` reaches exactly the two helpers;
+- their catalog properties match what the guard checks;
+- a role with no privilege on any relation runs both helpers deterministically
+  but cannot read a customer or protocol row;
+- a statement that changes no row succeeds for `service_role`, an inheritor
+  and a `SET ROLE` chain, on every source table and event whose
+  statement-level HAW-70 trigger fires: seven trigger functions over nine
+  tables;
+- on one tenant row, as `service_role`, a write to an unregistered column
+  applies and appends nothing, while a registered-column write is refused.
+  The tenant row, authority, log and both sequences stay unchanged;
+- every trigger-function version a deployment can leave installed, twelve, read
+  from the migration bytes, accepts each no-op as `service_role` on its own
+  tables and events. With its early returns stripped, four of them refuse the
+  same no-op at the authority, and those four refuse a semantic change;
+- in each of the ten versions with a DELETE path:
+  - the populated organization's cascade applies as `service_role`;
+  - a deletion whose organization survives is refused on a private object;
+  - a zero-row DELETE applies for a role exempt from row level security that
+    may not read `organizations`;
+- tenant creation, tenant deletion, and a tenant deletion beside another
+  organization's deletion in one statement are each refused on a private
+  object, with nothing changed;
+- as `service_role`, these each apply and leave exactly the state the owner's
+  identical statement leaves:
+  - deleting the populated organization;
+  - deleting two organizations in one statement;
+  - deleting the tenant directly beside its own organization.
+
+  That organization's tenant, connection, authority and log entries are
+  retired, the other fixtures do not move, and neither sequence is drawn;
+- the populated organization deleted beside a surviving organization's tenant
+  is refused whole. The owner-rights identity applies the same statement in
+  the probe matrix;
+- as `service_role`, deleting a never-tenanted organization and deleting one
+  with only historical state each apply. Exactly the dead authority and the
+  post-drain append are retired, and the live fixture does not move;
+- a table planted under the transition table's name, in `service_role`'s
+  temporary schema, readable by every role and naming an organization with a
+  pending append, is not read by the discard. The precondition is checked: on
+  the discard's own path, as its owner, that name reaches the plant;
+- the discard is `SECURITY DEFINER` with exactly `row_security=off` and
+  `search_path=pg_catalog, pg_temp`. EXECUTE is held only by its owner,
+  without a grant option. `service_role` calling it is refused EXECUTE, and
+  its owner calling it gets `0A000`;
 - the real capture and publisher still run as the owner-rights identity.
 
-Eleven mutation controls, each confirmed applied, cover:
+Its controls, each confirmed applied:
 
-- an omitted target and a disabled revoke;
-- inherited access to a table, a function and a sequence;
-- a column grant from another grantor;
-- a superuser provider and a non-owner applier;
-- a target owned by the provider, a kind mismatch and a missing target.
+- (a) An omitted target completes. Exactly that target stays exposed.
+- (b)–(l) Refusals, each asserted with SQLSTATE `42501` and the target it
+  names. (d), the superuser refusal, names no target. They cover:
+  - a disabled revoke;
+  - inherited access to a table, a function and a sequence;
+  - inherited column access;
+  - a column grant from another grantor;
+  - a superuser provider and a non-owner applier;
+  - a target owned by the provider, a kind mismatch and a missing target.
+- (l′) With the column arm of the effective check removed, the inherited
+  column access commits unseen. So that arm is load-bearing.
+- The guard refuses each of the following, naming the helper:
+  - a volatile helper;
+  - a `SECURITY DEFINER` helper;
+  - a widened `search_path`;
+  - a changed body;
+  - a grant option to the provider, and one to another role;
+  - a helper owned by a role other than the applying one;
+  - a mutating trigger function added to the allowlist with its exact digest.
+- In the four versions whose early return the suite strips (the audit
+  invalidator's first version and the tombstone's three), the stripped
+  version refuses the same zero-row statement with `42501`. Revoking the
+  column helper from `service_role` does the same to a zero-row update and a
+  harmless tenant write. So the early returns and the allowlist are what keep
+  those statements working.
+- With the discard switched to its invoker's rights, both preserved deletions
+  are refused at the log with `42501`, and nothing changes. So its owner's
+  rights are what keep them.
+- In each of the ten DELETE-path versions:
+  - with the parent read replaced by `true`, the populated organization's
+    deletion is refused on a private object;
+  - with its emptiness checks removed, the zero-row DELETE above is refused at
+    `organizations`.
 
-Each refusal is asserted with the target it names. That each block lists
-exactly what its own transaction creates is read from the bytes by the runner
-suite's static check, not by this replay. The staged upgrade is specified to
-observe the real committed boundaries of a Prisma deployment under the model
-(see `haw70-upgrade-runner.md`).
+  So the read and the checks are what keep those statements.
+
+That each block lists exactly what its own transaction creates, less the
+allowlist, is read from the bytes by the runner suite's static check, not by
+this replay. So is the early-return rule: in every trigger-function version,
+each private name follows an empty-transition or empty-scope return on its
+branch, or lies in a loop over transition rows and `organizations` only. So is
+the parent-read rule, in each of the ten DELETE-path versions:
+
+- each read of the transition table is its one emptiness check, which comes
+  first, or is filtered by the exact predicate before any protocol name;
+- the version sets `row_security = off`. The staged upgrade is specified to observe the real committed
+boundaries of a Prisma deployment under the model (see
+`haw70-upgrade-runner.md`). Neither has run on this revision.
 
 **Residuals, not claimed contained.**
 
@@ -255,9 +551,21 @@ observe the real committed boundaries of a Prisma deployment under the model
   sequences. No object grant removes that.
 - An owner or member of the owning role keeps the owner's rights. Membership is
   an identity decision.
+- A membership that lets `service_role` `SET ROLE` to a role holding access,
+  without inheriting it, is not what `has_*_privilege` reports. The block
+  does not refuse it. The modelled provider grants `service_role` no
+  membership.
 - PostgreSQL 17 `MAINTAIN` is handled in the block but not exercised on the
   PostgreSQL 16 CI.
 - The provider's own role topology is modelled, not read.
+- An administrator who disables triggers, or sets
+  `session_replication_role = replica`, bypasses every HAW-70 trigger, the
+  parent read included. Neither is a `service_role` capability.
+- Under `SERIALIZABLE`, the parent read adds predicate locks on
+  `organizations` to DELETE statements, which can add serialization failures.
+- Changing an organization's id is out of scope. The authority's organization
+  foreign key is `ON UPDATE RESTRICT`, so the change is refused while an
+  authority exists.
 
 **Deployment risk.** These checks fail closed. If the applying role does not own
 the objects it creates, or `service_role` is a superuser or inherits access, the
@@ -272,6 +580,10 @@ before the application starts. What is left is not the previous schema:
 - Prisma records `20261109150300` as failed, so every later
   `prisma migrate deploy` refuses until an operator resolves that row. This
   document does not prescribe that recovery.
+
+A helper that fails the allowlist guard stops `20261130190200` the same way:
+the transaction aborts, nothing it creates commits, and Prisma records it as
+failed.
 
 ## Release state and fallback
 

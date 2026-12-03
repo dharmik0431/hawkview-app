@@ -117,10 +117,24 @@ BEGIN
       FROM (SELECT DISTINCT organization_id, customer_tenant_id
               FROM health_source_new_rows) AS changed;
   ELSIF TG_OP = 'DELETE' THEN
+    IF NOT EXISTS (SELECT 1 FROM health_source_old_rows) THEN
+      RETURN NULL;
+    END IF;
+    -- ONLY SCOPES WHOSE ORGANIZATION SURVIVES THIS STATEMENT. A row deleted by
+    -- its organization's own cascade leaves nothing here to invalidate: the
+    -- authority's validated foreign key to `organizations` removes the scope's
+    -- authority in the same statement, and the organization discard its pending
+    -- appends. So such a scope is left out before any protocol object is named,
+    -- and a statement that deleted only such rows returns without planning
+    -- protocol access. The read is schema-qualified, and with row_security off
+    -- it refuses a role that row level security would filter rather than
+    -- seeing no organization; a role that may not read `organizations` is
+    -- refused outright.
     SELECT array_agg(changed.organization_id), array_agg(changed.customer_tenant_id)
       INTO changed_orgs, changed_tenants
-      FROM (SELECT DISTINCT organization_id, customer_tenant_id
-              FROM health_source_old_rows) AS changed;
+      FROM (SELECT DISTINCT deleted.organization_id, deleted.customer_tenant_id
+              FROM health_source_old_rows AS deleted
+             WHERE EXISTS (SELECT 1 FROM public.organizations AS parent WHERE parent.id = deleted.organization_id)) AS changed;
   ELSIF TG_OP = 'UPDATE' THEN
     SELECT array_agg(changed.organization_id), array_agg(changed.customer_tenant_id)
       INTO changed_orgs, changed_tenants
@@ -329,6 +343,58 @@ BEGIN
     END LOOP;
   END LOOP;
 END $$;
+-- haw70:provider-allowlist:begin
+-- THE TWO PURE HELPERS ARE LEFT OUT OF THE RESTRICTION BELOW, deliberately.
+-- The input invalidators call them on every firing -- the column list as they
+-- start, the projection for each updated row -- before they know whether a
+-- registered column changed, and a trigger function runs with its caller's
+-- rights. Restricting them refused a provider role's harmless writes: a write
+-- to an unregistered column, or a statement that changed no row. They keep
+-- only what a provider default already gave them: nothing here grants
+-- anything, on any database.
+--
+-- What makes that safe is checked here, at the commit that creates them, with
+-- or without a provider. Each must be the exact reviewed body (by digest),
+-- SECURITY INVOKER, IMMUTABLE or STABLE (either refuses a data-modifying
+-- statement), not set-returning, pinned to search_path pg_catalog, written in
+-- sql or plpgsql and owned by the applying role itself, and no grant on it,
+-- to any role, may carry a grant option. The registered database suite also
+-- runs both as a role that holds no privilege on any relation. Every table,
+-- sequence and mutating function this transaction creates is restricted below.
+DO $$
+DECLARE
+  allowlisted CONSTANT text[] := ARRAY[
+    ['public.tenant_health_input_columns(regclass)', '48ca3af764efd4444673b341a46966d62bbba4d2055285447b965ce87af4d32a'],
+    ['public.tenant_health_input_projection(jsonb, text[])', '5f1794546909002f975b70ef5133d87a0a27e73242d0840aa6b97177cc5694d1']
+  ];
+  entry text[];
+  helper_oid oid;
+  violation boolean;
+BEGIN
+  FOREACH entry SLICE 1 IN ARRAY allowlisted LOOP
+    helper_oid := pg_catalog.to_regprocedure(entry[1]);
+    SELECT NOT (p.prokind = 'f' AND NOT p.prosecdef AND NOT p.proretset
+                AND p.provolatile IN ('i', 's')
+                AND p.proconfig = ARRAY['search_path=pg_catalog']
+                AND l.lanname IN ('sql', 'plpgsql')
+                AND pg_catalog.pg_get_userbyid(p.proowner) = current_user
+                AND pg_catalog.encode(pg_catalog.sha256(
+                      pg_catalog.convert_to(p.prosrc, 'UTF8')), 'hex') = entry[2]
+                AND NOT EXISTS (
+                  SELECT 1 FROM pg_catalog.aclexplode(COALESCE(p.proacl,
+                           pg_catalog.acldefault('f', p.proowner))) AS a
+                   WHERE a.is_grantable))
+      INTO violation
+      FROM pg_catalog.pg_proc AS p
+      JOIN pg_catalog.pg_language AS l ON l.oid = p.prolang
+     WHERE p.oid = helper_oid;
+    IF helper_oid IS NULL OR violation IS DISTINCT FROM false THEN
+      RAISE EXCEPTION 'TENANT_HEALTH_PROVIDER_ALLOWLIST_VIOLATION' USING ERRCODE = '42501',
+        DETAIL = entry[1];
+    END IF;
+  END LOOP;
+END $$;
+-- haw70:provider-allowlist:end
 -- haw70:provider-restriction:begin
 -- A hosted provider's default privileges can give `service_role` every object
 -- the applying role creates in `public`. Remove that from the protocol objects
@@ -341,8 +407,6 @@ END $$;
 DO $$
 DECLARE
   targets CONSTANT text[] := ARRAY[
-    ['function', 'public.tenant_health_input_columns(regclass)'],
-    ['function', 'public.tenant_health_input_projection(jsonb, text[])'],
     ['function', 'public.tenant_health_invalidate_on_tenant_input_change()'],
     ['function', 'public.tenant_health_invalidate_on_tenant_update()']
   ];

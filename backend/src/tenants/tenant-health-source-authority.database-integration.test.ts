@@ -4939,8 +4939,12 @@ async function withRestrictedHealthWriter(
   const settings = await healthFunctionSettings(f.writer)
   assert.deepEqual(settings.map(row => row.proname), healthGuardFunctions)
   for (const row of settings) {
-    assert.equal(row.prosecdef, false)
-    assert.deepEqual(row.settings, ['row_security=off', 'search_path=pg_catalog'])
+    // The organization discard alone runs with its owner's rights, with
+    // pg_temp searched last; every other guard runs as its invoker.
+    const ownerRights = row.proname === 'tenant_health_discard_on_organization_delete'
+    assert.equal(row.prosecdef, ownerRights, row.proname)
+    assert.deepEqual(row.settings, ['row_security=off',
+      ownerRights ? 'search_path=pg_catalog, pg_temp' : 'search_path=pg_catalog'], row.proname)
   }
   const beginRestricted = async (sourcePolicy = true) => {
     await f.writer.query('BEGIN')
@@ -5041,6 +5045,30 @@ function authorityRlsError(functionName: typeof healthGuardFunctions[number]) {
   }
 }
 
+/**
+ * A DELETE PATH REFUSES AT ITS PARENT READ. Each statement-level DELETE path
+ * leaves out a scope whose organization the same statement deleted, by reading
+ * `public.organizations` before it names any protocol object. That read runs
+ * with `row_security = off`, so a role row level security applies to is
+ * refused there whatever its grants or policies ('rls'): PostgreSQL checks row
+ * security while it rewrites the query, before the executor checks the ACL. A
+ * role exempt from row level security but without SELECT is refused by the
+ * table ACL ('acl'). Either way the refusal names `organizations` and comes
+ * from the guard function, so nothing protocol-side was planned.
+ */
+function parentReadError(functionName: typeof healthGuardFunctions[number], cause: 'rls' | 'acl') {
+  return (error: unknown): boolean => {
+    assert.ok(sqlState('42501')(error))
+    assert.ok(error instanceof Error)
+    assert.equal(error.message, cause === 'rls'
+      ? 'query would be affected by row-level security policy for table "organizations"'
+      : 'permission denied for table organizations')
+    assert.ok('where' in error && String(error.where).includes(`${functionName}()`),
+      'The DELETE path\'s parent read must refuse, not an unrelated source ACL/policy')
+    return true
+  }
+}
+
 for (const source of ['audit', 'sync-state'] as const) {
   test(`HAW-70 ${source} authority RLS guard rejects real restricted writes and preserves owner invalidation`,
     { skip: !RUN, timeout: 60_000 }, async context => {
@@ -5097,12 +5125,16 @@ for (const source of ['audit', 'sync-state'] as const) {
         assert.deepEqual(await f.authority(f.observer, 0), before,
           'The committed negative control must retain the old current pointer for a privileged reader')
 
-        for (const mutation of [() => update('guarded'), () => insert(extraId),
-          () => f.writer.query(`DELETE FROM public.${table} WHERE id = $1`, [id])]) {
+        // The DELETE is refused one read EARLIER than the others, at its
+        // parent organization, which row level security would filter.
+        for (const [mutation, refusal] of [[() => update('guarded'), authorityRlsError(fn)],
+          [() => insert(extraId), authorityRlsError(fn)],
+          [() => f.writer.query(`DELETE FROM public.${table} WHERE id = $1`, [id]), parentReadError(fn, 'rls')],
+        ] as const) {
           await beginRestricted()
           assert.equal((await readSource(f.writer)).length, 1)
           await f.restrictedAuthorityHidden(f.writer, 0)
-          await assert.rejects(mutation(), authorityRlsError(fn))
+          await assert.rejects(mutation(), refusal)
           await f.writer.query('ROLLBACK')
           assert.deepEqual(await readSource(), staleSource)
           assert.deepEqual(await f.authority(f.observer, 0), before)
@@ -5238,17 +5270,19 @@ test('HAW-70 tenant lifecycle authority writes reject an RLS-dependent source wr
       'SELECT id FROM customer_tenants WHERE organization_id = $1 ORDER BY id', [scope.organizationId])).rows
     const tenantsBefore = await readTenants()
     await withRestrictedHealthWriter(f, 'customer_tenants', async beginRestricted => {
-      for (const [fn, mutation] of [
-        ['tenant_health_authorize_on_tenant_insert', () => f.writer.query(`INSERT INTO customer_tenants
+      // The tombstone reads the deleted tenant's parent organization before
+      // the authority, and is refused there.
+      for (const [mutation, refusal] of [
+        [() => f.writer.query(`INSERT INTO customer_tenants
           (id, organization_id, microsoft_tenant_id, updated_at) VALUES ($1, $2, $3, now())`,
-        [newTenant, scope.organizationId, randomUUID()])],
-        ['tenant_health_tombstone_on_tenant_delete', () => f.writer.query(
-          'DELETE FROM customer_tenants WHERE id = $1', [scope.tenantId])],
+        [newTenant, scope.organizationId, randomUUID()]), authorityRlsError('tenant_health_authorize_on_tenant_insert')],
+        [() => f.writer.query('DELETE FROM customer_tenants WHERE id = $1', [scope.tenantId]),
+          parentReadError('tenant_health_tombstone_on_tenant_delete', 'rls')],
       ] as const) {
         await beginRestricted()
         assert.equal((await f.writer.query('SELECT id FROM customer_tenants WHERE id = $1', [scope.tenantId])).rowCount, 1)
         await f.restrictedAuthorityHidden(f.writer, 0)
-        await assert.rejects(mutation(), authorityRlsError(fn))
+        await assert.rejects(mutation(), refusal)
         await f.writer.query('ROLLBACK')
         assert.deepEqual(await readTenants(), tenantsBefore)
         assert.deepEqual(await f.authority(f.observer, 0), before)
@@ -5271,15 +5305,20 @@ test('HAW-70 snapshot RLS and authority permissions fail closed while unrelated 
     const update = () => f.writer.query(`UPDATE tenant_entra_snapshots
       SET observed_at = observed_at + interval '1 minute' WHERE id = $1`, [id])
     await withRestrictedHealthWriter(f, 'tenant_entra_snapshots', async (beginRestricted, role) => {
-      const mutations = [update, () => insertHealthInputSnapshot(f, 0, 'RISKY_USERS'),
-        () => f.writer.query('DELETE FROM tenant_entra_snapshots WHERE id = $1', [id]),
-        () => f.writer.query(`UPDATE tenant_entra_snapshots SET resource_type = 'SECURITY_DEFAULTS' WHERE id = $1`, [id]),
-        () => f.writer.query(`UPDATE tenant_entra_snapshots SET resource_type = 'RISKY_USERS' WHERE id = $1`, [excludedId])]
-      for (const mutate of mutations) {
+      const authorityRefusal = authorityRlsError('tenant_health_invalidate_on_input_snapshot_change')
+      // The DELETE is refused one read earlier, at its parent organization.
+      const mutations = [[update, authorityRefusal], [() => insertHealthInputSnapshot(f, 0, 'RISKY_USERS'), authorityRefusal],
+        [() => f.writer.query('DELETE FROM tenant_entra_snapshots WHERE id = $1', [id]),
+          parentReadError('tenant_health_invalidate_on_input_snapshot_change', 'rls')],
+        [() => f.writer.query(`UPDATE tenant_entra_snapshots SET resource_type = 'SECURITY_DEFAULTS' WHERE id = $1`, [id]),
+          authorityRefusal],
+        [() => f.writer.query(`UPDATE tenant_entra_snapshots SET resource_type = 'RISKY_USERS' WHERE id = $1`, [excludedId]),
+          authorityRefusal]] as const
+      for (const [mutate, refusal] of mutations) {
         await beginRestricted()
         assert.equal((await f.writer.query('SELECT id FROM tenant_entra_snapshots WHERE id = $1', [id])).rowCount, 1)
         await f.restrictedAuthorityHidden(f.writer, 0)
-        await assert.rejects(mutate(), authorityRlsError('tenant_health_invalidate_on_input_snapshot_change'))
+        await assert.rejects(mutate(), refusal)
         await f.writer.query('ROLLBACK')
         assert.deepEqual(await readSource(), sourceBefore)
         assert.deepEqual(await f.authority(f.observer, 0), before)
@@ -5521,10 +5560,24 @@ test('HAW-70 truncation refuses source, parent cascade and multi-table operation
 // modelled identities and every grant -- and replay each block from its
 // migration's committed bytes. Nothing they create survives the transaction,
 // and they assert so. The staged upgrade observes the real commit boundaries.
+//
+// TWO PURE HELPERS ARE ALLOWLISTED, not restricted: the invalidators call them
+// on every write that changes a row, so restricting them refused harmless
+// provider writes. They keep exactly the provider's default EXECUTE, which
+// reaches no row and no private state; their creating transaction checks the
+// exact reviewed body and properties first. Every other private object --
+// every table, view, sequence and mutating function -- is restricted.
 
 const MIGRATIONS_DIRECTORY = fileURLToPath(new globalThis.URL('../../prisma/migrations/', import.meta.url))
 const RESTRICTION_BEGIN = '-- haw70:provider-restriction:begin\n'
 const RESTRICTION_END = '-- haw70:provider-restriction:end\n'
+const ALLOWLIST_BEGIN = '-- haw70:provider-allowlist:begin\n'
+const ALLOWLIST_END = '-- haw70:provider-allowlist:end\n'
+/** The two pure helpers that keep the provider default, written out. */
+const ALLOWLISTED = [
+  'function:public.tenant_health_input_columns(regclass)',
+  'function:public.tenant_health_input_projection(jsonb, text[])',
+] as const
 
 /** The thirteen HAW-70 transactions that create a private protocol object, in deployment order. */
 const RESTRICTING_MIGRATIONS = [
@@ -5579,11 +5632,47 @@ function providerRestrictions(): readonly ProviderRestriction[] {
   return found
 }
 
-/** The union of every block's targets: the 24 private protocol objects. */
+/** The union of every block's targets: the 22 restricted private protocol objects. */
 function restrictedTargets(restrictions: readonly ProviderRestriction[]): string[] {
   const targets = [...new Set(restrictions.flatMap(entry => entry.targets))].sort()
-  assert.equal(targets.length, 24, 'the blocks together name the 24 private objects')
+  assert.equal(targets.length, 22, 'the blocks together name the 22 restricted private objects')
+  for (const key of ALLOWLISTED) assert.ok(!targets.includes(key), `${key} is allowlisted, not restricted`)
   return targets
+}
+
+interface ProviderAllowlist {
+  readonly migration: string
+  readonly block: string
+  readonly entries: readonly string[]
+}
+
+/**
+ * The one allowlist guard, cut from its committed bytes at its markers and
+ * read from the WHOLE directory: in the migration that creates both helpers,
+ * directly before that migration's restriction, naming exactly the two.
+ */
+function providerAllowlist(): ProviderAllowlist {
+  const found: ProviderAllowlist[] = []
+  for (const migration of readdirSync(MIGRATIONS_DIRECTORY).filter(name => /^\d{14}_/.test(name)).sort()) {
+    const sql = readFileSync(`${MIGRATIONS_DIRECTORY}${migration}/migration.sql`, 'utf8')
+    const begins = sql.split(ALLOWLIST_BEGIN).length - 1
+    const ends = sql.split(ALLOWLIST_END).length - 1
+    if (begins === 0 && ends === 0) continue
+    assert.equal(begins, 1, `${migration}: exactly one allowlist begin marker`)
+    assert.equal(ends, 1, `${migration}: exactly one allowlist end marker`)
+    assert.equal(sql.indexOf(ALLOWLIST_END) + ALLOWLIST_END.length, sql.indexOf(RESTRICTION_BEGIN),
+      `${migration}: the guard sits directly before the restriction`)
+    const marked = sql.slice(sql.indexOf(ALLOWLIST_BEGIN), sql.indexOf(ALLOWLIST_END))
+    const block = marked.slice(marked.indexOf('DO $$\n')).trimEnd()
+    assert.match(block, /^DO \$\$\n/)
+    assert.match(block, /\nEND \$\$;$/)
+    const entries = [...block.matchAll(/^ {4}\['(public\.[^']+)', '[0-9a-f]{64}'\],?$/gm)]
+      .map(match => `function:${match[1]}`)
+    found.push({ migration, block, entries })
+  }
+  assert.deepEqual(found.map(entry => entry.migration), ['20261130190200_tenant_health_remaining_input_writers'])
+  assert.deepEqual([...found[0].entries].sort(), [...ALLOWLISTED])
+  return found[0]
 }
 
 /**
@@ -5672,6 +5761,7 @@ test('HAW-70 every creation transaction carries its provider restriction, applie
     try {
       const restrictions = providerRestrictions()
       const targets = restrictedTargets(restrictions)
+      const allowlist = providerAllowlist()
       for (const { migration, bytes } of restrictions) {
         const applied = await client.query<{ checksum: string }>(`SELECT checksum FROM _prisma_migrations
            WHERE migration_name = $1 AND finished_at IS NOT NULL AND rolled_back_at IS NULL`, [migration])
@@ -5684,10 +5774,12 @@ test('HAW-70 every creation transaction carries its provider restriction, applie
       // absent-role branch when its migration was applied.
       assert.equal((await client.query(`SELECT 1 FROM pg_roles WHERE rolname = 'service_role'`)).rowCount, 0)
       assert.deepEqual((await client.query<{ key: string }>(PRIVATE_FROM_CATALOG)).rows
-        .map(row => row.key).sort(), targets,
-      'the blocks name exactly the private objects the catalog holds')
+        .map(row => row.key).sort(), [...targets, ...ALLOWLISTED].sort(),
+      'the blocks and the allowlist together name exactly the private objects the catalog holds')
 
-      // Replayed with the role absent, they change nothing at all.
+      // Replayed with the role absent, they change nothing at all, and the
+      // guard -- which checks the helpers whether or not the role exists --
+      // accepts the helpers the registered job created.
       await client.query('BEGIN')
       const everyone = async () => ({
         access: (await client.query(ACCESS_FOR_ROLE, ['pg_database_owner'])).rows,
@@ -5699,7 +5791,10 @@ test('HAW-70 every creation transaction carries its provider restriction, applie
       })
       const before = await everyone()
       assert.ok(before.acl.length > 0 && before.functions.length > 0)
-      for (const { block } of restrictions) await client.query(block)
+      for (const { migration, block } of restrictions) {
+        if (migration === allowlist.migration) await client.query(allowlist.block)
+        await client.query(block)
+      }
       assert.deepEqual(await everyone(), before)
     } finally {
       try { await client.query('ROLLBACK') } finally { await client.end() }
@@ -5727,6 +5822,13 @@ test('HAW-70 each creation transaction\'s restriction removes a provider-like de
       // Owns a modelled authentication schema outside `public`, as a hosted
       // provider's auth service owns its own, and grants it to service_role.
       authAdmin: `haw70_provider_auth_admin_${suffix}`,
+      // Holds EXECUTE on the two allowlisted helpers and NO privilege on any
+      // relation: what the helpers can do without reading a row.
+      bare: `haw70_provider_bare_${suffix}`,
+      // Exempt from row level security, may DELETE from every source table,
+      // and may NOT read `organizations`: whose zero-row DELETE the emptiness
+      // checks keep free of the parent read.
+      parentless: `haw70_provider_parentless_${suffix}`,
     }
     const authSchema = `haw70_provider_auth_${suffix}`
     const probes = {
@@ -5736,7 +5838,20 @@ test('HAW-70 each creation transaction\'s restriction removes a provider-like de
     }
     const id = (name: string) => client.escapeIdentifier(name)
     const organizationId = randomUUID()
+    // An organization that never had a tenant, and one whose only tenant was
+    // deleted -- a dead authority, and an append committed after the
+    // tombstone's drain still in the log. Deleting either is preserved.
+    const emptyOrganizationId = randomUUID()
+    const historicalOrganizationId = randomUUID()
+    const historicalTenantId = randomUUID()
     const tenantId = randomUUID()
+    const connectionId = randomUUID()
+    // A second live tenant, in an organization no statement here deletes: the
+    // tenant a mixed statement deletes directly.
+    const survivingOrganizationId = randomUUID()
+    const survivingTenantId = randomUUID()
+    // Matches no row: the zero-row statements.
+    const absentId = randomUUID()
     const authUserId = randomUUID()
     const startingDefaults = (await client.query(DEFAULT_ACL)).rows
     try {
@@ -5746,7 +5861,9 @@ test('HAW-70 each creation transaction\'s restriction removes a provider-like de
       assert.equal((await client.query(`SELECT 1 FROM pg_roles WHERE rolname = 'service_role'`)).rowCount, 0)
       const restrictions = providerRestrictions()
       const targets = restrictedTargets(restrictions)
-      const privateKeys = new Set(targets)
+      const allowlist = providerAllowlist()
+      const allowlisted: readonly string[] = allowlist.entries
+      const privateKeys = new Set([...targets, ...allowlisted])
       const restriction = (migration: typeof RESTRICTING_MIGRATIONS[number]) =>
         restrictions.find(entry => entry.migration === migration)!
 
@@ -5756,6 +5873,25 @@ test('HAW-70 each creation transaction\'s restriction removes a provider-like de
           VALUES ($1, 'HAW-70 provider grant fixture', $2, now())`, [organizationId, `haw70-provider-${suffix}`])
         await client.query(`INSERT INTO customer_tenants (id, organization_id, microsoft_tenant_id, updated_at)
           VALUES ($1, $2, $3, now())`, [tenantId, organizationId, randomUUID()])
+        await client.query(`INSERT INTO tenant_connections (id, organization_id, customer_tenant_id, updated_at)
+          VALUES ($1, $2, $3, now())`, [connectionId, organizationId, tenantId])
+        await client.query(`INSERT INTO organizations (id, name, slug, updated_at)
+          VALUES ($1, 'HAW-70 provider never-tenanted fixture', $2, now())`,
+        [emptyOrganizationId, `haw70-provider-empty-${suffix}`])
+        await client.query(`INSERT INTO organizations (id, name, slug, updated_at)
+          VALUES ($1, 'HAW-70 provider historical fixture', $2, now())`,
+        [historicalOrganizationId, `haw70-provider-historical-${suffix}`])
+        await client.query(`INSERT INTO customer_tenants (id, organization_id, microsoft_tenant_id, updated_at)
+          VALUES ($1, $2, $3, now())`, [historicalTenantId, historicalOrganizationId, randomUUID()])
+        await client.query('DELETE FROM customer_tenants WHERE id = $1', [historicalTenantId])
+        await client.query(`INSERT INTO public.tenant_health_source_invalidations
+            (organization_id, customer_tenant_id, source_table) VALUES ($1, $2, 'directory_audit_logs')`,
+        [historicalOrganizationId, historicalTenantId])
+        await client.query(`INSERT INTO organizations (id, name, slug, updated_at)
+          VALUES ($1, 'HAW-70 provider surviving fixture', $2, now())`,
+        [survivingOrganizationId, `haw70-provider-surviving-${suffix}`])
+        await client.query(`INSERT INTO customer_tenants (id, organization_id, microsoft_tenant_id, updated_at)
+          VALUES ($1, $2, $3, now())`, [survivingTenantId, survivingOrganizationId, randomUUID()])
 
         // ---- THE PROVIDER MODEL ------------------------------------------
         await client.query('CREATE ROLE service_role NOLOGIN NOSUPERUSER NOINHERIT BYPASSRLS')
@@ -5808,14 +5944,19 @@ test('HAW-70 each creation transaction\'s restriction removes a provider-like de
           assert.equal(row.effective, true, key)
         }
         // NON-VACUITY: every private object is reachable before any block runs.
-        for (const key of targets) assert.equal(exposed.get(key)?.effective, true, `exposed ${key}`)
+        for (const key of privateKeys) assert.equal(exposed.get(key)?.effective, true, `exposed ${key}`)
 
         // ---- THE PROBE MATRIX --------------------------------------------
         const pending = async () => (await client.query<{ n: string }>(
           `SELECT count(*)::text AS n FROM public.tenant_health_source_invalidations
             WHERE organization_id = $1 AND customer_tenant_id = $2`, [organizationId, tenantId])).rows[0].n
+        // `appends`: a semantic input write, which must append exactly one
+        // invalidation. `counts`: a write that must append NONE. `unrelated`:
+        // not the protocol's to refuse. `allowlisted`: an allowlisted helper.
+        // Everything else names private state, or is a lifecycle change that
+        // must retire or create it.
         const operations: readonly { name: string; sql: string; params: unknown[]; appends?: true
-          unrelated?: true }[] = [
+          counts?: true; unrelated?: true; allowlisted?: true }[] = [
           { name: 'authority read', params: [tenantId],
             sql: 'SELECT count(*) FROM public.tenant_health_source_authorities WHERE customer_tenant_id = $1' },
           { name: 'effective state read', params: [tenantId],
@@ -5832,11 +5973,60 @@ test('HAW-70 each creation transaction\'s restriction removes a provider-like de
             sql: 'UPDATE public.tenant_health_source_authorities SET live = live WHERE customer_tenant_id = $1' },
           { name: 'publication function', params: [organizationId, tenantId],
             sql: 'SELECT authority_found FROM public.tenant_health_begin_publication($1::uuid, $2::uuid)' },
-          { name: 'input helper', params: [],
+          { name: 'input helper', params: [], allowlisted: true,
             sql: `SELECT public.tenant_health_input_columns('public.customer_tenants'::regclass)` },
+          { name: 'input projection helper', params: [], allowlisted: true,
+            sql: `SELECT public.tenant_health_input_projection('{"status": "CONNECTED"}'::jsonb, ARRAY['status'])` },
           { name: 'tenant input write', params: [tenantId, organizationId], appends: true,
             sql: `UPDATE public.customer_tenants SET display_name = 'HAW-70 provider probe'
                    WHERE id = $1 AND organization_id = $2` },
+          // LIFECYCLE: a tenant created or deleted must create or retire its
+          // state, so each is the protocol's -- also beside an organization's
+          // deletion in the same statement, when the tenant's own organization
+          // survives that statement.
+          { name: 'tenant insert', params: [organizationId],
+            sql: `INSERT INTO public.customer_tenants (id, organization_id, microsoft_tenant_id, updated_at)
+                  VALUES (gen_random_uuid(), $1, gen_random_uuid(), now())` },
+          { name: 'tenant delete', params: [tenantId, organizationId],
+            sql: 'DELETE FROM public.customer_tenants WHERE id = $1 AND organization_id = $2' },
+          { name: 'tenant delete beside another organization delete', params: [emptyOrganizationId, tenantId],
+            sql: `WITH organization AS (DELETE FROM public.organizations WHERE id = $1 RETURNING id)
+                  DELETE FROM public.customer_tenants WHERE id = $2` },
+          { name: 'organization delete beside a surviving tenant delete', params: [organizationId, survivingTenantId],
+            sql: `WITH organization AS (DELETE FROM public.organizations WHERE id = $1 RETURNING id)
+                  DELETE FROM public.customer_tenants WHERE id = $2` },
+          // PRESERVED: deleting an organization with no live tenant. Its
+          // cleanup -- nothing for the never-tenanted one; a dead authority
+          // and a post-drain append for the historical one -- is what the
+          // dropped cascade did, and runs with the discard owner's rights.
+          { name: 'never-tenanted organization delete', params: [emptyOrganizationId], unrelated: true,
+            sql: 'DELETE FROM public.organizations WHERE id = $1' },
+          { name: 'historical organization delete', params: [historicalOrganizationId], unrelated: true,
+            sql: 'DELETE FROM public.organizations WHERE id = $1' },
+          // PRESERVED: deleting an organization WITH its live tenant, alone or
+          // beside a direct deletion of that same tenant. The authority goes
+          // by its validated foreign key to the organization and the discard
+          // takes the appends, so every DELETE path the cascade reaches leaves
+          // out a scope whose organization this statement deleted and plans no
+          // protocol access for it.
+          { name: 'organization delete', params: [organizationId], unrelated: true,
+            sql: 'DELETE FROM public.organizations WHERE id = $1' },
+          { name: 'organization delete with its own tenant', params: [tenantId, organizationId], unrelated: true,
+            sql: `WITH tenant AS (DELETE FROM public.customer_tenants WHERE id = $1 RETURNING id)
+                  DELETE FROM public.organizations WHERE id = $2` },
+          // HARMLESS SOURCE WRITES, on the same tenant row and its connection:
+          // an unregistered column, and a statement that matches no row.
+          { name: 'harmless tenant write', params: [tenantId, organizationId], counts: true, unrelated: true,
+            sql: `UPDATE public.customer_tenants SET updated_at = updated_at + interval '1 second'
+                   WHERE id = $1 AND organization_id = $2` },
+          { name: 'harmless connection write', params: [connectionId], counts: true, unrelated: true,
+            sql: `UPDATE public.tenant_connections SET last_error_message = 'HAW-70 provider probe' WHERE id = $1` },
+          { name: 'zero-row tenant input write', params: [absentId], counts: true, unrelated: true,
+            sql: `UPDATE public.customer_tenants SET display_name = 'HAW-70 provider probe' WHERE id = $1` },
+          { name: 'zero-row tenant delete', params: [absentId], counts: true, unrelated: true,
+            sql: 'DELETE FROM public.customer_tenants WHERE id = $1' },
+          { name: 'zero-row organization delete', params: [absentId], counts: true, unrelated: true,
+            sql: 'DELETE FROM public.organizations WHERE id = $1' },
           // UNRELATED: main's own tables, and the modelled authentication schema.
           { name: 'unrelated read', params: [organizationId], unrelated: true,
             sql: 'SELECT count(*) FROM public.organizations WHERE id = $1' },
@@ -5853,13 +6043,13 @@ test('HAW-70 each creation transaction\'s restriction removes a provider-like de
         const attempt = async (chain: readonly string[], operation: typeof operations[number]) => {
           await client.query('SAVEPOINT provider_probe')
           try {
-            const before = operation.appends ? await pending() : null
+            const before = operation.appends || operation.counts ? await pending() : null
             for (const role of chain) await client.query(`SET LOCAL ROLE ${id(role)}`)
             await client.query(operation.sql, operation.params)
             if (before === null) return 'ok'
             await client.query('RESET ROLE')
             const appended = BigInt(await pending()) - BigInt(before)
-            return appended === 1n ? 'ok+append' : `ok+${appended}`
+            return appended === 0n ? 'ok' : appended === 1n ? 'ok+append' : `ok+${appended}`
           } catch (error) {
             const code = (error as { code?: unknown }).code
             return code === '42501' ? 'denied' : `error:${String(code)}`
@@ -5884,15 +6074,25 @@ test('HAW-70 each creation transaction\'s restriction removes a provider-like de
           }
           return result
         }
-        // `onPrivate` for the HAW-70 private objects, `onUnrelated` for the rest.
-        const profile = (onPrivate: string, onUnrelated: string) => Object.fromEntries(operations.map(operation =>
-          [operation.name, operation.unrelated ? onUnrelated
-            : operation.appends && onPrivate === 'ok' ? 'ok+append' : onPrivate]))
+        // `onPrivate` for the HAW-70 private objects and lifecycle changes,
+        // `onUnrelated` for the rest, `onAllowlisted` for the two helpers.
+        const profile = (onPrivate: string, onUnrelated: string, onAllowlisted = onPrivate) =>
+          Object.fromEntries(operations.map(operation =>
+            [operation.name, operation.unrelated ? onUnrelated : operation.allowlisted ? onAllowlisted
+              : operation.appends && onPrivate === 'ok' ? 'ok+append' : onPrivate]))
         const readerResidual = {
           'authority read': 'ok', 'effective state read': 'ok', 'append log read': 'ok',
           'reconciliation marker read': 'ok', 'observation sequence draw': 'denied',
           'append id sequence read': 'ok', 'authority write': 'denied', 'publication function': 'denied',
-          'input helper': 'denied', 'tenant input write': 'denied',
+          'input helper': 'denied', 'input projection helper': 'denied', 'tenant input write': 'denied',
+          'tenant insert': 'denied', 'tenant delete': 'denied',
+          'tenant delete beside another organization delete': 'denied',
+          'organization delete beside a surviving tenant delete': 'denied', 'organization delete': 'denied',
+          'organization delete with its own tenant': 'denied',
+          'never-tenanted organization delete': 'denied', 'historical organization delete': 'denied',
+          'harmless tenant write': 'denied',
+          'harmless connection write': 'denied', 'zero-row tenant input write': 'denied',
+          'zero-row tenant delete': 'denied', 'zero-row organization delete': 'denied',
           'unrelated read': 'ok', 'unrelated write': 'denied', 'auth read': 'ok', 'auth write': 'denied',
         }
         const exposedMatrix = await matrix()
@@ -5920,10 +6120,11 @@ test('HAW-70 each creation transaction\'s restriction removes a provider-like de
           try {
             if (setup !== undefined) await setup()
             await client.query(sql)
-            return { label, outcome: 'completed', detail: undefined, keys: (await access('service_role')) }
+            return { label, outcome: 'completed', code: undefined, detail: undefined,
+              keys: (await access('service_role')) }
           } catch (error) {
             return { label, outcome: String((error as Error).message),
-              detail: (error as { detail?: string }).detail, keys: null }
+              code: (error as { code?: string }).code, detail: (error as { detail?: string }).detail, keys: null }
           } finally {
             await client.query('ROLLBACK TO SAVEPOINT provider_mutation')
             await client.query('RELEASE SAVEPOINT provider_mutation')
@@ -5932,36 +6133,42 @@ test('HAW-70 each creation transaction\'s restriction removes a provider-like de
         const authority = restriction('20261109150300_tenant_health_source_authority_table')
         const ledger = restriction('20261130190000_tenant_health_source_invalidation_log')
         const writers = restriction('20261130190200_tenant_health_remaining_input_writers')
+        // Every refusal is asserted with its SQLSTATE and the target it names
+        // (the superuser refusal names none), so it is the listed object -- not
+        // an earlier one -- that tripped the stated arm.
+        const refusal = (result: { label: string; outcome: string; code?: string; detail?: string }) => {
+          assert.equal(result.code, '42501', `${result.label}: refused with insufficient_privilege`)
+          return [result.outcome, result.detail]
+        }
         // (a) A target its block forgets stays exposed, and only that one: the
         // catalog-derived set and the staged upgrade's boundary check find it.
-        const omittedLine = "    ['function', 'public.tenant_health_input_projection(jsonb, text[])'],\n"
+        // This control is a completion, not a refusal.
+        const omittedLine = "    ['function', 'public.tenant_health_invalidate_on_tenant_input_change()'],\n"
         assert.equal(writers.block.split(omittedLine).length, 2, 'the omitted target line exists once')
         const omission = await mutated('omitted target', edited('omitted target', writers.block, omittedLine, ''))
         assert.equal(omission.outcome, 'completed', 'the block cannot see what it does not list')
         assert.deepEqual(writers.targets.filter(key => {
           const row = omission.keys!.get(key)!
           return row.entries !== '' || row.effective
-        }), ['function:public.tenant_health_input_projection(jsonb, text[])'])
-        // (b) With the revoke disabled, the block's own postcondition refuses.
+        }), ['function:public.tenant_health_invalidate_on_tenant_input_change()'])
+        // (b) With the revoke disabled, the block's own postcondition refuses,
+        // at its first target.
         const revoke = /^ {4}EXECUTE pg_catalog\.format\('REVOKE ALL PRIVILEGES ON %s %s FROM service_role',\n[^;]*;\n/m
         assert.equal(authority.block.match(new RegExp(revoke.source, 'gm'))?.length, 1)
-        assert.equal((await mutated('revoke disabled',
-          edited('revoke disabled', authority.block, revoke, '    NULL;\n'))).outcome,
-        'TENANT_HEALTH_PROVIDER_GRANT_SURVIVES')
+        assert.deepEqual(refusal(await mutated('revoke disabled',
+          edited('revoke disabled', authority.block, revoke, '    NULL;\n'))),
+        ['TENANT_HEALTH_PROVIDER_GRANT_SURVIVES', 'public.tenant_health_source_authorities'])
         // (c) Access INHERITED through a membership survives any object revoke,
         // and the effective postcondition refuses it.
-        assert.equal((await mutated('inherited access', authority.block, async () => {
+        assert.deepEqual(refusal(await mutated('inherited access', authority.block, async () => {
           await client.query(`CREATE ROLE ${id(roles.holder)} NOLOGIN`)
           await client.query(`GRANT SELECT ON public.tenant_health_source_authorities TO ${id(roles.holder)}`)
           await client.query(`GRANT ${id(roles.holder)} TO service_role WITH INHERIT TRUE`)
-        })).outcome, 'TENANT_HEALTH_PROVIDER_ACCESS_SURVIVES')
+        })), ['TENANT_HEALTH_PROVIDER_ACCESS_SURVIVES', 'public.tenant_health_source_authorities'])
         // (d) A superuser provider role cannot be contained by object grants.
-        assert.equal((await mutated('superuser provider', authority.block, async () => {
+        assert.deepEqual(refusal(await mutated('superuser provider', authority.block, async () => {
           await client.query('ALTER ROLE service_role SUPERUSER')
-        })).outcome, 'TENANT_HEALTH_PROVIDER_ROLE_IS_SUPERUSER')
-        // Each refusal below also names the target it refused, so it is the
-        // listed object -- not an earlier one -- that tripped the stated arm.
-        const refusal = (result: { outcome: string; detail?: string }) => [result.outcome, result.detail]
+        })), ['TENANT_HEALTH_PROVIDER_ROLE_IS_SUPERUSER', undefined])
         // (e) A non-owner applying it would only WARN on each revoke; it refuses.
         assert.deepEqual(refusal(await mutated('non-owner applier', authority.block, async () => {
           await client.query(`SET LOCAL ROLE ${id(roles.inheritor)}`)
@@ -5979,15 +6186,16 @@ test('HAW-70 each creation transaction\'s restriction removes a provider-like de
         // whatever is revoked. The applier is a superuser here, so neither the
         // missing-object nor the non-owner arm can be what refuses.
         assert.deepEqual(refusal(await mutated('provider-owned target', writers.block, async () => {
-          await client.query('ALTER FUNCTION public.tenant_health_input_projection(jsonb, text[]) OWNER TO service_role')
-        })), ['TENANT_HEALTH_PROVIDER_TARGET_UNRESTRICTABLE', 'public.tenant_health_input_projection(jsonb, text[])'])
+          await client.query('ALTER FUNCTION public.tenant_health_invalidate_on_tenant_input_change() OWNER TO service_role')
+        })), ['TENANT_HEALTH_PROVIDER_TARGET_UNRESTRICTABLE',
+          'public.tenant_health_invalidate_on_tenant_input_change()'])
         // (i) and (j): the effective postcondition on a FUNCTION and on a
         // SEQUENCE target, each through access inherited from a holder.
         assert.deepEqual(refusal(await mutated('inherited function access', writers.block, async () => {
           await client.query(`CREATE ROLE ${id(roles.holder)} NOLOGIN`)
-          await client.query(`GRANT EXECUTE ON FUNCTION public.tenant_health_input_columns(regclass) TO ${id(roles.holder)}`)
+          await client.query(`GRANT EXECUTE ON FUNCTION public.tenant_health_invalidate_on_tenant_update() TO ${id(roles.holder)}`)
           await client.query(`GRANT ${id(roles.holder)} TO service_role WITH INHERIT TRUE`)
-        })), ['TENANT_HEALTH_PROVIDER_ACCESS_SURVIVES', 'public.tenant_health_input_columns(regclass)'])
+        })), ['TENANT_HEALTH_PROVIDER_ACCESS_SURVIVES', 'public.tenant_health_invalidate_on_tenant_update()'])
         assert.deepEqual(refusal(await mutated('inherited sequence access', authority.block, async () => {
           await client.query(`CREATE ROLE ${id(roles.holder)} NOLOGIN`)
           await client.query(`GRANT USAGE ON SEQUENCE public.tenant_health_observation_sequence TO ${id(roles.holder)}`)
@@ -6005,12 +6213,81 @@ test('HAW-70 each creation transaction\'s restriction removes a provider-like de
           await client.query('GRANT SELECT (organization_id) ON public.tenant_health_source_authorities TO service_role')
           await client.query('RESET ROLE')
         })), ['TENANT_HEALTH_PROVIDER_GRANT_SURVIVES', 'public.tenant_health_source_authorities'])
+        // (l) The COLUMN arm of the effective postcondition: a column grant
+        // INHERITED from a holder gives no table-level privilege, so only
+        // `has_any_column_privilege` can see it -- and (l') with that arm
+        // removed, the same access commits unseen, so the arm is load-bearing.
+        const inheritedColumn = async () => {
+          await client.query(`CREATE ROLE ${id(roles.holder)} NOLOGIN`)
+          await client.query(`GRANT SELECT (organization_id) ON public.tenant_health_source_authorities TO ${id(roles.holder)}`)
+          await client.query(`GRANT ${id(roles.holder)} TO service_role WITH INHERIT TRUE`)
+        }
+        assert.deepEqual(refusal(await mutated('inherited column access', authority.block, inheritedColumn)),
+          ['TENANT_HEALTH_PROVIDER_ACCESS_SURVIVES', 'public.tenant_health_source_authorities'])
+        const columnArm = /\n {11}OR pg_catalog\.has_any_column_privilege\(provider_oid, target_oid,\n {16}'SELECT, INSERT, UPDATE, REFERENCES'\)/
+        assert.equal(authority.block.match(new RegExp(columnArm.source, 'g'))?.length, 1)
+        const unseen = await mutated('column arm removed',
+          edited('column arm removed', authority.block, columnArm, ''), inheritedColumn)
+        assert.equal(unseen.outcome, 'completed')
+        assert.equal(unseen.keys!.get('table:public.tenant_health_source_authorities')?.effective, true)
+
+        // ---- THE ALLOWLIST GUARD, each property it checks ----------------
+        // The real helpers pass it; each weakening below is refused with the
+        // helper it names, inside the creating transaction, before COMMIT.
+        assert.equal((await mutated('allowlist as committed', allowlist.block)).outcome, 'completed')
+        const helperDigest = async (identity: string) => (await client.query<{ digest: string }>(
+          `SELECT encode(sha256(convert_to(prosrc, 'UTF8')), 'hex') AS digest FROM pg_proc
+            WHERE oid = $1::regprocedure`, [identity])).rows[0].digest
+        for (const [label, setup, refused] of [
+          ['a volatile helper', 'ALTER FUNCTION public.tenant_health_input_columns(regclass) VOLATILE',
+            'public.tenant_health_input_columns(regclass)'],
+          ['a SECURITY DEFINER helper',
+            'ALTER FUNCTION public.tenant_health_input_projection(jsonb, text[]) SECURITY DEFINER',
+            'public.tenant_health_input_projection(jsonb, text[])'],
+          ['a widened search_path',
+            'ALTER FUNCTION public.tenant_health_input_columns(regclass) SET search_path = public, pg_catalog',
+            'public.tenant_health_input_columns(regclass)'],
+          ['a changed body', `CREATE OR REPLACE FUNCTION public.tenant_health_input_projection(row_data jsonb, relevant text[])
+            RETURNS jsonb LANGUAGE plpgsql IMMUTABLE SET search_path = pg_catalog AS $body$
+            BEGIN RETURN row_data; END $body$`, 'public.tenant_health_input_projection(jsonb, text[])'],
+          ['a grant option to the provider',
+            'GRANT EXECUTE ON FUNCTION public.tenant_health_input_columns(regclass) TO service_role WITH GRANT OPTION',
+            'public.tenant_health_input_columns(regclass)'],
+        ] as const) {
+          assert.deepEqual(refusal(await mutated(label, allowlist.block, async () => { await client.query(setup) })),
+            ['TENANT_HEALTH_PROVIDER_ALLOWLIST_VIOLATION', refused], label)
+        }
+        // Neither the provider nor a superuser applier is special: a grant
+        // option held by ANY role, and a helper owned by any role but the
+        // applying one -- which a superuser applier can act as -- are refused.
+        for (const [label, statement, refused] of [
+          ['a grant option to another role',
+            'GRANT EXECUTE ON FUNCTION public.tenant_health_input_columns(regclass) TO %s WITH GRANT OPTION',
+            'public.tenant_health_input_columns(regclass)'],
+          ['a helper owned by another role',
+            'ALTER FUNCTION public.tenant_health_input_projection(jsonb, text[]) OWNER TO %s',
+            'public.tenant_health_input_projection(jsonb, text[])'],
+        ] as const) {
+          assert.deepEqual(refusal(await mutated(label, allowlist.block, async () => {
+            await client.query(`CREATE ROLE ${id(roles.holder)} NOLOGIN`)
+            await client.query(statement.replace('%s', id(roles.holder)))
+          })), ['TENANT_HEALTH_PROVIDER_ALLOWLIST_VIOLATION', refused], label)
+        }
+        // A MUTATING helper cannot be allowlisted even with its exact digest:
+        // it is volatile, so the guard refuses it.
+        const mutating = 'public.tenant_health_invalidate_on_tenant_update()'
+        assert.deepEqual(refusal(await mutated('a mutating helper allowlisted', edited('a mutating helper allowlisted',
+          allowlist.block, "  allowlisted CONSTANT text[] := ARRAY[\n",
+          `  allowlisted CONSTANT text[] := ARRAY[\n    ['${mutating}', '${await helperDigest(mutating)}'],\n`))),
+        ['TENANT_HEALTH_PROVIDER_ALLOWLIST_VIOLATION', mutating])
 
         // ---- EACH TRANSACTION'S BLOCK, in deployment order ----------------
         // Replayed against the real objects, after each block exactly the
         // objects THAT BLOCK AND ITS PREDECESSORS LIST are restricted; those
-        // listed later are untouched and still carry the default; nothing
-        // outside the private set moved. That each list is exactly what its
+        // listed later are untouched and still carry the default; the two
+        // allowlisted helpers hold exactly the default throughout, and their
+        // guard runs where their transaction runs it; nothing outside the
+        // private set moved. That each list is exactly what its
         // own transaction creates is read from the bytes by the runner suite's
         // static check, and the committed boundaries of a real deployment are
         // observed by the staged upgrade; this replay does not itself observe
@@ -6023,9 +6300,18 @@ test('HAW-70 each creation transaction\'s restriction removes a provider-like de
         assert.ok(untouched.some(row => row.key === 'table:public.tenant_health_snapshots'))
         const restricted = new Set<string>()
         for (const { migration, block, targets: own } of restrictions) {
+          if (migration === allowlist.migration) await client.query(allowlist.block)
           await client.query(block)
           for (const key of own) restricted.add(key)
           const now = await access('service_role')
+          for (const key of allowlisted) {
+            const row = now.get(key)
+            assert.ok(row !== undefined, key)
+            assert.equal(row.entries, providerDefault(key, applier.name), `${migration}: ${key} keeps exactly the default`)
+            assert.equal(row.column_entries, 0, `${migration}: ${key}`)
+            assert.equal(row.effective, true, `${migration}: ${key} stays executable`)
+            assert.equal(row.owner, applier.name, `${migration}: ${key} is owned by the applying role`)
+          }
           for (const key of targets) {
             const row = now.get(key)
             assert.ok(row !== undefined, key)
@@ -6046,20 +6332,357 @@ test('HAW-70 each creation transaction\'s restriction removes a provider-like de
         assert.deepEqual((await client.query(DEFAULT_ACL)).rows, modelledDefaults,
           'no default privilege changed')
         assert.deepEqual((await client.query<{ key: string }>(PRIVATE_FROM_CATALOG)).rows
-          .map(row => row.key).sort(), targets)
+          .map(row => row.key).sort(), [...privateKeys].sort())
         for (const [label, role] of [['inheritor', roles.inheritor],
           ['authenticator', roles.authenticator]] as const) {
           const reach = await access(role)
           for (const key of targets) assert.equal(reach.get(key)?.effective, false, `${label}: ${key}`)
+          for (const key of allowlisted) {
+            assert.equal(reach.get(key)?.effective, role === roles.inheritor, `${label}: ${key}`)
+          }
+        }
+
+        // ---- THE ALLOWLIST GRANTS NO PRIVATE-STATE AUTHORITY --------------
+        // Of all 24 private objects, service_role reaches exactly the two
+        // helpers, by EXECUTE alone.
+        const providerReach = await access('service_role')
+        assert.deepEqual([...privateKeys].filter(key => providerReach.get(key)!.effective).sort(), [...ALLOWLISTED])
+        // What the catalog says each helper is: a plain function, not
+        // set-returning, non-volatile, SECURITY INVOKER, pinned to pg_catalog,
+        // in sql or plpgsql, owned by the applying role.
+        assert.deepEqual((await client.query(`SELECT p.oid::regprocedure::text AS identity, p.prokind::text AS kind,
+            p.proretset AS set_returning, p.provolatile::text AS volatility, p.prosecdef AS definer,
+            p.proconfig::text AS config, l.lanname AS language, pg_get_userbyid(p.proowner) AS owner
+          FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang
+          WHERE p.oid IN ('public.tenant_health_input_columns(regclass)'::regprocedure,
+                          'public.tenant_health_input_projection(jsonb, text[])'::regprocedure)
+          ORDER BY 1`)).rows, [
+          { identity: 'tenant_health_input_columns(regclass)', kind: 'f', set_returning: false, volatility: 's',
+            definer: false, config: '{search_path=pg_catalog}', language: 'sql', owner: applier.name },
+          { identity: 'tenant_health_input_projection(jsonb,text[])', kind: 'f', set_returning: false,
+            volatility: 'i', definer: false, config: '{search_path=pg_catalog}', language: 'plpgsql',
+            owner: applier.name },
+        ])
+        // ---- THE HELPERS READ NO ROW ---------------------------------------
+        // A role holding EXECUTE on the two helpers and NO privilege on any
+        // relation runs both -- deterministically, twice -- while it cannot
+        // read a customer or a protocol row. Being SECURITY INVOKER, a helper
+        // that read a row would need that role's privilege and fail here.
+        await client.query(`CREATE ROLE ${id(roles.bare)} NOLOGIN NOSUPERUSER NOINHERIT`)
+        await client.query(`GRANT USAGE ON SCHEMA public TO ${id(roles.bare)}`)
+        await client.query(`GRANT EXECUTE ON FUNCTION public.tenant_health_input_columns(regclass),
+          public.tenant_health_input_projection(jsonb, text[]) TO ${id(roles.bare)}`)
+        await client.query('SAVEPOINT allowlist_bare')
+        try {
+          await client.query(`SET LOCAL ROLE ${id(roles.bare)}`)
+          const helperCalls = `SELECT public.tenant_health_input_columns('public.customer_tenants'::regclass)::text AS columns,
+              public.tenant_health_input_columns('public.organizations'::regclass)::text AS unregistered,
+              public.tenant_health_input_projection('{"status": "CONNECTED", "other": 1}'::jsonb,
+                ARRAY['status'])::text AS projection`
+          const first = (await client.query(helperCalls)).rows
+          assert.deepEqual(first, [{
+            columns: '{organization_id,id,microsoft_tenant_id,display_name,primary_domain,status}',
+            unregistered: null, projection: '{"status": "CONNECTED"}' }])
+          assert.deepEqual((await client.query(helperCalls)).rows, first)
+          for (const relation of ['public.customer_tenants', 'public.tenant_health_source_authorities',
+            'public.tenant_health_source_invalidations']) {
+            await client.query('SAVEPOINT allowlist_bare_read')
+            await assert.rejects(client.query(`SELECT 1 FROM ${relation} LIMIT 1`),
+              (error: { code?: string }) => error.code === '42501', relation)
+            await client.query('ROLLBACK TO SAVEPOINT allowlist_bare_read')
+          }
+        } finally {
+          await client.query('ROLLBACK TO SAVEPOINT allowlist_bare')
+          await client.query('RELEASE SAVEPOINT allowlist_bare')
+        }
+
+        // ---- A NO-OP STATEMENT ON EVERY PARTICIPATING TRIGGER CLASS --------
+        // Each source table's statement-level HAW-70 triggers still fire on a
+        // statement that changes no row, with empty transition tables. Every
+        // one must return before naming private state, so service_role keeps
+        // them all.
+        const sourceTriggers = (await client.query<{ table: string; event: string; fn: string }>(`
+          SELECT c.relname AS table, e.event, p.proname AS fn
+            FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_proc p ON p.oid = t.tgfoid
+            CROSS JOIN LATERAL (VALUES (4, 'INSERT'), (8, 'DELETE'), (16, 'UPDATE')) AS e(bit, event)
+           WHERE NOT t.tgisinternal AND c.relnamespace = 'public'::regnamespace
+             AND starts_with(p.proname, 'tenant_health_') AND NOT starts_with(c.relname, 'tenant_health_')
+             AND t.tgtype & e.bit = e.bit AND t.tgtype & 1 = 0 AND t.tgtype & 2 = 0
+           ORDER BY 1, 2, 3`)).rows
+        const sourceTables = ['customer_tenants', 'directory_audit_logs', 'm365_activity_subscriptions', 'organizations',
+          'sync_states', 'tenant_collection_field_states', 'tenant_connections', 'tenant_entra_snapshots', 'tenant_licenses']
+        assert.deepEqual([...new Set(sourceTriggers.map(row => row.table))].sort(), sourceTables,
+          'every source table carrying a HAW-70 statement trigger is probed')
+        assert.deepEqual([...new Set(sourceTriggers.map(row => row.fn))].sort(), [
+          'tenant_health_discard_on_organization_delete', 'tenant_health_invalidate_on_audit_change',
+          'tenant_health_invalidate_on_input_snapshot_change', 'tenant_health_invalidate_on_sync_state_change',
+          'tenant_health_invalidate_on_tenant_input_change', 'tenant_health_invalidate_on_tenant_update',
+          'tenant_health_tombstone_on_tenant_delete'], 'every statement-level trigger function class is reached')
+        const noOp = (table: string, event: string) => event === 'INSERT'
+          ? `INSERT INTO public.${id(table)} SELECT * FROM public.${id(table)} WHERE false`
+          : event === 'UPDATE' ? `UPDATE public.${id(table)} SET id = id WHERE false`
+            : `DELETE FROM public.${id(table)} WHERE false`
+        const asProvider = async (chain: readonly string[], sql: string, params: unknown[] = []) => {
+          await client.query('SAVEPOINT provider_no_op')
+          try {
+            for (const role of chain) await client.query(`SET LOCAL ROLE ${id(role)}`)
+            return { code: 'ok', rows: (await client.query(sql, params)).rowCount, message: '' }
+          } catch (error) {
+            return { code: String((error as { code?: unknown }).code),
+              rows: null, message: String((error as Error).message) }
+          } finally {
+            await client.query('ROLLBACK TO SAVEPOINT provider_no_op')
+            await client.query('RELEASE SAVEPOINT provider_no_op')
+          }
+        }
+        for (const [label, chain] of [['service_role', ['service_role']],
+          ['inheritor of service_role', [roles.inheritor]],
+          ['authenticator SET ROLE service_role', [roles.authenticator, 'service_role']]] as const) {
+          for (const { table, event } of sourceTriggers) {
+            assert.deepEqual(await asProvider(chain, noOp(table, event)), { code: 'ok', rows: 0, message: '' },
+              `${label}: no-op ${event} on ${table}`)
+          }
+        }
+        // NEGATIVE CONTROLS: each early return, and the allowlist, is what
+        // keeps a no-op or harmless statement free of private state. Without
+        // it the SAME statement is refused on a private object. The discard
+        // runs with its owner's rights, so its early return guards a zero-row
+        // statement only when it runs as the invoker: its control removes both.
+        // The tombstone's emptiness check is backed by its return when no
+        // deleted tenant's organization survives -- an empty statement leaves
+        // none -- so its control removes both of those.
+        const withoutEarlyReturn = async (fn: string, transition: string) => {
+          const definition = (await client.query<{ sql: string }>(
+            'SELECT pg_get_functiondef($1::regprocedure) AS sql', [fn])).rows[0].sql
+          const emptiness = edited(`${fn} without its early return`, definition, new RegExp(String.raw`\n  IF NOT EXISTS \(SELECT 1 FROM ${transition}\) THEN\n    RETURN NULL;\n  END IF;`), '')
+          const survival = new RegExp(String.raw`\n  IF NOT EXISTS \(SELECT 1 FROM ${transition} AS deleted\n +WHERE EXISTS \(SELECT 1 FROM public\.organizations AS parent WHERE parent\.id = deleted\.organization_id\)\) THEN\n    RETURN NULL;\n  END IF;`)
+          const replaced = survival.test(emptiness)
+            ? edited(`${fn} without its survival return`, emptiness, survival, '') : emptiness
+          return replaced.includes('\n SECURITY DEFINER\n')
+            ? edited(`${fn} as the invoker`, replaced, '\n SECURITY DEFINER\n', '\n SECURITY INVOKER\n') : replaced
+        }
+        for (const [fn, transition, statement] of [
+          ['public.tenant_health_discard_on_organization_delete()', 'organization_deleted_rows',
+            'DELETE FROM public.organizations WHERE false'],
+          ['public.tenant_health_tombstone_on_tenant_delete()', 'tenant_deleted_rows',
+            'DELETE FROM public.customer_tenants WHERE false'],
+        ] as const) {
+          const replaced = await withoutEarlyReturn(fn, transition)
+          await client.query('SAVEPOINT early_return_control')
+          try {
+            await client.query(replaced)
+            const refused = await asProvider(['service_role'], statement)
+            assert.equal(refused.code, '42501', `${fn}: without its early return a no-op is refused`)
+            assert.match(refused.message, /^permission denied for (table|sequence|view) tenant_health_/)
+          } finally {
+            await client.query('ROLLBACK TO SAVEPOINT early_return_control')
+            await client.query('RELEASE SAVEPOINT early_return_control')
+          }
+        }
+        // ---- EVERY VERSION A STOPPED DEPLOYMENT CAN LEAVE INSTALLED --------
+        // Between two committed migrations the source triggers run whatever
+        // version of each function the last commit installed, not the final
+        // one. Each version of each statement-level source function, replayed
+        // from its migration's committed bytes, keeps every no-op statement
+        // free of private state. Where a version names private state before
+        // it reads a transition row, its early returns are load-bearing -- the
+        // same no-op is refused without them -- and the version still refuses
+        // its semantic change. The versions that touch the authority only
+        // inside a loop over the transition rows, or only for scopes collected
+        // from them, need none: an empty statement never plans that access.
+        //
+        // EVERY DELETE PATH, IN EVERY VERSION, also leaves out a scope whose
+        // organization the statement deleted, by one exact read of
+        // `organizations`, before any protocol access. So in each version the
+        // populated organization's cascade applies for service_role, and is
+        // refused with that version's read neutralized; a DELETE whose
+        // organization survives is still refused; and a zero-row DELETE by a
+        // role that cannot read `organizations` applies, because an emptiness
+        // check runs before the read -- without those checks it is refused at
+        // the read. This replays function bodies against the final relations
+        // and grants; the committed boundaries themselves are observed by the
+        // staged upgrade.
+        const versionPattern = /^CREATE (?:OR REPLACE )?FUNCTION public\.(tenant_health_\w+)\(\)\nRETURNS trigger\n[\s\S]*?\n\$\$;$/gm
+        const statementFunctions = new Set(sourceTriggers.map(row => row.fn))
+        const versions = readdirSync(MIGRATIONS_DIRECTORY).filter(name => /^\d{14}_/.test(name)).sort()
+          .flatMap(migration => [...readFileSync(`${MIGRATIONS_DIRECTORY}${migration}/migration.sql`, 'utf8')
+            .matchAll(versionPattern)].filter(match => statementFunctions.has(match[1])).map(match => ({
+            migration, fn: match[1],
+            sql: match[0].replace(/^CREATE (?:OR REPLACE )?FUNCTION/, 'CREATE OR REPLACE FUNCTION') })))
+        assert.deepEqual(versions.map(version => `${version.migration.slice(0, 14)} ${version.fn}`), [
+          '20261113021500 tenant_health_tombstone_on_tenant_delete',
+          '20261113031300 tenant_health_invalidate_on_audit_change',
+          '20261114191500 tenant_health_invalidate_on_sync_state_change',
+          '20261116024500 tenant_health_invalidate_on_input_snapshot_change',
+          '20261130190000 tenant_health_discard_on_organization_delete',
+          '20261130190100 tenant_health_tombstone_on_tenant_delete',
+          '20261130190200 tenant_health_invalidate_on_tenant_input_change',
+          '20261130190200 tenant_health_invalidate_on_tenant_update',
+          '20261130190300 tenant_health_invalidate_on_audit_change',
+          '20261130190300 tenant_health_invalidate_on_sync_state_change',
+          '20261130190300 tenant_health_invalidate_on_input_snapshot_change',
+          '20261203120000 tenant_health_tombstone_on_tenant_delete',
+        ])
+        const PARENT = 'EXISTS (SELECT 1 FROM public.organizations AS parent WHERE parent.id = deleted.organization_id)'
+        const emptinessChecks = /\n *IF NOT EXISTS \(SELECT 1 FROM \w+_rows(?:\n *WHERE resource_type IN \('AUTH_REGISTRATIONS', 'RISKY_USERS'\))?\) THEN\n *RETURN NULL;\n *END IF;/g
+        const survivalReturns = /\n *IF NOT EXISTS \(SELECT 1 FROM \w+_rows AS deleted\n *WHERE EXISTS \(SELECT 1 FROM public\.organizations AS parent WHERE parent\.id = deleted\.organization_id\)\) THEN\n *RETURN NULL;\n *END IF;/g
+        const triggersOf = (fn: string) => sourceTriggers.filter(row => row.fn === fn)
+        const versionLabel = (version: typeof versions[number]) => `${version.migration.slice(0, 14)} ${version.fn}`
+        const filtered = versions.filter(version => version.sql.includes(PARENT)).map(versionLabel)
+        assert.deepEqual(filtered, versions.filter(version => version.fn !== 'tenant_health_discard_on_organization_delete'
+          && triggersOf(version.fn).some(row => row.event === 'DELETE')).map(versionLabel),
+        'every version of every DELETE path the cascade reaches reads the parent organization')
+        assert.deepEqual(filtered, [
+          '20261113021500 tenant_health_tombstone_on_tenant_delete',
+          '20261113031300 tenant_health_invalidate_on_audit_change',
+          '20261114191500 tenant_health_invalidate_on_sync_state_change',
+          '20261116024500 tenant_health_invalidate_on_input_snapshot_change',
+          '20261130190100 tenant_health_tombstone_on_tenant_delete',
+          '20261130190200 tenant_health_invalidate_on_tenant_input_change',
+          '20261130190300 tenant_health_invalidate_on_audit_change',
+          '20261130190300 tenant_health_invalidate_on_sync_state_change',
+          '20261130190300 tenant_health_invalidate_on_input_snapshot_change',
+          '20261203120000 tenant_health_tombstone_on_tenant_delete',
+        ])
+        const semanticChange: Record<string, { sql: string; params: unknown[] }> = {
+          tenant_health_tombstone_on_tenant_delete: { params: [tenantId, organizationId],
+            sql: 'DELETE FROM public.customer_tenants WHERE id = $1 AND organization_id = $2' },
+          tenant_health_invalidate_on_audit_change: { params: [organizationId, tenantId],
+            sql: `INSERT INTO public.directory_audit_logs (id, organization_id, customer_tenant_id,
+                    microsoft_audit_id, event_date_time, activity_display_name, raw, expires_at)
+                  VALUES (gen_random_uuid(), $1, $2, gen_random_uuid()::text, now(), 'HAW-70 provider probe',
+                    '{}'::jsonb, now() + interval '1 day')` },
+        }
+        // A DELETE of a row whose organization survives, one per family.
+        const survivingDelete: Record<string, { sql: string; params: unknown[] }> = {
+          tenant_health_tombstone_on_tenant_delete: { params: [tenantId],
+            sql: 'DELETE FROM public.customer_tenants WHERE id = $1' },
+          tenant_health_invalidate_on_audit_change: { params: [tenantId],
+            sql: 'DELETE FROM public.directory_audit_logs WHERE customer_tenant_id = $1' },
+          tenant_health_invalidate_on_sync_state_change: { params: [tenantId],
+            sql: 'DELETE FROM public.sync_states WHERE customer_tenant_id = $1' },
+          tenant_health_invalidate_on_input_snapshot_change: { params: [tenantId],
+            sql: 'DELETE FROM public.tenant_entra_snapshots WHERE customer_tenant_id = $1' },
+          tenant_health_invalidate_on_tenant_input_change: { params: [connectionId],
+            sql: 'DELETE FROM public.tenant_connections WHERE id = $1' },
+        }
+        // One row of every family under the populated organization, so its
+        // cascade reaches each DELETE path. Seeded by the owner inside the
+        // replay's own savepoint, before a version is installed.
+        const seedFamilies = async () => {
+          await client.query(`INSERT INTO public.directory_audit_logs (id, organization_id, customer_tenant_id,
+              microsoft_audit_id, event_date_time, activity_display_name, raw, expires_at)
+            VALUES (gen_random_uuid(), $1, $2, gen_random_uuid()::text, now(), 'HAW-70 provider cascade',
+              '{}'::jsonb, now() + interval '1 day')`, [organizationId, tenantId])
+          await client.query(`INSERT INTO public.sync_states (id, organization_id, customer_tenant_id, resource_type, updated_at)
+            VALUES (gen_random_uuid(), $1, $2, 'USERS', now())`, [organizationId, tenantId])
+          await client.query(`INSERT INTO public.tenant_entra_snapshots (id, organization_id, customer_tenant_id,
+              resource_type, payload, observed_at, updated_at)
+            VALUES (gen_random_uuid(), $1, $2, 'AUTH_REGISTRATIONS', '[]'::jsonb, now(), now())`,
+          [organizationId, tenantId])
+        }
+        const deleteTables = [...new Set(sourceTriggers.filter(row => row.event === 'DELETE'
+          && row.table !== 'organizations').map(row => row.table))]
+        await client.query(`CREATE ROLE ${id(roles.parentless)} NOLOGIN NOSUPERUSER NOINHERIT BYPASSRLS`)
+        await client.query(`GRANT USAGE ON SCHEMA public TO ${id(roles.parentless)}`)
+        await client.query(`GRANT DELETE ON ${deleteTables.map(table => `public.${id(table)}`).join(', ')}
+          TO ${id(roles.parentless)}`)
+        await client.query(`GRANT EXECUTE ON FUNCTION public.tenant_health_input_columns(regclass),
+          public.tenant_health_input_projection(jsonb, text[]) TO ${id(roles.parentless)}`)
+        const privateRefusal = /^permission denied for (table|sequence|view) tenant_health_/
+        const strippedRefusals: Record<string, string[]> = {}
+        for (const version of versions) {
+          const name = versionLabel(version)
+          await client.query('SAVEPOINT installed_version')
+          try {
+            await seedFamilies()
+            await client.query(version.sql)
+            for (const { table, event } of triggersOf(version.fn)) {
+              assert.deepEqual(await asProvider(['service_role'], noOp(table, event)),
+                { code: 'ok', rows: 0, message: '' }, `${name}: no-op ${event} on ${table}`)
+            }
+            if (version.sql.includes(PARENT)) {
+              const direct = survivingDelete[version.fn]
+              const refused = await asProvider(['service_role'], direct.sql, direct.params)
+              assert.equal(refused.code, '42501', `${name}: a DELETE whose organization survives`)
+              assert.match(refused.message, privateRefusal, name)
+              assert.deepEqual(await asProvider(['service_role'], 'DELETE FROM public.organizations WHERE id = $1',
+                [organizationId]), { code: 'ok', rows: 1, message: '' }, `${name}: the populated organization's cascade`)
+              for (const { table } of triggersOf(version.fn).filter(row => row.event === 'DELETE')) {
+                assert.deepEqual(await asProvider([roles.parentless], noOp(table, 'DELETE')),
+                  { code: 'ok', rows: 0, message: '' }, `${name}: a zero-row DELETE on ${table} reads no organization`)
+              }
+              await client.query(edited(`${name} with its parent read neutralized`, version.sql,
+                new RegExp(PARENT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'), 'true'))
+              const unfiltered = await asProvider(['service_role'], 'DELETE FROM public.organizations WHERE id = $1',
+                [organizationId])
+              assert.equal(unfiltered.code, '42501', `${name} neutralized: the cascade reaches protocol state`)
+              assert.match(unfiltered.message, privateRefusal, name)
+              await client.query(edited(`${name} without its emptiness checks`, version.sql, emptinessChecks, ''))
+              for (const { table } of triggersOf(version.fn).filter(row => row.event === 'DELETE')) {
+                assert.deepEqual(await asProvider([roles.parentless], noOp(table, 'DELETE')),
+                  { code: '42501', rows: null, message: 'permission denied for table organizations' },
+                  `${name} without its emptiness checks: a zero-row DELETE on ${table}`)
+              }
+            }
+            const stripped = version.sql.replace(emptinessChecks, '').replace(survivalReturns, '')
+            if (stripped === version.sql) continue
+            await client.query(stripped)
+            const refusedEvents: string[] = []
+            for (const { table, event } of triggersOf(version.fn)) {
+              const outcome = await asProvider(['service_role'], noOp(table, event))
+              if (outcome.code === 'ok') continue
+              assert.deepEqual([outcome.code, outcome.message],
+                ['42501', 'permission denied for table tenant_health_source_authorities'],
+                `${name} without its early returns: no-op ${event} on ${table}`)
+              refusedEvents.push(`${event} ${table}`)
+            }
+            if (refusedEvents.length === 0) continue
+            strippedRefusals[name] = refusedEvents
+            await client.query(version.sql)
+            const change = semanticChange[version.fn]
+            const semantic = await asProvider(['service_role'], change.sql, change.params)
+            assert.deepEqual([semantic.code, semantic.message],
+              ['42501', 'permission denied for table tenant_health_source_authorities'], `${name}: semantic change`)
+          } finally {
+            await client.query('ROLLBACK TO SAVEPOINT installed_version')
+            await client.query('RELEASE SAVEPOINT installed_version')
+          }
+        }
+        assert.deepEqual(strippedRefusals, {
+          '20261113021500 tenant_health_tombstone_on_tenant_delete': ['DELETE customer_tenants'],
+          '20261113031300 tenant_health_invalidate_on_audit_change':
+            ['DELETE directory_audit_logs', 'INSERT directory_audit_logs', 'UPDATE directory_audit_logs'],
+          '20261130190100 tenant_health_tombstone_on_tenant_delete': ['DELETE customer_tenants'],
+          '20261203120000 tenant_health_tombstone_on_tenant_delete': ['DELETE customer_tenants'],
+        })
+
+        await client.query('SAVEPOINT allowlist_control')
+        try {
+          await client.query('REVOKE EXECUTE ON FUNCTION public.tenant_health_input_columns(regclass) FROM service_role')
+          for (const sql of [noOp('tenant_connections', 'UPDATE'), `UPDATE public.customer_tenants
+              SET updated_at = updated_at + interval '1 second' WHERE id = $1`]) {
+            const refused = await asProvider(['service_role'], sql, sql.includes('$1') ? [tenantId] : [])
+            assert.deepEqual([refused.code, refused.message],
+              ['42501', 'permission denied for function tenant_health_input_columns'], sql)
+          }
+        } finally {
+          await client.query('ROLLBACK TO SAVEPOINT allowlist_control')
+          await client.query('RELEASE SAVEPOINT allowlist_control')
         }
 
         const restrictedMatrix = await matrix()
         t.diagnostic(`provider matrix AFTER every restriction: ${JSON.stringify(restrictedMatrix)}`)
+        // service_role -- and what inherits or SETs to it -- keeps every
+        // harmless and unrelated write, the two pure helpers and the deletion
+        // of an organization, with or without a live tenant, and is refused
+        // every private object and every tenant lifecycle change, a tenant
+        // whose organization survives the statement included.
         assert.deepEqual(restrictedMatrix, {
-          'service_role': profile('denied', 'ok'),
-          'inheritor of service_role': profile('denied', 'ok'),
+          'service_role': profile('denied', 'ok', 'ok'),
+          'inheritor of service_role': profile('denied', 'ok', 'ok'),
           'authenticator (NOINHERIT)': profile('denied', 'denied'),
-          'authenticator SET ROLE service_role': profile('denied', 'ok'),
+          'authenticator SET ROLE service_role': profile('denied', 'ok', 'ok'),
           'owner-rights API identity': profile('ok', 'ok'),
           // A residual the restriction does not claim to remove, unchanged by it.
           'pg_read_all_data reader': readerResidual,
@@ -6068,36 +6691,289 @@ test('HAW-70 each creation transaction\'s restriction removes a provider-like de
           + 'the modelled API identity holds the owner role\'s rights by INHERIT membership and is also '
           + 'a member of service_role, which after the restriction confers nothing on the private objects')
 
-        // ---- A SEMANTIC UNTRUSTED SOURCE WRITE ROLLS BACK ATOMICALLY -------
-        // service_role writing a health INPUT is refused as a whole: the tenant
-        // row, the authority's revision, the append log and the append-id
-        // sequence -- which no rollback would restore -- are all unchanged. It
-        // is never accepted without its invalidation.
+        // ---- PAIRED ON ONE FIXTURE: HARMLESS SUCCEEDS, SEMANTIC IS REFUSED WHOLE
+        // The SAME role, on the SAME tenant row. A write to an unregistered
+        // column applies -- so service_role keeps its write on customer_tenants
+        // -- and appends nothing; a write to a registered column is refused as
+        // a whole. Atomicity is PostgreSQL's: the refused statement's tenant
+        // row, authority revision and append log are rolled back with it, which
+        // the comparison below restates. What it adds is the two sequences,
+        // which no rollback restores: neither advanced, so the refusal came
+        // before any append or observation was drawn.
         const sourceState = async () => (await client.query(`SELECT t.display_name, t.updated_at::text AS updated,
             a.incarnation::text, a.source_revision::text, a.live, a.current_snapshot_id::text AS pointer,
             (SELECT count(*) FROM public.tenant_health_source_invalidations i
               WHERE i.organization_id = t.organization_id AND i.customer_tenant_id = t.id)::text AS pending,
             (SELECT last_value::text || '/' || is_called::text
-               FROM public.tenant_health_source_invalidations_id_seq) AS append_ids
+               FROM public.tenant_health_source_invalidations_id_seq) AS append_ids,
+            (SELECT last_value::text || '/' || is_called::text
+               FROM public.tenant_health_observation_sequence) AS observations,
+            (SELECT count(*) FROM public.organizations WHERE id = ANY($3::uuid[]))::text AS organizations
           FROM public.customer_tenants t
           JOIN public.tenant_health_source_authorities a
             ON a.organization_id = t.organization_id AND a.customer_tenant_id = t.id
-          WHERE t.id = $1 AND t.organization_id = $2`, [tenantId, organizationId])).rows
+          WHERE t.id = $1 AND t.organization_id = $2`, [tenantId, organizationId,
+          [organizationId, emptyOrganizationId]])).rows
         const beforeWrite = await sourceState()
         assert.equal(beforeWrite.length, 1)
-        await client.query('SAVEPOINT untrusted_source_write')
-        await client.query('SET LOCAL ROLE service_role')
-        const untrusted = await client.query(`UPDATE public.customer_tenants
+        assert.equal(beforeWrite[0].organizations, '2')
+        const asServiceRole = async (sql: string, params: unknown[]) => {
+          await client.query('SAVEPOINT untrusted_source_write')
+          try {
+            await client.query('SET LOCAL ROLE service_role')
+            const rows = (await client.query(sql, params)).rowCount
+            await client.query('RESET ROLE')
+            return { outcome: 'applied', rows, message: '', state: await sourceState() }
+          } catch (error) {
+            return { outcome: String((error as { code?: unknown }).code), rows: null,
+              message: String((error as Error).message), state: null }
+          } finally {
+            await client.query('ROLLBACK TO SAVEPOINT untrusted_source_write')
+            await client.query('RELEASE SAVEPOINT untrusted_source_write')
+          }
+        }
+        const harmless = await asServiceRole(`UPDATE public.customer_tenants
+            SET updated_at = updated_at + interval '1 second' WHERE id = $1 AND organization_id = $2`,
+        [tenantId, organizationId])
+        assert.equal(harmless.outcome, 'applied', harmless.message)
+        assert.equal(harmless.rows, 1)
+        assert.notEqual(harmless.state![0].updated, beforeWrite[0].updated, 'the harmless write really applied')
+        assert.deepEqual({ ...harmless.state![0], updated: beforeWrite[0].updated }, beforeWrite[0],
+          'and changed nothing the protocol reads: no append, no revision, no sequence drawn')
+        const untrusted = await asServiceRole(`UPDATE public.customer_tenants
             SET display_name = 'HAW-70 untrusted source write' WHERE id = $1 AND organization_id = $2`,
-        [tenantId, organizationId]).then(() => ['applied', ''],
-          (error: { code?: unknown; message?: unknown }) => [String(error.code), String(error.message)])
-        await client.query('ROLLBACK TO SAVEPOINT untrusted_source_write')
-        await client.query('RELEASE SAVEPOINT untrusted_source_write')
-        assert.equal(untrusted[0], '42501', 'refused as a whole, not applied without its invalidation')
-        // Refused by the PROTOCOL, not by the tenant table: service_role keeps
-        // its write on customer_tenants (the matrix's unrelated write above), so
-        // the denial names a private object the invalidator had to reach.
-        assert.match(untrusted[1], /^permission denied for (table|sequence|view|function) tenant_health_/)
+        [tenantId, organizationId])
+        assert.equal(untrusted.outcome, '42501', 'refused as a whole, not applied without its invalidation')
+        // Refused by the PROTOCOL, not by the tenant table -- the harmless write
+        // above, same role and row, applied -- so the denial names a private
+        // object the invalidator had to reach.
+        assert.match(untrusted.message, /^permission denied for (table|sequence|view) tenant_health_/)
+        assert.deepEqual(await sourceState(), beforeWrite)
+        // ---- TENANT LIFECYCLE CHANGES ARE THE PROTOCOL'S, refused whole -------
+        // Creating or deleting a tenant must create or retire its state, so
+        // service_role is refused each, atomically, on a private object. A
+        // statement that also deletes an organization changes nothing for a
+        // tenant whose own organization survives it: that scope still takes
+        // the invoker path at the TENANT TOMBSTONE, and the statement is
+        // refused whole, the never-tenanted organization's deletion included.
+        for (const [label, sql, params, message] of [
+          ['tenant insert', `INSERT INTO public.customer_tenants (id, organization_id, microsoft_tenant_id, updated_at)
+             VALUES (gen_random_uuid(), $1, gen_random_uuid(), now())`, [organizationId], null],
+          ['tenant delete', 'DELETE FROM public.customer_tenants WHERE id = $1 AND organization_id = $2',
+            [tenantId, organizationId], 'permission denied for table tenant_health_source_authorities'],
+          ['tenant delete beside another organization delete', `WITH organization AS (
+              DELETE FROM public.organizations WHERE id = $1 RETURNING id)
+            DELETE FROM public.customer_tenants WHERE id = $2`, [emptyOrganizationId, tenantId],
+          'permission denied for table tenant_health_source_authorities'],
+        ] as const) {
+          const refused = await asServiceRole(sql, [...params])
+          assert.equal(refused.outcome, '42501', `${label}: ${refused.message}`)
+          assert.match(refused.message, /^permission denied for (table|sequence|view) tenant_health_/, label)
+          if (message !== null) assert.equal(refused.message, message, label)
+          assert.deepEqual(await sourceState(), beforeWrite, `${label}: nothing changed`)
+        }
+
+        // ---- PRESERVED: DELETING AN ORGANIZATION WITH NO LIVE TENANT -------
+        // service_role deletes both fixtures, and exactly what the dropped
+        // cascade retired is retired -- the dead authority by its foreign key,
+        // the post-drain append by the discard -- while the live fixture does
+        // not move. Run as the invoker, the discard refuses the same deletions
+        // at the log, so its owner's rights are load-bearing. And it is no
+        // callable function: refused to service_role for want of EXECUTE, and
+        // to its owner because PostgreSQL calls a trigger function only as a
+        // trigger.
+        const organizationState = async (org: string) => (await client.query<{
+          organizations: number; authorities: number; live: number; pending: number }>(`SELECT
+            (SELECT count(*) FROM public.organizations WHERE id = $1)::int AS organizations,
+            (SELECT count(*) FROM public.tenant_health_source_authorities WHERE organization_id = $1)::int AS authorities,
+            (SELECT count(*) FROM public.tenant_health_source_authorities WHERE organization_id = $1 AND live)::int AS live,
+            (SELECT count(*) FROM public.tenant_health_source_invalidations WHERE organization_id = $1)::int AS pending`,
+        [org])).rows[0]
+        const deleteOrganizationAsServiceRole = async (org: string, invoker: boolean, shadow: string | null = null) => {
+          await client.query('SAVEPOINT preserved_organization_delete')
+          try {
+            if (invoker) {
+              await client.query('ALTER FUNCTION public.tenant_health_discard_on_organization_delete() SECURITY INVOKER')
+            }
+            let shadowRead: string[] | null = null
+            if (shadow !== null) {
+              // Planted by the caller, in its own temporary schema, readable by
+              // every role, under the transition table's name.
+              await client.query('SET LOCAL ROLE service_role')
+              await client.query('CREATE TEMP TABLE organization_deleted_rows (id uuid NOT NULL)')
+              await client.query('INSERT INTO pg_temp.organization_deleted_rows (id) VALUES ($1)', [shadow])
+              await client.query('GRANT SELECT ON pg_temp.organization_deleted_rows TO PUBLIC')
+              await client.query('RESET ROLE')
+              // On the discard's own path, as its owner, that name reaches the plant.
+              await client.query('SAVEPOINT shadow_precondition')
+              try {
+                await client.query('SET LOCAL search_path = pg_catalog, pg_temp')
+                shadowRead = (await client.query<{ id: string }>(
+                  'SELECT id::text AS id FROM organization_deleted_rows')).rows.map(row => row.id)
+              } finally {
+                await client.query('ROLLBACK TO SAVEPOINT shadow_precondition')
+                await client.query('RELEASE SAVEPOINT shadow_precondition')
+              }
+            }
+            await client.query('SAVEPOINT preserved_organization_statement')
+            try {
+              await client.query('SET LOCAL ROLE service_role')
+              const rows = (await client.query('DELETE FROM public.organizations WHERE id = $1', [org])).rowCount
+              await client.query('RESET ROLE')
+              return { outcome: 'applied', rows, message: '', after: await organizationState(org),
+                live: await sourceState(), shadowRead,
+                shadowed: shadow === null ? null : await organizationState(shadow) }
+            } catch (error) {
+              await client.query('ROLLBACK TO SAVEPOINT preserved_organization_statement')
+              return { outcome: String((error as { code?: unknown }).code), rows: null,
+                message: String((error as Error).message), after: await organizationState(org), live: null,
+                shadowRead, shadowed: shadow === null ? null : await organizationState(shadow) }
+            }
+          } finally {
+            await client.query('ROLLBACK TO SAVEPOINT preserved_organization_delete')
+            await client.query('RELEASE SAVEPOINT preserved_organization_delete')
+          }
+        }
+        const retired = { organizations: 0, authorities: 0, live: 0, pending: 0 }
+        for (const [label, org, before] of [
+          ['never-tenanted', emptyOrganizationId, { organizations: 1, authorities: 0, live: 0, pending: 0 }],
+          ['historical', historicalOrganizationId, { organizations: 1, authorities: 1, live: 0, pending: 1 }],
+        ] as const) {
+          assert.deepEqual(await organizationState(org), before, `${label}: the fixture as built`)
+          const preserved = await deleteOrganizationAsServiceRole(org, false)
+          assert.deepEqual({ outcome: preserved.outcome, rows: preserved.rows, after: preserved.after },
+            { outcome: 'applied', rows: 1, after: retired }, `${label}: ${preserved.message}`)
+          // `organizations` counts the live fixture's organization and the
+          // never-tenanted one, so only that deletion lowers it.
+          assert.deepEqual(preserved.live, [{ ...beforeWrite[0],
+            organizations: org === emptyOrganizationId ? '1' : '2' }], `${label}: the live fixture does not move`)
+          const invoker = await deleteOrganizationAsServiceRole(org, true)
+          assert.deepEqual({ outcome: invoker.outcome, message: invoker.message, after: invoker.after },
+            { outcome: '42501', message: 'permission denied for table tenant_health_source_invalidations', after: before },
+            `${label}: the discard as the invoker`)
+          assert.deepEqual(await organizationState(org), before, `${label}: rolled back`)
+        }
+        // NOR IS AN OBJECT THE CALLER PLANTS READ IN PLACE OF ITS DELETION. A
+        // table named like the transition table, in service_role's own
+        // temporary schema, readable by every role and naming the historical
+        // organization -- which has a pending append -- is not what the
+        // discard reads when service_role deletes the never-tenanted one: an
+        // unqualified name in a trigger body resolves to the statement's
+        // transition table before any schema is searched. The precondition is
+        // that the plant is real: on the discard's own path, as its owner, the
+        // same name reaches it.
+        const historicalBefore = { organizations: 1, authorities: 1, live: 0, pending: 1 }
+        const planted = await deleteOrganizationAsServiceRole(emptyOrganizationId, false, historicalOrganizationId)
+        assert.deepEqual(planted.shadowRead, [historicalOrganizationId], 'the plant is readable by name on that path')
+        assert.deepEqual({ outcome: planted.outcome, rows: planted.rows, after: planted.after, shadowed: planted.shadowed },
+          { outcome: 'applied', rows: 1, after: retired, shadowed: historicalBefore }, planted.message)
+        assert.deepEqual(await organizationState(historicalOrganizationId), historicalBefore)
+
+        // ---- PRESERVED: DELETING AN ORGANIZATION WITH ITS LIVE TENANT -------
+        // PostgreSQL runs a foreign key action's own query as the referencing
+        // table's owner, but fires the AFTER triggers that query queues at the
+        // end of the outer statement, as the caller -- so every DELETE path the
+        // cascade reaches runs as service_role. Each leaves out a scope whose
+        // organization this statement deleted -- its authority already gone by
+        // the validated foreign key, its appends taken by the discard -- so
+        // none plans protocol access, and service_role retires exactly what the
+        // owner does. Two organizations in one statement, and the tenant
+        // deleted directly beside its own organization, are the same deletion.
+        const fixtureOrganizations = [organizationId, emptyOrganizationId, historicalOrganizationId,
+          survivingOrganizationId]
+        const lifecycleState = async () => ({
+          organizations: (await client.query(`SELECT
+              (SELECT count(*) FROM public.organizations WHERE id = o.id)::int AS organization,
+              (SELECT count(*) FROM public.customer_tenants WHERE organization_id = o.id)::int AS tenants,
+              (SELECT count(*) FROM public.tenant_connections WHERE organization_id = o.id)::int AS connections,
+              (SELECT count(*) FROM public.tenant_health_source_authorities
+                WHERE organization_id = o.id)::int AS authorities,
+              (SELECT count(*) FROM public.tenant_health_source_authorities
+                WHERE organization_id = o.id AND live)::int AS live,
+              (SELECT count(*) FROM public.tenant_health_source_invalidations
+                WHERE organization_id = o.id)::int AS pending
+            FROM unnest($1::uuid[]) WITH ORDINALITY AS o(id, position) ORDER BY o.position`,
+          [fixtureOrganizations])).rows,
+          sequences: (await client.query(`SELECT
+              (SELECT last_value::text || '/' || is_called::text
+                 FROM public.tenant_health_source_invalidations_id_seq) AS append_ids,
+              (SELECT last_value::text || '/' || is_called::text
+                 FROM public.tenant_health_observation_sequence) AS observations`)).rows[0],
+        })
+        const asLifecycleRole = async (role: string | null, sql: string, params: unknown[]) => {
+          await client.query('SAVEPOINT organization_lifecycle')
+          try {
+            if (role !== null) await client.query(`SET LOCAL ROLE ${id(role)}`)
+            const rows = (await client.query(sql, params)).rowCount
+            await client.query('RESET ROLE')
+            return { outcome: 'applied', rows, message: '', state: await lifecycleState() }
+          } catch (error) {
+            return { outcome: String((error as { code?: unknown }).code), rows: null,
+              message: String((error as Error).message), state: null }
+          } finally {
+            await client.query('ROLLBACK TO SAVEPOINT organization_lifecycle')
+            await client.query('RELEASE SAVEPOINT organization_lifecycle')
+          }
+        }
+        const lifecycleBefore = await lifecycleState()
+        const gone = { organization: 0, tenants: 0, connections: 0, authorities: 0, live: 0, pending: 0 }
+        const [, neverTenanted, historicalScope, survivingScope] = lifecycleBefore.organizations
+        assert.deepEqual(lifecycleBefore.organizations, [
+          { organization: 1, tenants: 1, connections: 1, authorities: 1, live: 1, pending: 1 },
+          { organization: 1, tenants: 0, connections: 0, authorities: 0, live: 0, pending: 0 },
+          { organization: 1, tenants: 0, connections: 0, authorities: 1, live: 0, pending: 1 },
+          { organization: 1, tenants: 1, connections: 0, authorities: 1, live: 1, pending: 0 },
+        ], 'the fixture as built: a live tenant with its connection\'s append, never-tenanted, historical, surviving')
+        for (const [label, sql, params, expected] of [
+          ['populated organization', 'DELETE FROM public.organizations WHERE id = $1', [organizationId],
+            [gone, neverTenanted, historicalScope, survivingScope]],
+          ['two organizations', 'DELETE FROM public.organizations WHERE id = ANY($1::uuid[])',
+            [[organizationId, historicalOrganizationId]], [gone, neverTenanted, gone, survivingScope]],
+          ['tenant beside its own organization', `WITH tenant AS (
+              DELETE FROM public.customer_tenants WHERE id = $1 RETURNING id)
+            DELETE FROM public.organizations WHERE id = $2`, [tenantId, organizationId],
+          [gone, neverTenanted, historicalScope, survivingScope]],
+        ] as const) {
+          const owner = await asLifecycleRole(null, sql, [...params])
+          const provider = await asLifecycleRole('service_role', sql, [...params])
+          assert.equal(provider.outcome, 'applied', `${label}: ${provider.message}`)
+          assert.deepEqual(provider, owner, `${label}: service_role retires exactly what the owner does`)
+          assert.deepEqual(provider.state, { organizations: expected, sequences: lifecycleBefore.sequences },
+            `${label}: the organization is retired whole, nothing else moves, no append or observation is drawn`)
+          assert.deepEqual(await lifecycleState(), lifecycleBefore, `${label}: rolled back whole`)
+        }
+        // A tenant of a SURVIVING organization deleted in the same statement as
+        // the populated organization keeps the invoker path: the statement is
+        // refused whole, at the tombstone, the populated organization included.
+        // The owner-rights identity applies the same statement in the probe
+        // matrix, so the refusal is the role's.
+        const refusedMixed = await asLifecycleRole('service_role', `WITH organization AS (
+            DELETE FROM public.organizations WHERE id = $1 RETURNING id)
+          DELETE FROM public.customer_tenants WHERE id = $2`, [organizationId, survivingTenantId])
+        assert.deepEqual([refusedMixed.outcome, refusedMixed.message],
+          ['42501', 'permission denied for table tenant_health_source_authorities'])
+        assert.deepEqual(await lifecycleState(), lifecycleBefore, 'refused whole, drawing nothing')
+        assert.deepEqual(await sourceState(), beforeWrite)
+        const discard = (await client.query<{ definer: boolean; config: string[]; grants: string[] }>(`SELECT p.prosecdef AS definer,
+            ARRAY(SELECT setting FROM unnest(p.proconfig) AS setting ORDER BY setting) AS config,
+            ARRAY(SELECT pg_get_userbyid(a.grantee)::text || ':' || a.privilege_type || ':' || a.is_grantable::text
+                    FROM aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) AS a ORDER BY 1) AS grants
+          FROM pg_proc p WHERE p.oid = 'public.tenant_health_discard_on_organization_delete()'::regprocedure`)).rows[0]
+        assert.deepEqual(discard, { definer: true,
+          config: ['row_security=off', 'search_path=pg_catalog, pg_temp'],
+          grants: [`${applier.name}:EXECUTE:false`] })
+        const directCall = await asServiceRole('SELECT public.tenant_health_discard_on_organization_delete()', [])
+        assert.deepEqual([directCall.outcome, directCall.message],
+          ['42501', 'permission denied for function tenant_health_discard_on_organization_delete'])
+        await client.query('SAVEPOINT discard_direct_call')
+        try {
+          await assert.rejects(client.query('SELECT public.tenant_health_discard_on_organization_delete()'),
+            (error: { code?: string; message?: string }) => error.code === '0A000'
+              && error.message === 'trigger functions can only be called as triggers')
+        } finally {
+          await client.query('ROLLBACK TO SAVEPOINT discard_direct_call')
+          await client.query('RELEASE SAVEPOINT discard_direct_call')
+        }
         assert.deepEqual(await sourceState(), beforeWrite)
 
         // ---- LEGITIMATE PROTOCOL EXECUTION, by the owner-rights identity ---
@@ -6157,11 +7033,12 @@ test('HAW-70 each creation transaction\'s restriction removes a provider-like de
         }
         const observation = await captureSourceObservation(store, scope)
         assert.ok(observation !== null && observation.live, 'the owner identity observes its live authority')
-        assert.equal(observation.sourceRevision, 2n, 'committed 1 plus the owner write\'s pending append')
+        assert.equal(observation.sourceRevision, 3n,
+          'committed 1 plus two pending appends: the fixture connection and the owner write')
         const outcome = await publishTenantHealthObservation(store, scope, observation, () => true)
         assert.equal(outcome.action, 'published')
         assert.equal(outcome.currency.current, true)
-        assert.equal(outcome.foldedAppends, 1n)
+        assert.equal(outcome.foldedAppends, 2n)
         await client.query('RESET ROLE')
         const pointed = (await client.query<{ current_snapshot_id: string; pending: string }>(
           `SELECT current_snapshot_id::text, pending_invalidations::text AS pending

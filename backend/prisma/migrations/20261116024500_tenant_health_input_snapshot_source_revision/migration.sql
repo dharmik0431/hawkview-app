@@ -31,10 +31,26 @@ BEGIN
          AND authority.live;
     END LOOP;
   ELSIF TG_OP = 'DELETE' THEN
+    IF NOT EXISTS (SELECT 1 FROM health_input_snapshot_old_rows
+                    WHERE resource_type IN ('AUTH_REGISTRATIONS', 'RISKY_USERS')) THEN
+      RETURN NULL;
+    END IF;
+    -- ONLY SCOPES WHOSE ORGANIZATION SURVIVES THIS STATEMENT. A row deleted by
+    -- its organization's own cascade leaves nothing here to invalidate: the
+    -- authority's validated foreign key to `organizations` removes the scope's
+    -- authority in the same statement, and the organization discard its pending
+    -- appends. So such a scope is left out before any protocol object is named,
+    -- and a statement that deleted only such rows returns without planning
+    -- protocol access. The read is schema-qualified, and with row_security off
+    -- it refuses a role that row level security would filter rather than
+    -- seeing no organization; a role that may not read `organizations` is
+    -- refused outright.
     -- One lock at a time in the same scope order, including both ends of moves.
     FOR changed IN
-      SELECT DISTINCT organization_id, customer_tenant_id FROM health_input_snapshot_old_rows
-      WHERE resource_type IN ('AUTH_REGISTRATIONS', 'RISKY_USERS')
+      SELECT DISTINCT deleted.organization_id, deleted.customer_tenant_id
+        FROM health_input_snapshot_old_rows AS deleted
+       WHERE deleted.resource_type IN ('AUTH_REGISTRATIONS', 'RISKY_USERS')
+         AND EXISTS (SELECT 1 FROM public.organizations AS parent WHERE parent.id = deleted.organization_id)
       ORDER BY organization_id, customer_tenant_id
     LOOP
       UPDATE public.tenant_health_source_authorities AS authority

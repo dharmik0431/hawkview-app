@@ -12,9 +12,19 @@ CREATE FUNCTION public.tenant_health_invalidate_on_audit_change()
 RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog
+SET row_security = off
 AS $$
 BEGIN
+  -- NOTHING CHANGED, NOTHING PLANNED. A statement that changes no audit row
+  -- still fires this statement trigger, with empty transition tables. Each
+  -- branch returns before the authority is named, so that statement plans no
+  -- protocol access and takes no lock, and a role holding no protocol
+  -- privilege can still issue it while this version is installed. A
+  -- statement that changed any row is unchanged.
   IF TG_OP = 'INSERT' THEN
+    IF NOT EXISTS (SELECT 1 FROM audit_new_rows) THEN
+      RETURN NULL;
+    END IF;
     UPDATE public.tenant_health_source_authorities AS authority
        SET source_revision = authority.source_revision + 1,
            current_snapshot_id = NULL,
@@ -25,16 +35,38 @@ BEGIN
        AND authority.customer_tenant_id = changed.customer_tenant_id
        AND authority.live;
   ELSIF TG_OP = 'DELETE' THEN
+    IF NOT EXISTS (SELECT 1 FROM audit_old_rows) THEN
+      RETURN NULL;
+    END IF;
+    -- ONLY SCOPES WHOSE ORGANIZATION SURVIVES THIS STATEMENT. A row deleted by
+    -- its organization's own cascade leaves nothing here to invalidate: the
+    -- authority's validated foreign key to `organizations` removes the scope's
+    -- authority in the same statement, and the organization discard its pending
+    -- appends. So such a scope is left out before any protocol object is named,
+    -- and a statement that deleted only such rows returns without planning
+    -- protocol access. The read is schema-qualified, and with row_security off
+    -- it refuses a role that row level security would filter rather than
+    -- seeing no organization; a role that may not read `organizations` is
+    -- refused outright.
+    IF NOT EXISTS (SELECT 1 FROM audit_old_rows AS deleted
+                    WHERE EXISTS (SELECT 1 FROM public.organizations AS parent WHERE parent.id = deleted.organization_id)) THEN
+      RETURN NULL;
+    END IF;
     UPDATE public.tenant_health_source_authorities AS authority
        SET source_revision = authority.source_revision + 1,
            current_snapshot_id = NULL,
            current_observation_sequence = 0
-      FROM (SELECT DISTINCT organization_id, customer_tenant_id
-              FROM audit_old_rows) AS changed
+      FROM (SELECT DISTINCT deleted.organization_id, deleted.customer_tenant_id
+              FROM audit_old_rows AS deleted
+             WHERE EXISTS (SELECT 1 FROM public.organizations AS parent WHERE parent.id = deleted.organization_id)) AS changed
      WHERE authority.organization_id = changed.organization_id
        AND authority.customer_tenant_id = changed.customer_tenant_id
        AND authority.live;
   ELSIF TG_OP = 'UPDATE' THEN
+    -- An UPDATE's two transition tables hold the same rows, before and after.
+    IF NOT EXISTS (SELECT 1 FROM audit_new_rows) THEN
+      RETURN NULL;
+    END IF;
     -- A scope-changing correction must invalidate both source and destination.
     -- No-op updates conservatively invalidate; they cannot retain stale health.
     UPDATE public.tenant_health_source_authorities AS authority
