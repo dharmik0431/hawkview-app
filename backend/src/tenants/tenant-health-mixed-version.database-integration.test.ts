@@ -9,7 +9,8 @@ import { publishManagedAuthority } from '../microsoft/managed-connector-authorit
 import { assertDisposableTestDatabase } from '../prisma/native-alert-test-database.js'
 import { materializeHaw70ReleasedApp } from '../../scripts/haw70-released-app-materializer.mjs'
 import {
-  Haw70ReleasedAppClient, haw70StopCleanup, settleHaw70Witness,
+  describeHaw70AuthResponse, describeHaw70Failure, finishHaw70Witness, Haw70ReleasedAppClient,
+  ownHaw70ConsoleSession, releaseHaw70ConsoleSessions,
 } from '../../scripts/haw70-released-app-client.mjs'
 
 /**
@@ -67,19 +68,19 @@ const ENTRY_POINTS = [
  */
 function endpoints(topology: { apiPort: number }) {
   const base = `http://127.0.0.1:${topology.apiPort}`
+  // A body that is not JSON is KEPT as text rather than thrown on: a parse
+  // error raised here used to replace the status it was explaining.
+  const read = async (response: Response) => {
+    const text = await response.text()
+    let body: any
+    try { body = text.length > 0 ? JSON.parse(text) : undefined } catch { body = undefined }
+    return { status: response.status, body, text }
+  }
   return {
-    tenants: async (authorization?: string) => {
-      const response = await fetch(`${base}/api/tenants`,
-        { headers: authorization === undefined ? {} : { authorization } })
-      const text = await response.text()
-      return { status: response.status, body: text.length > 0 ? JSON.parse(text) : undefined }
-    },
-    scheduled: async (authorization?: string) => {
-      const response = await fetch(`${base}/api/internal/sync/due-tenants`,
-        { method: 'POST', headers: authorization === undefined ? {} : { authorization } })
-      const text = await response.text()
-      return { status: response.status, body: text.length > 0 ? JSON.parse(text) : undefined }
-    },
+    tenants: async (authorization?: string) => read(await fetch(`${base}/api/tenants`,
+      { headers: authorization === undefined ? {} : { authorization } })),
+    scheduled: async (authorization?: string) => read(await fetch(`${base}/api/internal/sync/due-tenants`,
+      { method: 'POST', headers: authorization === undefined ? {} : { authorization } })),
   }
 }
 
@@ -104,7 +105,20 @@ async function fixture(context: { diagnostic: (message: string) => void }) {
     organizationId?: string
     userId?: string
     revisions: string[]
-  } = { revisions: [] }
+    /** Console sessions this fixture allocated, recorded BEFORE any identity
+     *  carrying them is minted. At 8acedbf the guard inserts a row on the first
+     *  verified aal2 request, before account resolution, and the table has no
+     *  cascade from users, so neither the organization nor the user delete
+     *  removes them. */
+    consoleSessions: { sessionId: string; subject: string }[]
+  } = { revisions: [], consoleSessions: [] }
+  /** Every subject and session id this fixture created, append-only, so each
+   *  is scrubbed by identity from public diagnostics even after its release. */
+  const identifiers = new Set<string>()
+  /** A diagnostic sink that cannot interrupt a release or a close. */
+  const say = (line: string) => {
+    try { context.diagnostic(line) } catch { /* a release never stops for its own evidence */ }
+  }
   const seeder = new PrismaClient({
     adapter: new PrismaPg({ connectionString: URL_!, max: 2, options: '-c timezone=UTC' }),
   })
@@ -120,8 +134,7 @@ async function fixture(context: { diagnostic: (message: string) => void }) {
     const attempt = async (label: string, action: () => Promise<unknown>) => {
       try { return await action() } catch (error) {
         failures.push(error)
-        context.diagnostic(`fixture release failed at ${label}: ${
-          error instanceof Error ? error.message : String(error)}`)
+        say(`fixture release failed at ${label}: ${describeHaw70Failure(error, [...identifiers])}`)
         return undefined
       }
     }
@@ -133,6 +146,25 @@ async function fixture(context: { diagnostic: (message: string) => void }) {
     }
     if (owned.userId !== undefined) {
       await attempt('user', () => seeder.user.deleteMany({ where: { id: owned.userId } }))
+    }
+    // THE CONSOLE SESSIONS THIS FIXTURE OWNS, and only those: each delete and
+    // the absence count name the exact (session_id, subject) pairs allocated
+    // before minting. Never the table, never a subject alone. Ownership is kept
+    // unless the delete returned AND the same pairs count zero.
+    if (owned.consoleSessions.length > 0) {
+      const sessions = await releaseHaw70ConsoleSessions({
+        owned: owned.consoleSessions,
+        remove: (keys) => seeder.consoleSession.deleteMany({ where: { OR: keys } }),
+        remaining: (keys) => seeder.consoleSession.count({ where: { OR: keys } }),
+      })
+      for (const { step, error } of sessions.failures) {
+        failures.push(error)
+        say(`fixture release failed at console sessions ${step}: ${describeHaw70Failure(error, [...identifiers])}`)
+      }
+      if (!sessions.proved) {
+        say(`fixture release: ${owned.consoleSessions.length} console session(s) remain owned,`
+          + ' because their release was not proved')
+      }
     }
     // THE AUTHORITY, exactly as existing-tenant-consent releases it: the
     // singleton row is DELETED by its default id and this fixture's revision --
@@ -159,7 +191,7 @@ async function fixture(context: { diagnostic: (message: string) => void }) {
       // the supersession is reported rather than averaged into "released".
       if (singleton !== undefined
         && (singleton as { rowCount: number | null }).rowCount === 0) {
-        context.diagnostic('fixture release: the authority singleton no longer carries this'
+        say('fixture release: the authority singleton no longer carries this'
           + " fixture's revision, so it was superseded; the owned ledger and secret rows"
           + ' were still released by revision')
       }
@@ -169,7 +201,7 @@ async function fixture(context: { diagnostic: (message: string) => void }) {
       if (singleton !== undefined && ledger !== undefined && secret !== undefined) {
         owned.revisions.length = 0
       } else {
-        context.diagnostic(`fixture release: ${owned.revisions.length} revision(s) remain`
+        say(`fixture release: ${owned.revisions.length} revision(s) remain`
           + ' owned, because a release statement did not complete')
       }
     }
@@ -185,8 +217,7 @@ async function fixture(context: { diagnostic: (message: string) => void }) {
     ] as const) {
       try { await action() } catch (error) {
         failures.push(error)
-        context.diagnostic(`fixture close failed at ${label}: ${
-          error instanceof Error ? error.message : String(error)}`)
+        say(`fixture close failed at ${label}: ${describeHaw70Failure(error, [...identifiers])}`)
       }
     }
     return failures
@@ -197,6 +228,7 @@ async function fixture(context: { diagnostic: (message: string) => void }) {
     await observer.connect()
 
     const subject = randomUUID()
+    identifiers.add(subject)
     const organization = await seeder.organization.create({
       data: { name: 'HAW70 mixed version', slug: `haw70-${randomUUID().slice(0, 12)}`, status: 'ACTIVE' },
     })
@@ -268,6 +300,15 @@ async function fixture(context: { diagnostic: (message: string) => void }) {
       observer, organizationId: organization.id, tenantId: tenant.id, subject,
       authority, licenseCount, syncState,
       managedRevision: () => owned.revisions[0],
+      /** OWNED BEFORE MINTED: allocate and record a session for `subject`. */
+      ownConsoleSession: (forSubject: string) => {
+        const session = ownHaw70ConsoleSession(owned.consoleSessions, forSubject)
+        identifiers.add(session.subject)
+        identifiers.add(session.sessionId)
+        return session
+      },
+      /** Every subject and session id created, for redaction by identity. */
+      identifiers: () => [...identifiers],
       /** Release, then close, preserving every error from both. */
       end: async () => {
         const failures = [...await release(), ...await close()]
@@ -322,10 +363,23 @@ test('HAW-70 mixed-version: the released application and the candidate share one
     let old: Haw70ReleasedAppClient | undefined
     let primary: { error: unknown } | undefined
     try {
+      // EVERY SYNTHETIC IDENTIFIER EXISTS BEFORE THE CHILD DOES. The client
+      // cuts stray stdout, the stderr tail and its own failure text to a bound,
+      // and a value it does not know cannot be scrubbed whole once it is cut: a
+      // subject or session id straddling the cut would leave a fragment behind.
+      // So the subject and all three console sessions are owned here -- inside
+      // the guarded region, so a throw still reaches `f.end()` -- and the
+      // client is started with them, before it can print anything. Owning a
+      // session the request never creates is harmless: its release deletes the
+      // exact pair and proves zero remain.
+      const weakSession = f.ownConsoleSession(f.subject)
+      const absent = f.ownConsoleSession(randomUUID())
+      const memberSession = f.ownConsoleSession(f.subject)
       old = await Haw70ReleasedAppClient.start({
         appRoot: materialization.appRoot,
         receiptPath: join(materialization.outputRoot, 'receipt.json'),
         schedulerSecret,
+        secrets: f.identifiers(),
       })
       const ready = await old.send('ready')
       // TRUTHFUL READY IS CHECKED, NOT ASSUMED. `listening` and the acquired
@@ -345,6 +399,19 @@ test('HAW-70 mixed-version: the released application and the candidate share one
       assert.equal(topology.routes.scheduled, '/api/internal/sync/due-tenants')
       assert.equal(ready.target.releasedCommit, RELEASED)
       const api = endpoints(topology)
+      // EVERY AUTH CHECK SAYS WHICH RELEASED STAGE ANSWERED, before it is
+      // asserted: status, the stage its exact guard message names, and only
+      // the error fields -- redacted, bounded, with the token, the subject and
+      // the scheduler secret scrubbed by identity. The assertions are unchanged.
+      const seen = <T extends { status: number }>(label: string, response: T,
+        secrets: readonly string[] = []): T => {
+        // Total and bounded; a failing sink must not stand in for the assertion.
+        try {
+          context.diagnostic(describeHaw70AuthResponse(label, response,
+            [schedulerSecret, ...f.identifiers(), ...secrets]))
+        } catch { /* the assertion below still decides */ }
+        return response
+      }
 
       // ----------------------------------------------------------------
       // THE SCENARIO, DECLARED PER ENDPOINT. A scheduled collection requests
@@ -374,37 +441,50 @@ test('HAW-70 mixed-version: the released application and the candidate share one
       // THE REAL GUARD REJECTS, before any source work. Each control names
       // the specific reason rather than accepting any non-200.
       // ----------------------------------------------------------------
-      assert.equal((await api.tenants()).status, 401, 'no bearer token')
-      assert.equal((await api.tenants('Basic abc')).status, 401, 'wrong scheme')
-      assert.equal((await api.tenants('Bearer not-a-jwt')).status, 401, 'unverifiable token')
+      assert.equal(seen('no bearer', await api.tenants()).status, 401, 'no bearer token')
+      assert.equal(seen('wrong scheme', await api.tenants('Basic abc')).status, 401, 'wrong scheme')
+      assert.equal(seen('unverifiable', await api.tenants('Bearer not-a-jwt')).status, 401,
+        'unverifiable token')
       // A correctly signed token at aal1 fails the ASSURANCE rule, not the
       // signature: hasRequiredAssurance only passes aal2 outside canary.
-      const weak = await old.send('mintIdentity',
-        { subject: f.subject, email: `${f.subject}@example.test`, assuranceLevel: 'aal1' })
-      assert.equal((await api.tenants(`Bearer ${weak.token}`)).status, 403,
+      // EVERY MINTED IDENTITY CARRIES A SESSION THE FIXTURE ALREADY OWNS (owned
+      // above, before the child started), so a row the released guard inserts
+      // is one the fixture can release.
+      const weak = await old.send('mintIdentity', { subject: f.subject, sessionId: weakSession.sessionId,
+        email: `${f.subject}@example.test`, assuranceLevel: 'aal1' })
+      assert.equal(seen('signed aal1', await api.tenants(`Bearer ${weak.token}`),
+        [weak.token, weakSession.subject, weakSession.sessionId]).status, 403,
         'a verified token without aal2 must be refused by the assurance rule')
       // A verified aal2 identity with no HawkView account is refused at
       // organization resolution, which is a different stage again.
-      const unknown = await old.send('mintIdentity',
-        { subject: randomUUID(), email: 'absent@example.test' })
-      assert.equal((await api.tenants(`Bearer ${unknown.token}`)).status, 403,
+      // Its session row IS inserted -- the guard runs before account resolution
+      // -- so the absent subject is owned before the mint, not discarded.
+      const unknown = await old.send('mintIdentity', { subject: absent.subject, sessionId: absent.sessionId,
+        email: 'absent@example.test' })
+      assert.equal(seen('signed aal2, no account', await api.tenants(`Bearer ${unknown.token}`),
+        [unknown.token, absent.subject, absent.sessionId]).status, 403,
         'a verified identity with no account must not be served')
       assert.equal(await f.licenseCount(), 0, 'no refused request performed source work')
 
       // The scheduled route refuses before admission, over the real route.
-      assert.equal((await api.scheduled()).status, 401, 'no scheduler token')
-      assert.equal((await api.scheduled('Bearer wrong-secret')).status, 401, 'wrong scheduler token')
-      assert.equal((await api.scheduled('Basic x')).status, 401, 'wrong scheme')
+      assert.equal(seen('scheduler, no token', await api.scheduled()).status, 401, 'no scheduler token')
+      assert.equal(seen('scheduler, wrong token', await api.scheduled('Bearer wrong-secret')).status, 401,
+        'wrong scheduler token')
+      assert.equal(seen('scheduler, wrong scheme', await api.scheduled('Basic x')).status, 401, 'wrong scheme')
       assert.equal(await f.licenseCount(), 0, 'a refused admission wrote nothing')
 
       // ----------------------------------------------------------------
       // OLD API SERVES, through the real guard and the real route.
       // ----------------------------------------------------------------
-      const identity = await old.send('mintIdentity',
-        { subject: f.subject, email: `${f.subject}@example.test` })
-      const servedBefore = await api.tenants(`Bearer ${identity.token}`)
-      assert.equal(servedBefore.status, 200, `the authorized identity must be served: ${
-        JSON.stringify(servedBefore.body).slice(0, 300)}`)
+      const identity = await old.send('mintIdentity', { subject: f.subject, sessionId: memberSession.sessionId,
+        email: `${f.subject}@example.test` })
+      const memberSecrets = [identity.token, memberSession.subject, memberSession.sessionId]
+      const servedBefore = seen('signed aal2, member', await api.tenants(`Bearer ${identity.token}`),
+        memberSecrets)
+      // NO RESPONSE BODY IN AN ASSERTION MESSAGE: an unexpected refusal could
+      // carry identity material, and its stage is already in the redacted line.
+      assert.equal(servedBefore.status, 200,
+        'the authorized identity must be served; the redacted refusal stage is reported above')
       assert.equal(servedBefore.body.tenants.length, 1)
       assert.equal(servedBefore.body.tenants[0].id, f.tenantId)
 
@@ -414,9 +494,9 @@ test('HAW-70 mixed-version: the released application and the candidate share one
       // effective revision must have advanced.
       // ----------------------------------------------------------------
       const authorityBefore = await f.authority()
-      const admitted = await api.scheduled(`Bearer ${schedulerSecret}`)
-      assert.equal(admitted.status, 201, `admission must accept the fixture token: ${
-        JSON.stringify(admitted.body).slice(0, 300)}`)
+      const admitted = seen('scheduler, fixture token', await api.scheduled(`Bearer ${schedulerSecret}`))
+      assert.equal(admitted.status, 201,
+        'admission must accept the fixture token; the redacted refusal stage is reported above')
       const seams = await old.send('outboundAttempts')
       assert.deepEqual(seams.denied, [], 'the released application reached no denied destination')
 
@@ -493,10 +573,12 @@ test('HAW-70 mixed-version: the released application and the candidate share one
       // REVERT: the released application still authenticates, serves and
       // writes on the migrated schema.
       // ----------------------------------------------------------------
-      const afterRevert = await api.tenants(`Bearer ${identity.token}`)
+      const afterRevert = seen('signed aal2, member, after revert',
+        await api.tenants(`Bearer ${identity.token}`), memberSecrets)
       assert.equal(afterRevert.status, 200)
       assert.equal(afterRevert.body.tenants.length, 1)
-      assert.equal((await api.scheduled(`Bearer ${schedulerSecret}`)).status, 201,
+      assert.equal(seen('scheduler, fixture token, after revert',
+        await api.scheduled(`Bearer ${schedulerSecret}`)).status, 201,
         'old writers keep working after a revert')
       assert.equal((await f.authority()).live, true)
 
@@ -510,52 +592,24 @@ test('HAW-70 mixed-version: the released application and the candidate share one
       // every cleanup failure, after every cleanup has run.
       primary = { error }
     } finally {
-      // THE EVIDENCE IS EMITTED BEFORE ANYTHING IS CLOSED, and on every path.
-      // Run 46969192306 reported one line, a two-minute silence on `ready`. By
-      // the 4ed4534 source that was all its timeout could say: the child
-      // emitted no phase markers, the parent dropped every stdout line that was
-      // not JSON, and it reported the stderr it collected only once the child
-      // had closed. These diagnostics are bounded and redacted by the client
-      // itself, so they are safe in a public CI log.
-      if (old !== undefined) {
-        const evidence = old.evidence()
-        context.diagnostic(`child: pid ${evidence.child.pid} alive ${evidence.child.alive}`
-          + ` exit ${evidence.child.exitCode}/${evidence.child.signalCode}`
-          + ` ${evidence.sinceSpawnMs} ms after spawn`)
-        context.diagnostic(`last phase marker: ${evidence.lastPhase === null ? 'none'
-          : `${evidence.lastPhase.phase}/${evidence.lastPhase.event}`}`
-          + `; markers ${evidence.counts.markers}`
-          + `, unparsable ${evidence.counts.unparsable}`
-          + `, unmatched ${evidence.counts.unmatched}`
-          + `, stderr bytes ${evidence.counts.stderrBytes}`)
-        context.diagnostic(`phase markers: ${evidence.markers
-          .map((marker) => `${marker.phase ?? marker.kind ?? ''}:${marker.event}`
-            + `${marker.elapsedMs === undefined ? '' : `=${marker.elapsedMs}ms`}`)
-          .join(' ') || 'none'}`)
-        for (const line of evidence.strayStdout) context.diagnostic(`child stdout: ${line}`)
-        if (evidence.stderrTail !== null && evidence.stderrTail.length > 0) {
-          for (const line of evidence.stderrTail.split('\n').slice(-12)) {
-            if (line.trim().length > 0) context.diagnostic(`child stderr: ${line}`)
-          }
-        }
-      }
-      // INDEPENDENT CLOSES, AND NO FAILURE LOST. A throwing `old.stop()` --
-      // which is exactly what a failed drain does -- must neither skip
-      // `f.end()` nor replace the primary. Run 46986892168's verdict read
-      // "refused shutdown" while the ready failure survived only in the
-      // markers, and a fixture-end failure was dropped whenever the stop had
-      // already failed. settleHaw70Witness runs both, then re-throws the
-      // primary alone or reports it first beside every cleanup failure.
-      // The stop cleanup emits THE CLOSE THAT WAS ACTUALLY OBSERVED, drained
-      // or not, and skips a child that was never started; it lives in the
-      // client so a nonconnecting control drives it.
-      await settleHaw70Witness({
+      // THE WHOLE FINALLY IS ONE TOTAL CALL. In order: the child's evidence
+      // BEFORE anything is closed (run 46969192306 reported only a two-minute
+      // silence on `ready`); on a primary, the child's outbound attempts, since
+      // a 401 from token verification cannot by itself say whether the JWKS
+      // fetch was refused; then the stop cleanup, which reports THE CLOSE
+      // ACTUALLY OBSERVED, and the fixture end, each run whatever the other did,
+      // settled with the primary first (run 46986892168's verdict read "refused
+      // shutdown" while the ready failure survived only in the markers). The
+      // evidence steps are total and their sink is wrapped, so no reply, record
+      // or sink failure can skip a cleanup or replace the primary. It lives in
+      // the client so a nonconnecting control drives this exact wiring.
+      await finishHaw70Witness({
+        app: old,
         primary,
-        secrets: [schedulerSecret],
-        cleanups: [
-          haw70StopCleanup(old, (line) => context.diagnostic(line)),
-          { label: 'fixture end', run: () => f.end() },
-        ],
+        diagnostic: (line) => context.diagnostic(line),
+        secrets: [schedulerSecret, ...f.identifiers()],
+        cleanups: [{ label: 'fixture end', run: () => f.end() }],
+        outboundTimeoutMs: 5_000,
       })
     }
   })

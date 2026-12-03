@@ -246,13 +246,21 @@ test('the PostgreSQL fixture client is closed independently of the child', () =>
   // one finally block, so a throwing stop skipped it and leaked the fixture
   // connection. Each is now closed on its own.
   const finallyBlock = /\} finally \{([\s\S]*?)\n  \}\)/.exec(code.witness)?.[1] ?? '';
-  assert.match(finallyBlock, /await settleHaw70Witness\(\{\s*\n\s*primary,/,
-    'both closes are settled together, each run whatever the other did');
-  assert.match(finallyBlock, /haw70StopCleanup\(old, \(line\) => context\.diagnostic\(line\)\),/,
-    'the child stop is the client cleanup that reports the observed close');
+  // THE WHOLE FINALLY IS ONE CALL into the client, whose wiring the executed
+  // `finish:` controls drive. Nothing in the witness can throw before it, so
+  // no evidence step can skip a cleanup or replace the primary.
+  assert.match(finallyBlock.trim(), new RegExp('^await finishHaw70Witness\\(\\{\\s*app: old,\\s*primary,'
+    + '\\s*diagnostic: \\(line\\) => context\\.diagnostic\\(line\\),'
+    + '\\s*secrets: \\[schedulerSecret, \\.\\.\\.f\\.identifiers\\(\\)\\],'
+    + "\\s*cleanups: \\[\\{ label: 'fixture end', run: \\(\\) => f\\.end\\(\\) \\}\\],"
+    + '\\s*outboundTimeoutMs: 5_000,\\s*\\}\\)\\s*\\}$'),
+  'the finally must be exactly the one finish call, with the fixture end as its cleanup');
+  // Both closes are settled together, each run whatever the other did, the
+  // child stop first.
+  assert.match(code.client,
+    /return settleHaw70Witness\(\{ primary, secrets: scrub, cleanups: \[haw70StopCleanup\(app, emit\), \.\.\.cleanups\] \}\)/,
+    'the child stop is the client cleanup that reports the observed close, and the given cleanups follow it');
   assert.match(code.client, /label: 'released application stop',/);
-  assert.match(finallyBlock, /\{ label: 'fixture end', run: \(\) => f\.end\(\) \}/,
-    'the fixture client must be closed even when the child stop throws');
 });
 
 test('the primary failure is kept beside every cleanup failure, never replaced', () => {
@@ -263,7 +271,8 @@ test('the primary failure is kept beside every cleanup failure, never replaced',
     'the scenario failure must be captured, not left to be replaced');
   assert.equal(/stopFailure/.test(code.witness), false, 'no single slot may hold the one failure reported');
   assert.equal(/throw stopFailure/.test(code.witness), false);
-  assert.match(code.witness, /secrets: \[schedulerSecret\]/, 'the report scrubs the secret the witness holds');
+  assert.match(code.witness, /secrets: \[schedulerSecret, \.\.\.f\.identifiers\(\)\]/,
+    'the report scrubs the secret, the subjects and the session ids the witness holds');
   assert.match(code.client, /if \(primary !== undefined\) throw primary\.error/,
     'a primary alone is re-thrown as itself');
   assert.match(code.client, /the primary first, then every cleanup failure in order/);
@@ -731,18 +740,21 @@ test('child startup is inside the region that guarantees fixture cleanup', () =>
     /if \(app === undefined\) return\s*\n\s*try \{\s*\n\s*const drain = await app\.stop\(\)/,
     'the stop cleanup must stop a child that was started and skip one that never was');
   assert.match(code.client,
-    /\} finally \{\s*\n\s*diagnostic\(app\.exit === undefined \? 'child close: not observed'/,
-    'the observed close must be reported whether or not the drain was proved');
+    /\} finally \{\s*\n\s*emit\(\(\) => \(app\.exit === undefined \? 'child close: not observed'/,
+    'the observed close must be reported whether or not the drain was proved, through the wrapped sink');
   // AND THE EVIDENCE COMES FIRST. Emitting it after the close would lose the
   // liveness and the last phase of the child whose silence is being explained.
   // Run 46969192306's timeout carried neither: by the 4ed4534 source, its child
   // emitted no phase markers and its timeout message named only the command.
-  const evidenceAt = code.witness.indexOf('const evidence = old.evidence()');
-  const stopAt = code.witness.indexOf('haw70StopCleanup(old,');
-  assert.ok(evidenceAt > 0, 'the finally must read the client evidence');
-  assert.ok(evidenceAt < stopAt, 'the evidence must be emitted before anything is closed');
-  const fin = code.witness.indexOf("{ label: 'fixture end', run: () => f.end() }", start);
-  assert.ok(fin > stopAt, 'the fixture must still be released after the child is stopped');
+  const finish = code.client.indexOf('export async function finishHaw70Witness(');
+  const evidenceAt = code.client.indexOf('describeHaw70ChildEvidence(app, scrub)', finish);
+  const outboundAt = code.client.indexOf('collectHaw70OutboundSummary(app,', finish);
+  const stopAt = code.client.indexOf('haw70StopCleanup(app, emit)', finish);
+  assert.ok(finish > 0 && evidenceAt > finish, 'the finish must read the client evidence');
+  assert.ok(evidenceAt < outboundAt && outboundAt < stopAt,
+    'the evidence and the outbound attempts must be emitted before anything is closed');
+  assert.ok(code.witness.indexOf("cleanups: [{ label: 'fixture end', run: () => f.end() }]", start) > start,
+    'the fixture must still be released, after the child is stopped');
 });
 
 test('a failure after the spawn kills the child it created', () => {
@@ -1062,6 +1074,29 @@ test('the executed startup controls are present and drive the real modules', () 
     'stop cleanup: a refused drain still reports the close it observed, beside the primary',
     'stop cleanup: a clean drain reports the drain and then the close',
     'stop cleanup: no close observed is said so, and a child never started is skipped',
+    'auth evidence names every released refusal, on status and exact message',
+    'auth evidence never prints an accepted body, a token, a subject or a session id',
+    'auth evidence redacts the WHOLE value before any cut, so no known value straddles a bound',
+    'auth evidence describes a non-JSON body, and every field is bounded at both ends',
+    'auth evidence is total: unreadable fields print as their kind, and nothing throws',
+    "outbound evidence: totals, then each denied attempt, from the child\\'s own record",
+    'outbound evidence: bounded by count and by length, and redacted',
+    'outbound evidence never throws: timeout, refusal, close, malformed or unreadable reply, a throwing client',
+    'finish: a malformed reply cannot replace the primary or skip either cleanup',
+    'finish: a failing sink and an unreadable evidence record change nothing that is decided',
+    'finish: with no primary, no outbound command is sent and a clean drain returns',
+    'finish: primary, a refused drain and a failed fixture end are all reported, primary first',
+    'stop cleanup: a failing sink can neither replace the stop failure nor fail a clean drain',
+    'settle: any thrown value is described without being asked for its text',
+    'child evidence: the witness lines, redacted by identity, and a fixed line when unreadable',
+    'outbound evidence: the tally names at most HAW70_TALLY_KINDS transports, then counts the rest',
+    'redaction: text longer than HAW70_REDACTABLE is refused whole, and no part of it is printed',
+    'identifiers the client is STARTED with are scrubbed before its cuts: stray, stderr, failure, finish',
+    'stderr retention never starts mid-line, so a flood cannot leave a fragment at the cut',
+    'sessions: an id is recorded as owned BEFORE it is returned, and only as a UUID pair',
+    'sessions: a proved release deletes and counts exactly the owned pairs, then clears them',
+    'sessions: a failed delete, a failed count or remaining rows keep ownership, and every failure is returned',
+    'sessions: a key that is not a UUID pair stops the release before anything is sent',
   ]) {
     assert.ok(lifecycleControls.includes(`test('${control}'`), `the control ${control} is missing`);
   }
@@ -1069,4 +1104,129 @@ test('the executed startup controls are present and drive the real modules', () 
   // able to fail.
   assert.ok(lifecycleControls.includes("test('NEGATIVE CONTROL"),
     'a suite with no negative control cannot show that it discriminates');
+});
+
+// ===========================================================================
+// THE AUTH EVIDENCE AND THE IDENTITY FIXTURE, bound to the witness source. The
+// executed controls drive the client helpers; these bind that the witness
+// actually uses them, and that its expected outcomes did not move.
+// ===========================================================================
+
+test('every auth check reports its refusal before it is asserted, and the expected statuses are unchanged', () => {
+  const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  for (const [label, route, status] of [
+    ['no bearer', 'tenants', 401], ['wrong scheme', 'tenants', 401], ['unverifiable', 'tenants', 401],
+    // THE ASSURANCE REFUSAL STAYS 403: a verified aal1 token must be refused
+    // by the MFA rule, not accepted and not merely unverifiable.
+    ['signed aal1', 'tenants', 403], ['signed aal2, no account', 'tenants', 403],
+    ['scheduler, no token', 'scheduled', 401], ['scheduler, wrong token', 'scheduled', 401],
+    ['scheduler, wrong scheme', 'scheduled', 401],
+  ]) {
+    assert.match(code.witness, new RegExp(`assert\\.equal\\(seen\\('${escape(label)}', await api\\.${route}\\([^)]*\\)`
+      + `(?:,\\s*\\[[^\\]]*\\])?\\)\\.status, ${status},`), `${label} must still assert ${status}`);
+  }
+  assert.match(code.witness, /const servedBefore = seen\('signed aal2, member', await api\.tenants\(/);
+  assert.match(code.witness, /assert\.equal\(servedBefore\.status, 200,/);
+  assert.match(code.witness, /assert\.equal\(servedBefore\.body\.tenants\.length, 1\)/);
+  assert.match(code.witness, /assert\.equal\(servedBefore\.body\.tenants\[0\]\.id, f\.tenantId\)/);
+  assert.match(code.witness, /const admitted = seen\('scheduler, fixture token', await api\.scheduled\(/);
+  assert.match(code.witness, /assert\.equal\(admitted\.status, 201,/);
+  // The line is emitted BEFORE the response is returned to its assertion, and
+  // is scrubbed of every identifier the fixture created.
+  const seen = /const seen = [\s\S]*?\n {6}\}\n/.exec(code.witness)?.[0] ?? '';
+  assert.ok(seen.indexOf('describeHaw70AuthResponse(label, response,') < seen.indexOf('return response'));
+  assert.match(seen, /\[schedulerSecret, \.\.\.f\.identifiers\(\), \.\.\.secrets\]/);
+  assert.match(code.client, /\[403, 'Complete HawkView account setup before accessing tenants\.', 'account-resolution'\]/,
+    'the missing-account refusal the witness provokes is classified, not left generic');
+});
+
+test('no response body reaches an assertion message', () => {
+  // An unexpected refusal can carry identity material; the redacted line above
+  // each assertion already names its refusal.
+  assert.equal(/JSON\.stringify\([^)]*\.body\)/.test(code.witness), false, 'no stringified body');
+  assert.equal(/\$\{[^}]*\.body/.test(code.witness), false, 'no interpolated body');
+  assert.equal(/\.text\.slice|\$\{[^}]*\.text\b/.test(code.witness), false, 'no raw response text');
+});
+
+test('every minted identity carries a session the fixture owned before the mint', () => {
+  const mints = [];
+  for (let at = code.witness.indexOf("send('mintIdentity', {"); at > 0;
+    at = code.witness.indexOf("send('mintIdentity', {", at + 1)) {
+    mints.push({ at, text: code.witness.slice(at, code.witness.indexOf('})', at)) });
+  }
+  assert.equal(mints.length, 3, 'aal1, the absent account and the member');
+  for (const mint of mints) {
+    const session = /sessionId: (\w+)\.sessionId/.exec(mint.text)?.[1];
+    assert.ok(session !== undefined, `a mint without an owned session: ${mint.text}`);
+    const ownedAt = code.witness.lastIndexOf(`const ${session} = f.ownConsoleSession(`, mint.at);
+    assert.ok(ownedAt > 0, `${session} must be owned before its mint`);
+    const ownedFor = /f\.ownConsoleSession\((.*)\)\n/.exec(code.witness.slice(ownedAt))?.[1];
+    const subject = /subject: ([\w.]+),/.exec(mint.text)?.[1];
+    assert.ok(subject === `${session}.subject` || subject === ownedFor,
+      `the minted subject ${subject} must be the one ${session} was owned for (${ownedFor})`);
+  }
+  assert.equal(/subject: randomUUID\(\)/.test(code.witness), false, 'a subject minted inline is one nobody owns');
+  // The fixture records the id before returning it, and the driver refuses a
+  // mint that does not carry one.
+  assert.match(code.witness, /ownConsoleSession: \(forSubject: string\) => \{\s*\n\s*const session = ownHaw70ConsoleSession\(owned\.consoleSessions, forSubject\)/);
+  assert.match(code.driver, /async mintIdentity\(\{ subject, email, assuranceLevel, sessionId \}\) \{\s*\n\s*if \(typeof sessionId !== 'string'/);
+  assert.match(code.client, /owned\.push\(entry\)\s*\n\s*return entry/);
+});
+
+test('every synthetic identifier is owned inside the guarded region and handed to the client at start', () => {
+  // The client cuts stray stdout, the stderr tail and its failure text, and a
+  // value it was not given cannot be scrubbed whole once cut. So every subject
+  // and session id exists before the child does, and reaches its redaction.
+  const starts = code.witness.split('Haw70ReleasedAppClient.start({').length - 1;
+  assert.equal(starts, 1, 'one child, started once');
+  const start = code.witness.indexOf('Haw70ReleasedAppClient.start({');
+  const call = code.witness.slice(start, code.witness.indexOf('})', start));
+  assert.match(call, /\n\s*secrets: f\.identifiers\(\),\n/, 'the client must be started with the identifiers');
+  const guarded = code.witness.lastIndexOf('\n    try {\n', start);
+  assert.ok(guarded > code.witness.indexOf('const f = await fixture(context)'), 'the try follows the fixture');
+  const owns = [];
+  for (let at = code.witness.indexOf('f.ownConsoleSession('); at > 0;
+    at = code.witness.indexOf('f.ownConsoleSession(', at + 1)) owns.push(at);
+  assert.equal(owns.length, 3, 'aal1, the absent account and the member');
+  for (const at of owns) {
+    assert.ok(at > guarded && at < start, 'owned inside the try, before the child starts');
+  }
+  // The client applies them before any bound: the cost cap first, then the
+  // scrub by identity, then the patterns, then the cut.
+  const redact = code.client.slice(code.client.indexOf('export function redactHaw70Text('));
+  const order = ['if (value.length > HAW70_REDACTABLE) return', 'for (const secret of secrets)',
+    'for (const [pattern, replacement] of REDACTIONS)', 'text.slice(-limit)'].map((part) => redact.indexOf(part));
+  assert.ok(order.every((at, index) => at > 0 && (index === 0 || at > order[index - 1])), `order ${order}`);
+  // Retained stderr never starts mid-line once its head was dropped.
+  assert.match(code.client, /if \(!cut\) return text\s*\n\s*const newline = text\.indexOf\('\\n'\)\s*\n\s*return newline === -1 \? '' : text\.slice\(newline \+ 1\)/);
+});
+
+test('console sessions are released by the exact owned pairs, proved absent, and kept on failure', () => {
+  assert.match(code.witness, /consoleSessions: \{ sessionId: string; subject: string \}\[\]/);
+  assert.match(code.witness, /remove: \(keys\) => seeder\.consoleSession\.deleteMany\(\{ where: \{ OR: keys \} \}\),/);
+  assert.match(code.witness, /remaining: \(keys\) => seeder\.consoleSession\.count\(\{ where: \{ OR: keys \} \}\),/);
+  assert.equal((code.witness.match(/consoleSession\./g) ?? []).length, 2, 'no other statement touches the table');
+  assert.equal(/console_sessions/i.test(code.witness), false, 'no raw SQL against the table');
+  // Inside release(), so both end() and the partial-acquisition path reach it,
+  // and every failure it returns is kept.
+  const release = code.witness.indexOf('const release = async () => {');
+  const releaseEnd = code.witness.indexOf('return failures', release);
+  const sessions = code.witness.indexOf('releaseHaw70ConsoleSessions({', release);
+  assert.ok(release > 0 && sessions > release && sessions < releaseEnd);
+  assert.match(code.witness, /for \(const \{ step, error \} of sessions\.failures\) \{\s*\n\s*failures\.push\(error\)/);
+  // A non-UUID key is refused before anything is sent; ownership ends only on proof.
+  const validated = code.client.indexOf('if (!owned.every(isHaw70SessionKey))');
+  assert.ok(validated > 0 && validated < code.client.indexOf('await remove(keys())'));
+  assert.match(code.client, /const proved = removed && left === 0\s*\n\s*if \(proved\) \{/);
+});
+
+test('fixture diagnostics cannot interrupt a release, and scrub the identifiers it created', () => {
+  const fixtureSource = code.witness.slice(code.witness.indexOf('async function fixture('),
+    code.witness.indexOf('const licenceResponse'));
+  assert.equal((fixtureSource.match(/context\.diagnostic\(/g) ?? []).length, 1, 'only inside the wrapped sink');
+  assert.match(fixtureSource, /const say = \(line: string\) => \{\s*\n\s*try \{ context\.diagnostic\(line\) \} catch/);
+  assert.equal(/error instanceof Error \? error\.message : String\(error\)/.test(fixtureSource), false,
+    'a raw error message is neither total nor redacted');
+  assert.equal((fixtureSource.match(/describeHaw70Failure\(error, \[\.\.\.identifiers\]\)/g) ?? []).length, 3);
+  assert.match(fixtureSource, /const subject = randomUUID\(\)\s*\n\s*identifiers\.add\(subject\)/);
 });

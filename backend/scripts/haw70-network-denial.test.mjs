@@ -42,6 +42,17 @@ test('the destination decision is pure, and every branch is named', () => {
     'TLS is refused even on the fixture port: the fixture and local endpoint are plain');
   assert.equal(decide('dns', 'graph.microsoft.com', null).allowed, false);
   assert.equal(decide('dns', 'localhost', null).allowed, true);
+  // NO INVENTED HOST: an absent host is refused, never judged as 127.0.0.1.
+  for (const transport of ['net', 'http', 'dns']) {
+    for (const host of ['', undefined, null]) {
+      assert.deepEqual([decide(transport, host, 5432).allowed, decide(transport, host, 5432).reason],
+        [false, 'no-host'], `${transport} ${host}`);
+    }
+  }
+  // A caller-supplied lookup decides the address, so the name is not judged.
+  assert.deepEqual(decideHaw70Destination({ transport: 'net', host: 'localhost', port: 5432,
+    policy: POLICY, resolver: 'custom' }),
+  { allowed: false, target: 'localhost:5432', reason: 'custom-lookup' });
   for (const host of ['graph.microsoft.com', 'login.microsoftonline.com', '169.254.169.254']) {
     assert.equal(decide('http', host, 80).allowed, false, host);
     assert.equal(decide('tls', host, 443).allowed, false, host);
@@ -692,4 +703,299 @@ test('util.promisify cannot reach a captured original\'s custom form around the 
   assert.equal(outcome.permitted, JSON.stringify('127.0.0.1'), 'a permitted call still completes');
   assert.equal(outcome['double-reached'], JSON.stringify(['localhost']));
   assert.deepEqual(output.denied.map((a) => [a.transport, a.target]), [['dns', 'example.com']]);
+});
+
+// ===========================================================================
+// THE TRANSPORT ADAPTER BOUNDARY. Each entry point must judge the destination
+// its builtin will actually use, and a permitted call must be the original
+// call -- receiver, every argument, result and error. The socket wrapper read
+// `net.connect`'s normalized `[options, callback]` array as flat options,
+// judged an undefined port and refused the JWKS fetch `jose` makes through
+// `fetch`. Every "original" below is a RECORDING DOUBLE installed BEFORE the
+// observer, so the observer captures it as it would Node's own function and
+// nothing is ever connected.
+// ===========================================================================
+
+const SOCKET_DOUBLE = `
+    const socketCalls = []
+    const socketScript = { throwSentinel: false, failAsync: false }
+    const sentinel = Object.assign(new Error('HAW70_DOUBLE_SENTINEL'), { code: 'EHAW70SENTINEL' })
+    net.Socket.prototype.connect = function connectDouble(...args) {
+      socketCalls.push({ receiver: this, args })
+      if (socketScript.throwSentinel) throw sentinel
+      if (socketScript.failAsync) {
+        process.nextTick(() => this.destroy(Object.assign(new Error('HAW70_DOUBLE_NO_CONNECT'),
+          { code: 'EHAW70DOUBLE' })))
+      }
+      return this
+    }
+    const socketDouble = net.Socket.prototype.connect
+    const marks = (array) => Object.getOwnPropertySymbols(array).filter((symbol) => array[symbol] === true).length`;
+
+test('TRANSPORT: net.connect hands the socket a normalized array, judged and delegated exactly', () => {
+  const { status, output, stderr } = run(`
+    const cb = () => {}
+    const returned = net.createConnection({ host: '127.0.0.1', port: 5432 }, cb)
+    const first = socketCalls.at(-1)
+    results.push({ label: 'normalized-reached', outcome: socketCalls.length === 1 ? 'REACHED' : String(socketCalls.length) })
+    results.push({ label: 'normalized-receiver', outcome: first?.receiver === returned ? 'SAME' : 'DIFFERENT' })
+    results.push({ label: 'normalized-array-untouched', outcome: first && first.args.length === 1
+      && Array.isArray(first.args[0]) && marks(first.args[0]) === 1 && first.args[0][1] === cb
+      && first.args[0][0].port === 5432 && first.args[0][0].host === '127.0.0.1' ? 'EXACT' : 'ALTERED' })
+    const cb2 = () => {}
+    net.connect(38080, cb2)
+    results.push({ label: 'port-only-callback', outcome: socketCalls.at(-1)?.args[0]?.[1] === cb2 ? 'EXACT' : 'ALTERED' })
+    const cb3 = () => {}
+    const flat = new net.Socket()
+    flat.connect(5432, '127.0.0.1', cb3)
+    const third = socketCalls.at(-1)
+    results.push({ label: 'flat-args', outcome: third?.receiver === flat && third.args.length === 3
+      && third.args[0] === 5432 && third.args[1] === '127.0.0.1' && third.args[2] === cb3 ? 'EXACT' : 'ALTERED' })
+    const options = { port: '38080', host: '::1' }
+    new net.Socket().connect(options)
+    results.push({ label: 'options-identity', outcome: socketCalls.at(-1)?.args[0] === options ? 'SAME' : 'COPIED' })
+    net.createConnection({ host: '127.0.0.1', port: 5432,
+      lookup: () => { throw new Error('Node never consults lookup for an IP literal') } })
+    socketScript.throwSentinel = true
+    let caught = null
+    try { net.createConnection({ host: '127.0.0.1', port: 38080 }) } catch (error) { caught = error }
+    socketScript.throwSentinel = false
+    results.push({ label: 'original-error', outcome: caught === sentinel ? 'SAME_ERROR' : String(caught?.message) })
+    results.push({ label: 'restore', outcome: String(denial.restore()) })
+    results.push({ label: 'original-back', outcome: net.Socket.prototype.connect === socketDouble ? 'YES' : 'NO' })`,
+  { before: SOCKET_DOUBLE });
+  assert.equal(status, 0, stderr?.slice(0, 700));
+  const outcome = Object.fromEntries(output.results.map((r) => [r.label, r.outcome]));
+  assert.equal(outcome['normalized-reached'], 'REACHED', 'a permitted net.connect must reach the original');
+  assert.equal(outcome['normalized-receiver'], 'SAME');
+  assert.equal(outcome['normalized-array-untouched'], 'EXACT', 'Node\'s marked array passes through untouched');
+  assert.equal(outcome['port-only-callback'], 'EXACT');
+  assert.equal(outcome['flat-args'], 'EXACT');
+  assert.equal(outcome['options-identity'], 'SAME');
+  assert.equal(outcome['original-error'], 'SAME_ERROR', 'the original\'s own error reaches the caller');
+  assert.equal(outcome.restore, 'true');
+  assert.equal(outcome['original-back'], 'YES');
+  assert.deepEqual(output.allowed.map((a) => [a.transport, a.target, a.reason]), [
+    ['net', '127.0.0.1:5432', 'fixture-database'],
+    ['net', 'localhost:38080', 'local-http'],
+    ['net', '127.0.0.1:5432', 'fixture-database'],
+    ['net', '::1:38080', 'local-http'],
+    ['net', '127.0.0.1:5432', 'fixture-database'],
+    ['net', '127.0.0.1:38080', 'local-http'],
+  ], 'each judged as the destination Node will connect to, with Node\'s own default host');
+  assert.deepEqual(output.denied, []);
+});
+
+test('TRANSPORT: a refused socket destination never reaches the original, in any call form', () => {
+  const { status, output, stderr } = run(`
+    results.push(await attempt('external', () => net.createConnection({ host: '93.184.216.34', port: 443 })))
+    results.push(await attempt('pipe-string', () => net.createConnection('/tmp/haw70-denied.sock')))
+    results.push(await attempt('path-wins', () => net.createConnection({ path: '/tmp/haw70-path.sock', host: '127.0.0.1', port: 5432 })))
+    results.push(await attempt('wrong-port', () => net.connect(6543, '127.0.0.1')))
+    results.push(await attempt('no-port', () => net.createConnection({ host: '127.0.0.1' })))
+    results.push(await attempt('no-arguments', () => new net.Socket().connect()))
+    results.push(await attempt('custom-lookup', () => net.createConnection({ host: 'localhost', port: 5432,
+      lookup: (name, options, done) => done(null, '93.184.216.34', 4) })))
+    // AN UNMARKED ARRAY IS OPTIONS TO NODE. Its own host and port are what Node
+    // would connect to, whatever its first element says -- even with a symbol
+    // that merely shares the real marker's description.
+    const spoof = [{ host: '127.0.0.1', port: 5432 }]
+    spoof.host = '93.184.216.34'
+    spoof.port = 443
+    spoof[Symbol('normalizedArgs')] = true
+    results.push(await attempt('spoofed-array', () => new net.Socket().connect(spoof)))
+    results.push({ label: 'reached', outcome: String(socketCalls.length) })`,
+  { before: SOCKET_DOUBLE });
+  assert.equal(status, 0, stderr?.slice(0, 700));
+  const outcome = Object.fromEntries(output.results.map((r) => [r.label, r.outcome]));
+  for (const label of ['external', 'pipe-string', 'path-wins', 'wrong-port', 'no-port', 'no-arguments',
+    'custom-lookup', 'spoofed-array']) {
+    assert.equal(outcome[label], 'DENIED', label);
+  }
+  assert.equal(outcome.reached, '0', 'a refused destination must never reach the original');
+  assert.deepEqual(output.denied.map((a) => [a.transport, a.target, a.reason]), [
+    ['net', '93.184.216.34:443', 'not-loopback'],
+    ['unix', '/tmp/haw70-denied.sock', 'unix-socket'],
+    ['unix', '/tmp/haw70-path.sock', 'unix-socket'],
+    ['net', '127.0.0.1:6543', 'loopback-wrong-port'],
+    ['net', '127.0.0.1:', 'no-port'],
+    ['net', 'localhost:', 'no-port'],
+    ['net', 'localhost:5432', 'custom-lookup'],
+    ['net', '93.184.216.34:443', 'not-loopback'],
+  ]);
+  assert.deepEqual(output.allowed, []);
+});
+
+test('TRANSPORT: the JWKS chain -- jose, fetch, undici, net.connect -- reaches the socket with its real port', () => {
+  // The released verifier's own path: jose's createRemoteJWKSet fetches the
+  // key set through the global fetch, undici's connector calls net.connect, and
+  // Node passes socket.connect its normalized array. The socket double fails
+  // the connect itself, so the request ends without any connection, and its
+  // error must surface through undici and jose unchanged.
+  const { status, output, stderr } = run(`
+    socketScript.failAsync = true
+    const { createRemoteJWKSet, jwtVerify } = await import('jose')
+    const jwks = createRemoteJWKSet(new URL('http://127.0.0.1:38081/auth/v1/.well-known/jwks.json'))
+    const segment = (value) => Buffer.from(JSON.stringify(value)).toString('base64url')
+    const token = segment({ alg: 'RS256', kid: 'haw70-witness' }) + '.' + segment({ sub: 'x' }) + '.c2ln'
+    const verified = await bounded(jwtVerify(token, jwks).then(() => ({ ok: true }), (error) => ({ error })), 'jose')
+    const chain = []
+    for (let error = verified.error; error && chain.length < 6; error = error.cause) chain.push(error.code ?? error.name)
+    results.push({ label: 'jose', outcome: verified.never ? 'NEVER_SETTLED' : verified.ok ? 'VERIFIED' : 'REJECTED' })
+    results.push({ label: 'error-chain', outcome: JSON.stringify(chain) })
+    const reached = socketCalls.find((call) => Array.isArray(call.args[0]))
+    results.push({ label: 'socket', outcome: reached === undefined ? 'NOT_REACHED'
+      : JSON.stringify([reached.args[0][0].host, reached.args[0][0].port, marks(reached.args[0])]) })`,
+  { before: `${SOCKET_DOUBLE}\n${BOUNDED}`, localHttpPorts: [38080, 38081] });
+  assert.equal(status, 0, stderr?.slice(0, 700));
+  const outcome = Object.fromEntries(output.results.map((r) => [r.label, r.outcome]));
+  // Undici hands net.connect the URL's own `port` STRING; Node accepts it, so
+  // the observer must judge it as the port Node will use, not refuse it.
+  assert.equal(outcome.socket, JSON.stringify(['127.0.0.1', '38081', 1]),
+    'undici must reach the original socket with the JWKS port, through Node\'s marked array');
+  assert.equal(outcome.jose, 'REJECTED');
+  assert.ok(JSON.parse(outcome['error-chain']).includes('EHAW70DOUBLE'),
+    `the original's own error must reach jose: ${outcome['error-chain']}`);
+  assert.deepEqual(output.denied, [], 'nothing on the JWKS path may be refused');
+  assert.deepEqual(output.allowed.map((a) => [a.transport, a.target, a.reason]), [
+    ['http', '127.0.0.1:38081', 'local-http'],
+    ['net', '127.0.0.1:38081', 'local-http'],
+  ]);
+});
+
+const HTTP_DOUBLES = `
+    const http = await import('node:http')
+    const https = await import('node:https')
+    const httpCalls = []
+    const httpResult = { request: 'haw70-request' }
+    for (const [name, module] of [['http', http.default], ['https', https.default]]) {
+      for (const method of ['request', 'get']) {
+        module[method] = function httpDouble(...args) {
+          httpCalls.push({ name: name + '.' + method, receiver: this, args })
+          return httpResult
+        }
+      }
+    }
+    const httpDoubles = { request: http.default.request, get: http.default.get }`;
+
+test('TRANSPORT: http judges the destination ClientRequest will use, not the first argument', () => {
+  const { status, output, stderr } = run(`
+    results.push(await attempt('url-then-override', () =>
+      http.default.request('http://127.0.0.1:38080/x', { hostname: 'example.com', port: 80 })))
+    results.push(await attempt('url-shaped-then-override', () => http.default.request(
+      { href: 'http://127.0.0.1:38080/', protocol: 'http:', hostname: '127.0.0.1', port: '38080' },
+      { hostname: 'example.com', port: 80 })))
+    results.push(await attempt('socket-path', () =>
+      http.default.request({ socketPath: '/var/run/docker.sock', hostname: '127.0.0.1', port: 38080 })))
+    results.push(await attempt('default-port', () => http.default.request({ hostname: '127.0.0.1' })))
+    results.push(await attempt('https', () => https.default.request('https://127.0.0.1:38080/')))
+    const before = httpCalls.length
+    const onResponse = () => {}
+    const got = http.default.get('http://127.0.0.1:38080/health', onResponse)
+    const call = httpCalls.at(-1)
+    results.push({ label: 'get-exact', outcome: got === httpResult && call.name === 'http.get'
+      && call.receiver === http.default && call.args.length === 2
+      && call.args[0] === 'http://127.0.0.1:38080/health' && call.args[1] === onResponse ? 'EXACT' : 'ALTERED' })
+    const options = { hostname: '127.0.0.1', host: 'example.com', port: 38080 }
+    http.default.request(options)
+    results.push({ label: 'hostname-wins', outcome: httpCalls.at(-1).args[0] === options ? 'SAME' : 'COPIED' })
+    http.default.request({ port: 38080 })
+    results.push({ label: 'permitted-reached', outcome: String(httpCalls.length - before) })
+    results.push({ label: 'refused-reached', outcome: String(before) })
+    results.push({ label: 'restore', outcome: String(denial.restore()) })
+    results.push({ label: 'originals-back', outcome: http.default.request === httpDoubles.request
+      && http.default.get === httpDoubles.get ? 'YES' : 'NO' })`,
+  { before: HTTP_DOUBLES });
+  assert.equal(status, 0, stderr?.slice(0, 700));
+  const outcome = Object.fromEntries(output.results.map((r) => [r.label, r.outcome]));
+  for (const label of ['url-then-override', 'url-shaped-then-override', 'socket-path', 'default-port', 'https']) {
+    assert.equal(outcome[label], 'DENIED', label);
+  }
+  assert.equal(outcome['refused-reached'], '0', 'a refused request must never reach the original');
+  assert.equal(outcome['get-exact'], 'EXACT');
+  assert.equal(outcome['hostname-wins'], 'SAME');
+  assert.equal(outcome['permitted-reached'], '3');
+  assert.equal(outcome['originals-back'], 'YES');
+  assert.deepEqual(output.denied.map((a) => [a.transport, a.target, a.reason]), [
+    ['http', 'example.com:80', 'not-loopback'],
+    ['http', 'example.com:80', 'not-loopback'],
+    ['unix', '/var/run/docker.sock', 'unix-socket'],
+    ['http', '127.0.0.1:80', 'loopback-wrong-port'],
+    ['tls', '127.0.0.1:38080', 'tls-not-permitted'],
+  ]);
+  assert.deepEqual(output.allowed.map((a) => [a.transport, a.target]), [
+    ['http', '127.0.0.1:38080'], ['http', '127.0.0.1:38080'], ['http', 'localhost:38080']]);
+});
+
+test('TRANSPORT: fetch judges what undici will request, and delegates every argument', () => {
+  const { status, output, stderr } = run(`
+    const spoof = { url: 'http://127.0.0.1:38080/', toString: () => 'http://example.com/' }
+    results.push(await attempt('to-string-wins', () => fetch(spoof)))
+    results.push(await attempt('unparsable', () => fetch('not a url')))
+    const request = new Request('http://127.0.0.1:38081/auth/v1/.well-known/jwks.json')
+    const one = await fetch(request)
+    const init = { headers: { accept: 'application/json' } }
+    const two = await fetch('http://localhost:38080/api/tenants', init)
+    await fetch(new URL('http://[::1]:38080/'))
+    const calls = fetchCalls()
+    results.push({ label: 'request-exact', outcome: one === fetchResult && calls[0].args.length === 1
+      && calls[0].args[0] === request ? 'EXACT' : 'ALTERED' })
+    results.push({ label: 'init-exact', outcome: two === fetchResult && calls[1].args.length === 2
+      && calls[1].args[1] === init ? 'EXACT' : 'ALTERED' })
+    results.push({ label: 'reached', outcome: String(calls.length) })
+    results.push({ label: 'restore', outcome: String(denial.restore()) })
+    results.push({ label: 'original-back', outcome: globalThis.fetch === fetchDouble ? 'YES' : 'NO' })`,
+  { before: `
+    const recorded = []
+    const fetchResult = { haw70: 'response' }
+    globalThis.fetch = async function fetchDouble(...args) {
+      recorded.push({ receiver: this, args })
+      return fetchResult
+    }
+    const fetchDouble = globalThis.fetch
+    const fetchCalls = () => recorded`, localHttpPorts: [38080, 38081] });
+  assert.equal(status, 0, stderr?.slice(0, 700));
+  const outcome = Object.fromEntries(output.results.map((r) => [r.label, r.outcome]));
+  assert.equal(outcome['to-string-wins'], 'DENIED', 'undici requests String(resource), not resource.url');
+  assert.equal(outcome.unparsable, 'DENIED');
+  assert.equal(outcome.reached, '3', 'only the three permitted calls reach the original');
+  assert.equal(outcome['request-exact'], 'EXACT');
+  assert.equal(outcome['init-exact'], 'EXACT');
+  assert.equal(outcome['original-back'], 'YES');
+  assert.deepEqual(output.denied.map((a) => [a.transport, a.target, a.reason]), [
+    ['http', 'example.com:80', 'not-loopback'],
+    // Undici would reject an unparsable resource itself; the observer refuses
+    // it first, on the raw string, and never delegates it.
+    ['http', 'not a url:NaN', 'not-loopback'],
+  ]);
+  assert.deepEqual(output.allowed.map((a) => [a.transport, a.target]), [
+    ['http', '127.0.0.1:38081'], ['http', 'localhost:38080'], ['http', '[::1]:38080']]);
+});
+
+test('TRANSPORT: without Node\'s own normalizer and marker, install refuses and wraps nothing', () => {
+  // Judging socket.connect depends on `net._normalizeArgs` and its marker
+  // symbol. On a Node that lacks them the observer must refuse to start, not
+  // fall back to reading arguments itself, and must leave every entry point as
+  // it found it.
+  const source = `
+    const net = await import('node:net')
+    const http = await import('node:http')
+    net.default._normalizeArgs = undefined
+    const before = { fetch: globalThis.fetch, connect: net.default.Socket.prototype.connect,
+      request: http.default.request }
+    const { installHaw70NetworkDenial, haw70NetworkDenialState } = await import(${JSON.stringify(denialModule)})
+    let outcome
+    try {
+      installHaw70NetworkDenial({ connection: ${JSON.stringify(CONNECTION)}, localHttpPorts: [38080] })
+      outcome = 'INSTALLED'
+    } catch (error) { outcome = error.message }
+    process.stdout.write(JSON.stringify({ outcome, installed: haw70NetworkDenialState().installed,
+      untouched: globalThis.fetch === before.fetch && net.default.Socket.prototype.connect === before.connect
+        && http.default.request === before.request }))`;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', source],
+    { encoding: 'utf8', timeout: 60_000, env: { PATH: process.env.PATH, TZ: 'UTC' } });
+  assert.equal(child.status, 0, child.stderr?.slice(0, 700));
+  assert.deepEqual(JSON.parse(child.stdout), {
+    outcome: 'net._normalizeArgs and its marker are required to judge socket.connect faithfully',
+    installed: false, untouched: true });
 });

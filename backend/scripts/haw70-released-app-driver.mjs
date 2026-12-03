@@ -475,7 +475,17 @@ const operations = {
     };
   },
   /** A real signed token for the real guard; the parent never fabricates auth. */
+  /**
+   * OWNED BEFORE MINTED. The released guard inserts a console_sessions row on
+   * the first verified aal2 request, before account resolution, and only the
+   * parent's fixture can release it -- so a mint must carry the session id the
+   * fixture already recorded, never one invented here.
+   */
   async mintIdentity({ subject, email, assuranceLevel, sessionId }) {
+    if (typeof sessionId !== 'string'
+      || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(sessionId)) {
+      throw new Error('mintIdentity requires the session id the fixture already owns');
+    }
     return { token: await state.identity.mint({ subject, email, assuranceLevel, sessionId }) };
   },
   /** Arm a hold on ONE relation and scope. */

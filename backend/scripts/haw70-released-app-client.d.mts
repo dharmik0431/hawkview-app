@@ -34,6 +34,10 @@ export const HAW70_PARENT_BOUNDS: Haw70ParentBounds
 
 export const HAW70_TAIL_LIMIT: number
 export const HAW70_STRAY_LINES: number
+/** Text longer than this is never redacted and no part of it is printed. */
+export const HAW70_REDACTABLE: number
+/** The outbound tally names at most this many distinct transports. */
+export const HAW70_TALLY_KINDS: number
 
 /** A marker is accepted only when EVERY field is from the frozen vocabulary,
  *  so these are the only shapes that can reach the printed evidence. */
@@ -137,6 +141,68 @@ export function haw70StopCleanup(
   app: Haw70StoppableApp | undefined,
   diagnostic: (line: string) => void,
 ): Haw70WitnessCleanup
+
+/** One reported failure, its text redacted whole and bounded at both ends.
+ *  Total: never throws, whatever was thrown. */
+export function describeHaw70Failure(error: unknown, secrets?: readonly string[]): string
+
+/** What the witness received from one HTTP call. */
+export interface Haw70HttpResponse {
+  readonly status: number
+  readonly body?: unknown
+  readonly text?: string
+}
+/** One bounded, redacted line naming the released refusal that answered, by
+ *  exact status and message. Total. A match names the refusal only; it does
+ *  not prove an earlier stage passed. */
+export function describeHaw70AuthResponse(
+  label: string,
+  response: Haw70HttpResponse,
+  secrets?: readonly string[],
+): string
+/** The child's outbound attempts, summarized; never throws, never empty. */
+export function collectHaw70OutboundSummary(
+  app: Pick<Haw70ReleasedAppClient, 'send'>,
+  options?: { timeoutMs?: number; secrets?: readonly string[]; limit?: number },
+): Promise<string[]>
+/** The client's evidence as diagnostic lines; total. */
+export function describeHaw70ChildEvidence(
+  app: Pick<Haw70ReleasedAppClient, 'evidence'>,
+  secrets?: readonly string[],
+): string[]
+/** The witness's whole `finally`: evidence, outbound attempts on a primary,
+ *  then the stop cleanup and every other cleanup, settled primary first. */
+export function finishHaw70Witness(input: {
+  app: (Haw70StoppableApp & Pick<Haw70ReleasedAppClient, 'send' | 'evidence'>) | undefined
+  primary?: { error: unknown }
+  diagnostic: (line: string) => void
+  secrets?: readonly string[]
+  cleanups?: readonly Haw70WitnessCleanup[]
+  outboundTimeoutMs?: number
+}): Promise<void>
+
+/** One fixture-owned console session: lower-case UUIDs, as stored. */
+export interface Haw70ConsoleSessionKey {
+  readonly sessionId: string
+  readonly subject: string
+}
+/** Allocates a session id and records it as owned BEFORE returning it. */
+export function ownHaw70ConsoleSession(
+  owned: Haw70ConsoleSessionKey[],
+  subject: string,
+  newId?: () => string,
+): Haw70ConsoleSessionKey
+/** Deletes only the owned pairs, proves them absent, and clears ownership only
+ *  on that proof. Failures are returned, never thrown. */
+export function releaseHaw70ConsoleSessions(input: {
+  owned: Haw70ConsoleSessionKey[]
+  remove: (keys: { sessionId: string; subject: string }[]) => Promise<unknown>
+  remaining: (keys: { sessionId: string; subject: string }[]) => Promise<number>
+}): Promise<{
+  proved: boolean
+  remaining: number | null
+  failures: { step: 'keys' | 'delete' | 'verify'; error: unknown }[]
+}>
 
 export class Haw70ReleasedAppClient {
   constructor(child: Haw70ChildLike, now: () => number, secrets?: readonly string[])

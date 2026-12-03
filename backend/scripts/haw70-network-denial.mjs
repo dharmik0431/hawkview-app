@@ -16,6 +16,14 @@
  * `node:dns/promises` with `resolveTxt` and `resolveCname` -- which a
  * module-level `lookup` replacement does not reach at all.
  *
+ * EACH ENTRY POINT JUDGES THE DESTINATION NODE WILL ACTUALLY USE. Every
+ * wrapper reproduces its builtin's own argument handling -- with Node's own
+ * normalizer where Node exports one -- and only then judges. Reading the
+ * arguments any other way judges a different destination from the one that is
+ * connected: `net.connect` hands `socket.connect` an already-normalized
+ * `[options, callback]` array, and reading that array's `.port` judged an
+ * undefined port and refused the JWKS fetch that `jose` makes through `fetch`.
+ *
  * WHAT IT PERMITS. Loopback, on the exact fixture database port, and on the
  * declared local HTTP port the authenticated endpoint is served on. An allowed
  * HTTP call is DELEGATED to the real implementation, so the caller receives a
@@ -29,6 +37,7 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import tls from 'node:tls';
+import { urlToHttpOptions } from 'node:url';
 import util from 'node:util';
 
 export class Haw70NetworkDenied extends Error {
@@ -57,15 +66,22 @@ export const DNS_METHODS = Object.freeze(['lookup', 'lookupService', 'resolve', 
  * delegation.
  */
 export function decideHaw70Destination(input) {
-  const { transport, host, port, policy } = input;
-  const hostname = typeof host === 'string' && host.length > 0 ? host : '127.0.0.1';
+  const { transport, host, port, policy, resolver } = input;
+  // NO INVENTED DEFAULT. An absent host used to be judged as 127.0.0.1, which
+  // is not what any caller connects to. Each wrapper now supplies the host the
+  // builtin itself would use, and a host that is still absent is refused.
+  const hostname = typeof host === 'string' && host.length > 0 ? host : '';
   const numeric = Number(port);
   const target = `${hostname}:${port ?? ''}`;
   // A unix socket is never the fixture TCP target.
   if (transport === 'unix') return { allowed: false, target: String(host ?? ''), reason: 'unix-socket' };
   // TLS is never needed: the fixture database and the local endpoint are plain.
   if (transport === 'tls') return { allowed: false, target, reason: 'tls-not-permitted' };
+  if (hostname === '') return { allowed: false, target, reason: 'no-host' };
   if (transport === 'dns') return { allowed: LOOPBACK.has(hostname), target: hostname, reason: 'dns' };
+  // A caller-supplied `lookup` decides the address for a name, so the name
+  // judged here would not be the address connected to.
+  if (resolver === 'custom') return { allowed: false, target, reason: 'custom-lookup' };
   if (!LOOPBACK.has(hostname)) return { allowed: false, target, reason: 'not-loopback' };
   if (!Number.isInteger(numeric)) return { allowed: false, target, reason: 'no-port' };
   if (numeric === policy.databasePort) return { allowed: true, target, reason: 'fixture-database' };
@@ -95,12 +111,91 @@ const carryOwnSymbols = (wrapper, real) => {
   return wrapper;
 };
 
-const judge = (transport, host, port) => {
-  const decision = decideHaw70Destination({ transport, host, port, policy });
+const judge = (transport, host, port, resolver) => {
+  const decision = decideHaw70Destination({ transport, host, port, policy, resolver });
   attempts.push({ transport, target: decision.target, allowed: decision.allowed, reason: decision.reason });
   if (!decision.allowed) throw new Haw70NetworkDenied(decision.target);
   return decision;
 };
+
+/**
+ * NODE'S OWN CONNECT NORMALIZER AND ITS MARKER. `net.connect` normalizes its
+ * arguments and passes `socket.connect` the resulting `[options, callback]`
+ * array, marked with an internal symbol so it is not normalized twice. The
+ * marker is recovered from Node's exported normalizer itself, never matched by
+ * description: an unmarked array is plain options to Node, and judging its
+ * first element instead would judge a different destination.
+ */
+const normalizeNetArgs = net._normalizeArgs;
+const NORMALIZED = (() => {
+  if (typeof normalizeNetArgs !== 'function') return undefined;
+  const probe = normalizeNetArgs([]);
+  const marks = Object.getOwnPropertySymbols(probe).filter((symbol) => probe[symbol] === true);
+  return marks.length === 1 ? marks[0] : undefined;
+})();
+
+/** Exactly what `Socket.prototype.connect` and `lookupAndConnect` will use. */
+export function haw70SocketDestination(args) {
+  const normalized = Array.isArray(args[0]) && args[0][NORMALIZED] === true
+    ? args[0] : normalizeNetArgs(args);
+  const options = normalized[0] ?? {};
+  // `const pipe = !!options.path`: any truthy path is a pipe, whatever else is set.
+  if (options.path) return { transport: 'unix', host: String(options.path), port: null };
+  const host = options.host || 'localhost';
+  // Node skips the lookup for an IP literal and otherwise calls `options.lookup`
+  // whenever it is not null.
+  const resolver = options.lookup != null && net.isIP(String(host)) === 0 ? 'custom' : undefined;
+  return { transport: 'net', host, port: options.port, resolver };
+}
+
+/** `tls.connect`'s own `normalizeConnectArgs`: options in args[1] or args[2] win. */
+export function haw70TlsDestination(args) {
+  const options = { ...(normalizeNetArgs(args)[0] ?? {}) };
+  if (args[1] !== null && typeof args[1] === 'object') Object.assign(options, args[1]);
+  else if (args[2] !== null && typeof args[2] === 'object') Object.assign(options, args[2]);
+  return { transport: 'tls', host: options.path ? String(options.path) : (options.host || 'localhost'),
+    port: options.path ? null : options.port };
+}
+
+/** Node's `isURL`: duck-typed, so a URL-shaped plain object is a URL to Node. */
+const isUrlLike = (value) => Boolean(value?.href && value.protocol
+  && value.auth === undefined && value.path === undefined);
+
+/**
+ * Exactly what `ClientRequest` will connect to. A URL first argument becomes
+ * options and a following options object OVERRIDES it; `hostname` wins over
+ * `host`; `socketPath` makes it a pipe; the port falls back through
+ * `defaultPort` and the agent's own default.
+ */
+export function haw70HttpDestination(secure, args) {
+  let input = args[0];
+  let options = args[1];
+  if (typeof input === 'string') input = urlToHttpOptions(new URL(input));
+  else if (input instanceof URL || isUrlLike(input)) input = urlToHttpOptions(input);
+  else { options = input; input = null; }
+  const merged = typeof options === 'function' ? { ...(input ?? {}) } : Object.assign({ ...(input ?? {}) }, options);
+  const transport = secure ? 'tls' : 'http';
+  if (merged.socketPath) return { transport: secure ? 'tls' : 'unix', host: String(merged.socketPath), port: null };
+  const defaultAgent = merged._defaultAgent || (secure ? https.globalAgent : http.globalAgent);
+  let agent = merged.agent;
+  if (agent === false) agent = defaultAgent;
+  else if (agent === null || agent === undefined) {
+    agent = typeof merged.createConnection === 'function' ? undefined : defaultAgent;
+  }
+  const defaultPort = merged.defaultPort || agent?.defaultPort;
+  return { transport, host: merged.hostname || merged.host || 'localhost', port: merged.port || defaultPort || 80 };
+}
+
+/** What undici's `fetch` will request: a Request's URL, otherwise the string form. */
+export function haw70FetchDestination(resource) {
+  const raw = typeof Request === 'function' && resource instanceof Request ? resource.url : String(resource);
+  let parsed = null;
+  try { parsed = new URL(raw); } catch { /* unparsable is simply not loopback */ }
+  if (parsed === null) return { transport: 'http', host: raw, port: NaN };
+  const secure = parsed.protocol === 'https:';
+  return { transport: secure ? 'tls' : 'http', host: parsed.hostname,
+    port: Number(parsed.port || (secure ? 443 : 80)) };
+}
 
 /**
  * @param {{ connection: string, localHttpPorts: readonly number[] }} input the
@@ -122,54 +217,49 @@ export function installHaw70NetworkDenial(input) {
     if (!Number.isInteger(port) || port <= 0 || port > 65535) throw new Error('a local HTTP port must be a port');
     if (port === databasePort) throw new Error('the local HTTP port must not be the database port');
   }
+  if (NORMALIZED === undefined) {
+    throw new Error('net._normalizeArgs and its marker are required to judge socket.connect faithfully');
+  }
   policy = Object.freeze({ databasePort, localHttpPorts: Object.freeze(localHttpPorts) });
   installed = true;
 
+  // `fetch` judges the URL undici will request. A permitted call is the real
+  // call, with every argument; redirects and any `init.dispatcher` still reach
+  // the socket wrapper below, which judges what is actually connected.
   const realFetch = globalThis.fetch;
-  globalThis.fetch = async (resource, init) => {
-    const raw = typeof resource === 'string' ? resource
-      : resource instanceof URL ? resource.toString()
-        : typeof resource?.url === 'string' ? resource.url : String(resource);
-    let parsed = null;
-    try { parsed = new URL(raw); } catch { /* unparsable is simply not loopback */ }
-    const transport = parsed?.protocol === 'https:' ? 'tls' : 'http';
-    const port = parsed ? Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80)) : NaN;
-    judge(transport, parsed?.hostname ?? raw, port);
-    // Permitted: the real request happens.
-    return realFetch(resource, init);
+  globalThis.fetch = async function fetch(...args) {
+    const { transport, host, port } = haw70FetchDestination(args[0]);
+    judge(transport, host, port);
+    return Reflect.apply(realFetch, this, args);
   };
 
+  // THE SOCKET IS THE BACKSTOP every TCP client in this process reaches:
+  // undici's connector, the http agent, pg. The ORIGINAL arguments are passed
+  // on untouched -- including Node's marked array -- with the caller's receiver.
   const realConnect = net.Socket.prototype.connect;
   net.Socket.prototype.connect = function connect(...args) {
-    const options = typeof args[0] === 'object' && args[0] !== null ? args[0] : null;
-    if (options && typeof options.path === 'string') judge('unix', options.path, null);
-    const port = options ? options.port : args[0];
-    const host = options ? (options.host ?? '127.0.0.1')
-      : (typeof args[1] === 'string' ? args[1] : '127.0.0.1');
-    judge('net', host, port);
-    return realConnect.apply(this, args);
+    const { transport, host, port, resolver } = haw70SocketDestination(args);
+    judge(transport, host, port, resolver);
+    return Reflect.apply(realConnect, this, args);
   };
 
   const realTlsConnect = tls.connect;
-  tls.connect = (...args) => {
-    const options = typeof args[0] === 'object' && args[0] !== null ? args[0] : { port: args[0], host: args[1] };
-    judge('tls', options?.host ?? options?.servername ?? 'unknown', options?.port);
-    return realTlsConnect.apply(tls, args);
+  tls.connect = function connect(...args) {
+    const { transport, host, port } = haw70TlsDestination(args);
+    judge(transport, host, port);
+    return Reflect.apply(realTlsConnect, this, args);
   };
 
   // http and https: DELEGATE when permitted, so a real ClientRequest is
   // returned and the request is actually performed.
-  for (const [name, module, fallbackPort] of [['http', http, 80], ['https', https, 443]]) {
+  for (const [name, module] of [['http', http], ['https', https]]) {
     for (const method of ['request', 'get']) {
-      const real = module[method].bind(module);
-      realHttp[`${name}.${method}`] = module[method];
-      module[method] = (...args) => {
-        const first = args[0];
-        const options = typeof first === 'string' || first instanceof URL ? new URL(String(first)) : (first ?? {});
-        const host = options.hostname ?? options.host ?? '127.0.0.1';
-        const port = Number(options.port ?? fallbackPort);
-        judge(name === 'https' ? 'tls' : 'http', host, port);
-        return real(...args);
+      const real = module[method];
+      realHttp[`${name}.${method}`] = real;
+      module[method] = function request(...args) {
+        const { transport, host, port } = haw70HttpDestination(name === 'https', args);
+        judge(transport, host, port);
+        return Reflect.apply(real, this, args);
       };
     }
   }
