@@ -328,6 +328,112 @@ export const HAW70_WITNESS_QUERIES = Object.freeze({
     FROM pg_trigger t JOIN pg_class c ON c.oid = t."tgrelid"
     WHERE NOT t."tgisinternal" AND (t."tgtype" & 32) <> 0
     ORDER BY c."relname", t."tgname"`,
+  /**
+   * THE PROVIDER ROLE, AND WHO IS APPLYING. Exactly one row whether or not the
+   * role exists, so absence is observed rather than inferred from an empty
+   * result. `memberships` counts the roles `service_role` is a MEMBER OF: the
+   * fixture grants it none, so any inherited right would be a fixture defect.
+   */
+  providerRole: `SELECT r."rolname" IS NOT NULL AS present,
+      COALESCE(r."rolsuper", false) AS superuser,
+      COALESCE(r."rolcanlogin", false) AS can_login,
+      COALESCE(r."rolbypassrls", false) AS bypass_rls,
+      (SELECT count(*) FROM pg_catalog.pg_auth_members m WHERE m."member" = r.oid)::int AS memberships,
+      (SELECT a."rolsuper" FROM pg_catalog.pg_roles a WHERE a."rolname" = current_user) AS applier_superuser
+    FROM (SELECT 1) AS one
+    LEFT JOIN pg_catalog.pg_roles r ON r."rolname" = 'service_role'`,
+  /**
+   * EVERY default-privilege entry in the database, exploded, for every role and
+   * schema -- not only the fixture's -- so a correction that altered ANY
+   * default, or a target that already carried one, is visible.
+   */
+  providerDefaults: `SELECT d."defaclobjtype"::text AS object_type,
+      COALESCE(n."nspname", '') AS schema_name,
+      pg_catalog.pg_get_userbyid(d."defaclrole") AS for_role,
+      CASE WHEN a.grantee = 0 THEN 'public' ELSE pg_catalog.pg_get_userbyid(a.grantee) END AS grantee,
+      pg_catalog.pg_get_userbyid(a.grantor) AS grantor,
+      a.privilege_type, a.is_grantable
+    FROM pg_catalog.pg_default_acl d
+    LEFT JOIN pg_catalog.pg_namespace n ON n.oid = d."defaclnamespace"
+    CROSS JOIN LATERAL pg_catalog.aclexplode(d."defaclacl") a
+    ORDER BY 1, 2, 3, 4, 6`,
+  /**
+   * WHAT `service_role` HOLDS ON EVERY OBJECT IN `public`, each relation and
+   * each function, with its owner. Read from the ACL with the owner's built-in
+   * defaults substituted for a null ACL, as the other privilege reads here do,
+   * and with the EFFECTIVE answer alongside: a grant entry is one route to a
+   * privilege, and membership in a privileged role is another that no object
+   * ACL records. Column grants are counted separately, because a table-level
+   * read never shows them.
+   *
+   * Function identities use the argument TYPES, which is what distinguishes
+   * an overload and what the correction names.
+   */
+  providerAcl: `WITH provider AS (
+      SELECT r.oid FROM pg_catalog.pg_roles r WHERE r."rolname" = 'service_role'
+    ), objects AS (
+      SELECT CASE c."relkind" WHEN 'S' THEN 'sequence' WHEN 'v' THEN 'view'
+               WHEN 'm' THEN 'materialized view' ELSE 'table' END AS object_kind,
+             n."nspname" || '.' || c."relname" AS identity,
+             pg_catalog.pg_get_userbyid(c."relowner") AS owner,
+             COALESCE(c."relacl", pg_catalog.acldefault(
+               CASE c."relkind" WHEN 'S' THEN 's'::"char" ELSE 'r'::"char" END, c."relowner")) AS acl,
+             c.oid AS object_oid, false AS is_function
+        FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c."relnamespace"
+       WHERE n."nspname" = 'public' AND c."relkind" IN ('r', 'p', 'v', 'm', 'S', 'f')
+      UNION ALL
+      SELECT 'function', n."nspname" || '.' || p."proname"
+               || '(' || pg_catalog.oidvectortypes(p."proargtypes") || ')',
+             pg_catalog.pg_get_userbyid(p."proowner"),
+             COALESCE(p."proacl", pg_catalog.acldefault('f'::"char", p."proowner")),
+             p.oid, true
+        FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p."pronamespace"
+       WHERE n."nspname" = 'public'
+    )
+    SELECT o.object_kind, o.identity, o.owner,
+      COALESCE((SELECT string_agg(a.privilege_type
+                  || CASE WHEN a.is_grantable THEN '*' ELSE '' END
+                  || '/' || pg_catalog.pg_get_userbyid(a.grantor), ','
+                  ORDER BY a.privilege_type, pg_catalog.pg_get_userbyid(a.grantor))
+                  FROM pg_catalog.aclexplode(o.acl) a
+                 WHERE a.grantee = (SELECT oid FROM provider)), '') AS provider_grants,
+      CASE WHEN o.is_function THEN 0 ELSE (SELECT count(*) FROM pg_catalog.pg_attribute att
+        CROSS JOIN LATERAL pg_catalog.aclexplode(att."attacl") a
+        WHERE att."attrelid" = o.object_oid AND att."attacl" IS NOT NULL
+          AND a.grantee = (SELECT oid FROM provider)) END::int AS provider_column_grants,
+      CASE
+        WHEN NOT EXISTS (SELECT 1 FROM provider) THEN NULL
+        WHEN o.is_function THEN pg_catalog.has_function_privilege((SELECT oid FROM provider), o.object_oid, 'EXECUTE')
+        WHEN o.object_kind = 'sequence' THEN
+          pg_catalog.has_sequence_privilege((SELECT oid FROM provider), o.object_oid, 'USAGE')
+          OR pg_catalog.has_sequence_privilege((SELECT oid FROM provider), o.object_oid, 'SELECT')
+          OR pg_catalog.has_sequence_privilege((SELECT oid FROM provider), o.object_oid, 'UPDATE')
+        ELSE EXISTS (SELECT 1 FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE',
+                       'REFERENCES', 'TRIGGER']) AS q(privilege)
+                      WHERE pg_catalog.has_table_privilege((SELECT oid FROM provider), o.object_oid, q.privilege))
+          OR EXISTS (SELECT 1 FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES']) AS q(privilege)
+                      WHERE pg_catalog.has_any_column_privilege((SELECT oid FROM provider), o.object_oid, q.privilege))
+      END AS provider_effective
+    FROM objects o
+    ORDER BY o.identity, o.object_kind`,
+  /**
+   * WHAT THE BOUNDARY OBSERVER RECORDED during the candidate deployment: one
+   * event per write Prisma made to its history row, each with the
+   * `providerAcl` answer for every object in `public` at that instant.
+   */
+  providerBoundaries: `SELECT e."ordinal"::int AS ordinal, e."migration_name", e."operation",
+      e."finished", e."rolled_back", a."object_kind", a."identity", a."owner",
+      a."provider_grants", a."provider_column_grants", a."provider_effective"
+    FROM "haw70_boundary_observer"."events" e
+    LEFT JOIN "haw70_boundary_observer"."acl" a ON a."ordinal" = e."ordinal"
+    ORDER BY e."ordinal", a."identity", a."object_kind"`,
+  /** Whether the observer's schema and its one history trigger exist. */
+  boundaryObserver: `SELECT
+      (SELECT count(*) FROM pg_catalog.pg_namespace n
+        WHERE n."nspname" = 'haw70_boundary_observer')::int AS schemas,
+      (SELECT count(*) FROM pg_catalog.pg_trigger t
+        WHERE t."tgrelid" = 'public._prisma_migrations'::regclass AND NOT t."tgisinternal")::int
+        AS history_triggers`,
 })
 
 /* ============================= pure assertions ============================= */
@@ -903,4 +1009,498 @@ export function assertCleanupPostconditions(observed: {
 
 export function assertNoOp(before: Record<string, unknown>, after: Record<string, unknown>): void {
   if (canonical(before) !== canonical(after)) fail('second deployment no-op')
+}
+
+/* ====================== the provider default-grant control ====================== */
+
+/**
+ * THE ONE ROLE THIS DRIVER CREATES, deliberately, and the exception to the rule
+ * stated for the privilege read above. `anon` and `authenticated` are still
+ * only REPORTED, never created.
+ *
+ * A hosted provider can give the role that creates objects default privileges
+ * that grant each new table, view, sequence and function in `public` to its
+ * `service_role`, which bypasses row level security. The disposable target is
+ * a stock PostgreSQL with no such role, so without a model of that default the
+ * staged upgrade could not observe whether the candidate leaves the HAW-70
+ * private objects reachable by it. This fixture installs the model BEFORE the
+ * baseline deployment, so every object either deployment creates is created
+ * under it, exactly as on a provider.
+ *
+ * `ALTER DEFAULT PRIVILEGES` without `FOR ROLE` sets the defaults of the role
+ * running it, which is the role both deployments connect as: the server
+ * identity check binds that role to the target before this runs. The role has
+ * no LOGIN, is not a superuser, bypasses row level security and is granted
+ * membership in nothing.
+ */
+export const HAW70_PROVIDER_ROLE = 'service_role'
+export const HAW70_PROVIDER_FIXTURE: readonly { readonly name: string; readonly sql: string }[] =
+  Object.freeze([
+    { name: 'role', sql: 'CREATE ROLE "service_role" NOLOGIN NOSUPERUSER NOINHERIT BYPASSRLS' },
+    { name: 'tables',
+      sql: 'ALTER DEFAULT PRIVILEGES IN SCHEMA "public" GRANT ALL ON TABLES TO "service_role"' },
+    { name: 'sequences',
+      sql: 'ALTER DEFAULT PRIVILEGES IN SCHEMA "public" GRANT ALL ON SEQUENCES TO "service_role"' },
+    { name: 'functions',
+      sql: 'ALTER DEFAULT PRIVILEGES IN SCHEMA "public" GRANT ALL ON FUNCTIONS TO "service_role"' },
+  ].map(statement => Object.freeze(statement)))
+
+/**
+ * THE HAW-70 PRIVATE PROTOCOL OBJECTS and the migration whose transaction
+ * first creates each, written out here independently of the restriction lists
+ * inside those migrations. The catalog checks below additionally derive the set
+ * from the database -- every `tenant_health_` relation and function in
+ * `public` except the pre-existing `tenant_health_snapshots` -- so an object
+ * missing from BOTH lists is still found.
+ *
+ * `tenant_health_begin_publication(uuid, uuid)` is dropped and created again
+ * by 20261130190300, which gives it a new object and a fresh default; that
+ * migration restricts it again, and the boundary check sees it at every commit.
+ */
+export const HAW70_PROVIDER_PRIVATE_OBJECTS: readonly {
+  readonly kind: string; readonly identity: string; readonly migration: string }[] =
+  Object.freeze([
+    ['table', 'public.tenant_health_source_authorities', '20261109150300_tenant_health_source_authority_table'],
+    ['table', 'public.tenant_health_source_invalidations', '20261130190000_tenant_health_source_invalidation_log'],
+    ['table', 'public.tenant_health_reconciliation_generations', '20261113170000_tenant_health_reconciliation_marker'],
+    ['view', 'public.tenant_health_source_authority_state', '20261130190000_tenant_health_source_invalidation_log'],
+    ['sequence', 'public.tenant_health_observation_sequence', '20261109150300_tenant_health_source_authority_table'],
+    ['sequence', 'public.tenant_health_source_invalidations_id_seq',
+      '20261130190000_tenant_health_source_invalidation_log'],
+    ['function', 'public.tenant_health_anchor_headroom_floor()', '20261203120000_tenant_health_fold_headroom_floor'],
+    ['function', 'public.tenant_health_assert_fold_headroom()',
+      '20261130190300_tenant_health_fold_coherence_and_retrofit'],
+    ['function', 'public.tenant_health_authorize_on_tenant_insert()',
+      '20261113144000_tenant_health_authority_on_tenant_insert'],
+    ['function', 'public.tenant_health_begin_publication(uuid, uuid)',
+      '20261130190000_tenant_health_source_invalidation_log'],
+    ['function', 'public.tenant_health_charge_headroom_unit(bigint, bigint)',
+      '20261203120000_tenant_health_fold_headroom_floor'],
+    ['function', 'public.tenant_health_discard_on_organization_delete()',
+      '20261130190000_tenant_health_source_invalidation_log'],
+    ['function', 'public.tenant_health_fold_headroom_reserve()', '20261130190400_tenant_health_fold_headroom_reserve'],
+    ['function', 'public.tenant_health_input_columns(regclass)', '20261130190200_tenant_health_remaining_input_writers'],
+    ['function', 'public.tenant_health_input_projection(jsonb, text[])',
+      '20261130190200_tenant_health_remaining_input_writers'],
+    ['function', 'public.tenant_health_invalidate_on_audit_change()', '20261113031300_tenant_health_audit_source_revision'],
+    ['function', 'public.tenant_health_invalidate_on_input_snapshot_change()',
+      '20261116024500_tenant_health_input_snapshot_source_revision'],
+    ['function', 'public.tenant_health_invalidate_on_sync_state_change()',
+      '20261114191500_tenant_health_sync_state_source_revision'],
+    ['function', 'public.tenant_health_invalidate_on_tenant_input_change()',
+      '20261130190200_tenant_health_remaining_input_writers'],
+    ['function', 'public.tenant_health_invalidate_on_tenant_update()',
+      '20261130190200_tenant_health_remaining_input_writers'],
+    ['function', 'public.tenant_health_preserve_reconciliation_generation()',
+      '20261113170000_tenant_health_reconciliation_marker'],
+    ['function', 'public.tenant_health_publish_pointer(uuid, uuid, uuid, bigint)',
+      '20261130190000_tenant_health_source_invalidation_log'],
+    ['function', 'public.tenant_health_refuse_truncate()', '20261115003500_tenant_health_truncate_refusal'],
+    ['function', 'public.tenant_health_tombstone_on_tenant_delete()',
+      '20261113021500_tenant_health_tenant_deletion_tombstone'],
+  ].map(([kind, identity, migration]) => Object.freeze({ kind, identity, migration })))
+
+/**
+ * Objects released main already ships whose provider grants must SURVIVE the
+ * upgrade, named so the baseline check cannot pass over an empty or unrelated
+ * inventory: the protocol's own input and output relations, main's
+ * reconciliation work table and its guard function, which sit beside the
+ * HAW-70 objects and are NOT HAW-70's to change, and Prisma's history table.
+ */
+export const HAW70_PROVIDER_SENTINELS: readonly { readonly kind: string; readonly identity: string }[] =
+  Object.freeze([
+    ['table', 'public._prisma_migrations'],
+    ['table', 'public.customer_tenants'],
+    ['table', 'public.organizations'],
+    ['table', 'public.tenant_health_snapshots'],
+    ['table', 'public.tenant_audit_reconciliation_work'],
+    ['function', 'public.tenant_audit_reconciliation_revision_monotonic()'],
+  ].map(([kind, identity]) => Object.freeze({ kind, identity })))
+
+/** What the modelled provider default grants, per object kind, on PostgreSQL 16. */
+const PROVIDER_DEFAULT_PRIVILEGES: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  table: Object.freeze(['DELETE', 'INSERT', 'REFERENCES', 'SELECT', 'TRIGGER', 'TRUNCATE', 'UPDATE']),
+  view: Object.freeze(['DELETE', 'INSERT', 'REFERENCES', 'SELECT', 'TRIGGER', 'TRUNCATE', 'UPDATE']),
+  'materialized view': Object.freeze(['DELETE', 'INSERT', 'REFERENCES', 'SELECT', 'TRIGGER',
+    'TRUNCATE', 'UPDATE']),
+  sequence: Object.freeze(['SELECT', 'UPDATE', 'USAGE']),
+  function: Object.freeze(['EXECUTE']),
+})
+const DEFAULT_OBJECT_TYPES: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  r: PROVIDER_DEFAULT_PRIVILEGES.table,
+  S: PROVIDER_DEFAULT_PRIVILEGES.sequence,
+  f: PROVIDER_DEFAULT_PRIVILEGES.function,
+})
+
+export interface Haw70ProviderRoleRow {
+  readonly present: boolean
+  readonly superuser: boolean
+  readonly can_login: boolean
+  readonly bypass_rls: boolean
+  readonly memberships: number
+  readonly applier_superuser: boolean | null
+}
+
+export interface Haw70ProviderDefaultRow {
+  readonly object_type: string
+  readonly schema_name: string
+  readonly for_role: string
+  readonly grantee: string
+  readonly grantor: string
+  readonly privilege_type: string
+  readonly is_grantable: boolean
+}
+
+export interface Haw70ProviderAclRow {
+  readonly object_kind: string
+  readonly identity: string
+  readonly owner: string
+  /** `PRIVILEGE[*]/grantor`, comma-joined; empty when the role holds no entry. */
+  readonly provider_grants: string
+  readonly provider_column_grants: number
+  /** Null only when the provider role does not exist. */
+  readonly provider_effective: boolean | null
+}
+
+const providerKey = (row: { kind?: string; object_kind?: string; identity: string }): string =>
+  `${row.object_kind ?? row.kind}:${row.identity}`
+const grantSet = (grants: string): string => canonical(grants === ''
+  ? [] : grants.split(',').sort())
+
+/** Before the fixture: the role must not pre-exist, and only a superuser models a provider. */
+export function assertProviderRoleAbsent(rows: readonly Haw70ProviderRoleRow[]): void {
+  if (rows.length !== 1) fail('provider role observation')
+  if (rows[0].present !== false) fail('pre-existing provider role')
+  if (rows[0].applier_superuser !== true) fail('provider fixture authority')
+}
+
+/**
+ * After the fixture: the role is the modelled one, and the database's ENTIRE
+ * default-privilege inventory is exactly the three entries the fixture made --
+ * nothing pre-existing, nothing for another role or schema, no grant option.
+ */
+export function assertProviderFixture(
+  role: readonly Haw70ProviderRoleRow[], defaults: readonly Haw70ProviderDefaultRow[],
+  applier: string): void {
+  if (role.length !== 1) fail('provider role observation')
+  const modelled = role[0]
+  if (modelled.present !== true || modelled.superuser !== false || modelled.can_login !== false
+    || modelled.bypass_rls !== true || modelled.memberships !== 0) {
+    fail('provider fixture role')
+  }
+  const observed = defaults.map(row => [row.object_type, row.schema_name, row.for_role,
+    row.grantee, row.grantor, row.privilege_type, String(row.is_grantable)].join('|')).sort()
+  const expected = Object.entries(DEFAULT_OBJECT_TYPES).flatMap(([type, privileges]) =>
+    privileges.map(privilege => [type, 'public', applier, HAW70_PROVIDER_ROLE, applier,
+      privilege, 'false'].join('|'))).sort()
+  if (canonical(observed) !== canonical(expected)) fail('provider fixture defaults')
+}
+
+/**
+ * After the BASELINE deployment: the model actually reached what main ships.
+ * Every object in `public` carries exactly the modelled default from the
+ * applying role and is effectively reachable, and the named sentinels are
+ * present. Without this, a fixture that granted nothing would let the
+ * containment check below pass vacuously.
+ */
+export function assertProviderBaseline(rows: readonly Haw70ProviderAclRow[], applier: string): void {
+  if (rows.length === 0) fail('provider baseline non-vacuity')
+  const byKey = new Map(rows.map(row => [providerKey(row), row]))
+  if (byKey.size !== rows.length) fail('provider baseline duplication')
+  for (const sentinel of HAW70_PROVIDER_SENTINELS) {
+    if (!byKey.has(providerKey(sentinel))) fail('provider baseline sentinel')
+  }
+  for (const row of rows) {
+    // None of the private objects exists before the candidate.
+    if (HAW70_PROVIDER_PRIVATE_OBJECTS.some(target => target.identity === row.identity)) {
+      fail('provider baseline private object')
+    }
+    const privileges = PROVIDER_DEFAULT_PRIVILEGES[row.object_kind]
+    if (privileges === undefined) fail('provider baseline object kind')
+    if (row.owner !== applier) fail('provider baseline owner')
+    if (grantSet(row.provider_grants) !== canonical(privileges.map(p => `${p}/${applier}`).sort())) {
+      fail('provider baseline non-vacuity')
+    }
+    if (row.provider_effective !== true) fail('provider baseline non-vacuity')
+  }
+}
+
+/**
+ * After the CANDIDATE deployment, and again after the repeat deployment through
+ * the shared catalog reader:
+ *
+ *  - every HAW-70 private object exists once, as the kind listed, owned by the
+ *    applying role, with NO `service_role` entry from any grantor, no column
+ *    grant, and no effective privilege by any route;
+ *  - the private set derived from the catalog equals the written list, so an
+ *    object the correction omitted cannot hide behind a list that omits it too;
+ *  - every object the baseline carried keeps its provider grants and its
+ *    effective answer EXACTLY, the sentinels included, so the correction did
+ *    not sweep beyond the HAW-70 private objects;
+ *  - any other object the candidate added keeps the provider default, for the
+ *    same reason;
+ *  - the database's default-privilege inventory is unchanged.
+ */
+export function assertProviderContainment(observed: {
+  readonly acl: readonly Haw70ProviderAclRow[]
+  readonly defaults: readonly Haw70ProviderDefaultRow[]
+}, saved: {
+  readonly baseline: readonly Haw70ProviderAclRow[]
+  readonly defaults: readonly Haw70ProviderDefaultRow[]
+}, applier: string): void {
+  const byKey = new Map(observed.acl.map(row => [providerKey(row), row]))
+  if (byKey.size !== observed.acl.length) fail('provider catalog duplication')
+
+  for (const target of HAW70_PROVIDER_PRIVATE_OBJECTS) {
+    const row = byKey.get(providerKey(target))
+    if (row === undefined) fail('provider private object presence')
+    if (row.owner !== applier) fail('provider private object owner')
+    if (row.provider_grants !== '' || row.provider_column_grants !== 0) fail('provider private grant')
+    if (row.provider_effective !== false) fail('provider private access')
+  }
+  const derived = observed.acl
+    .filter(row => /^public\.tenant_health_/.test(row.identity)
+      && row.identity !== 'public.tenant_health_snapshots')
+    .map(providerKey).sort()
+  if (canonical(derived) !== canonical(HAW70_PROVIDER_PRIVATE_OBJECTS.map(providerKey).sort())) {
+    fail('provider private inventory')
+  }
+
+  const baselineKeys = new Set(saved.baseline.map(providerKey))
+  for (const before of saved.baseline) {
+    const after = byKey.get(providerKey(before))
+    if (after === undefined) fail('provider grant preservation')
+    if (after.owner !== before.owner || after.provider_grants !== before.provider_grants
+      || after.provider_column_grants !== before.provider_column_grants
+      || after.provider_effective !== before.provider_effective) {
+      fail('provider grant preservation')
+    }
+  }
+  const privateKeys = new Set(HAW70_PROVIDER_PRIVATE_OBJECTS.map(providerKey))
+  for (const row of observed.acl) {
+    const key = providerKey(row)
+    if (baselineKeys.has(key) || privateKeys.has(key)) continue
+    const privileges = PROVIDER_DEFAULT_PRIVILEGES[row.object_kind]
+    if (privileges === undefined
+      || grantSet(row.provider_grants) !== canonical(privileges.map(p => `${p}/${applier}`).sort())
+      || row.provider_effective !== true) {
+      fail('provider grant preservation')
+    }
+  }
+
+  if (canonical(observed.defaults) !== canonical(saved.defaults)) {
+    fail('provider default privileges unchanged')
+  }
+}
+
+/* ===================== the committed-boundary observer ===================== */
+
+/**
+ * WHAT A FINAL CHECK CANNOT SEE. Each HAW-70 migration commits on its own, and
+ * other sessions -- a released API still running during a deployment among
+ * them -- can use an object from the moment the transaction that created it
+ * commits. A failure later in the deployment leaves those commits in place. So
+ * the property is not "the end state is restricted" but "EVERY committed state
+ * is", including the one a failed later migration leaves behind.
+ *
+ * Prisma writes its history row for a migration before running the script and
+ * again after it, so a row trigger on `public._prisma_migrations` fires at
+ * exactly those points, between migrations, with each migration's own
+ * transaction either not yet begun or already committed. This observer records
+ * the provider answer for every object in `public` at each of those writes,
+ * into its own schema, without changing what the deployment runs or how.
+ *
+ *  - The write that STARTS a migration shows the state committed before it,
+ *    which is also the state left behind if that migration then fails: the
+ *    aborted-before-final case for every migration, the last one included.
+ *  - The write that FINISHES a migration shows the state that migration
+ *    committed.
+ *
+ * It lives outside `public`, so neither the provider default nor any `public`
+ * inventory sees it, and it is installed after the baseline deployment and
+ * removed before anything else is read, so no other check observes it.
+ */
+export const HAW70_BOUNDARY_OBSERVER: readonly { readonly name: string; readonly sql: string }[] =
+  Object.freeze([
+    { name: 'schema', sql: 'CREATE SCHEMA "haw70_boundary_observer"' },
+    { name: 'ordinal', sql: 'CREATE SEQUENCE "haw70_boundary_observer"."ordinal"' },
+    { name: 'events', sql: `CREATE TABLE "haw70_boundary_observer"."events" (
+      "ordinal" bigint PRIMARY KEY, "migration_name" text NOT NULL, "operation" text NOT NULL,
+      "finished" boolean NOT NULL, "rolled_back" boolean NOT NULL)` },
+    { name: 'acl', sql: `CREATE TABLE "haw70_boundary_observer"."acl" (
+      "ordinal" bigint NOT NULL, "object_kind" text NOT NULL, "identity" text NOT NULL,
+      "owner" text NOT NULL, "provider_grants" text NOT NULL, "provider_column_grants" integer NOT NULL,
+      "provider_effective" boolean)` },
+    { name: 'record', sql: `CREATE FUNCTION "haw70_boundary_observer"."record"() RETURNS trigger
+      LANGUAGE plpgsql AS $observer$
+      DECLARE
+        observed_ordinal bigint := pg_catalog.nextval('"haw70_boundary_observer"."ordinal"');
+      BEGIN
+        INSERT INTO "haw70_boundary_observer"."events"
+          ("ordinal", "migration_name", "operation", "finished", "rolled_back")
+        VALUES (observed_ordinal, NEW."migration_name", TG_OP, NEW."finished_at" IS NOT NULL,
+          NEW."rolled_back_at" IS NOT NULL);
+        INSERT INTO "haw70_boundary_observer"."acl"
+          ("ordinal", "object_kind", "identity", "owner", "provider_grants",
+           "provider_column_grants", "provider_effective")
+        SELECT observed_ordinal, observed.object_kind, observed.identity, observed.owner,
+          observed.provider_grants, observed.provider_column_grants, observed.provider_effective
+        FROM (${HAW70_WITNESS_QUERIES.providerAcl}) AS observed;
+        RETURN NULL;
+      END
+      $observer$` },
+    { name: 'trigger', sql: `CREATE TRIGGER "haw70_boundary_observer"
+      AFTER INSERT OR UPDATE ON "public"."_prisma_migrations"
+      FOR EACH ROW EXECUTE FUNCTION "haw70_boundary_observer"."record"()` },
+  ].map(statement => Object.freeze(statement)))
+
+/** Removes the schema and, through its function, the history trigger. */
+export const HAW70_BOUNDARY_OBSERVER_REMOVAL = 'DROP SCHEMA "haw70_boundary_observer" CASCADE'
+
+export interface Haw70BoundaryObserverRow {
+  readonly schemas: number
+  readonly history_triggers: number
+}
+
+export interface Haw70ProviderBoundaryRow {
+  readonly ordinal: number
+  readonly migration_name: string
+  readonly operation: string
+  readonly finished: boolean
+  readonly rolled_back: boolean
+  readonly object_kind: string | null
+  readonly identity: string | null
+  readonly owner: string | null
+  readonly provider_grants: string | null
+  readonly provider_column_grants: number | null
+  readonly provider_effective: boolean | null
+}
+
+/** Installed: its schema and exactly one trigger on the history table. Removed: neither. */
+export function assertBoundaryObserver(rows: readonly Haw70BoundaryObserverRow[], installed: boolean): void {
+  const check = installed ? 'boundary observer installation' : 'boundary observer removal'
+  if (rows.length !== 1) fail(check)
+  const expected = installed ? 1 : 0
+  if (rows[0].schemas !== expected || rows[0].history_triggers !== expected) fail(check)
+}
+
+const isPrivateIdentity = (identity: string): boolean =>
+  /^public\.tenant_health_/.test(identity) && identity !== 'public.tenant_health_snapshots'
+
+/**
+ * EVERY COMMITTED BOUNDARY OF THE CANDIDATE DEPLOYMENT, not only its end:
+ *
+ *  - coverage: the observed history writes are, in order, exactly the
+ *    candidate's additions, each started once, finished before the next one
+ *    starts, and none rolled back -- so the boundaries are the real ones and
+ *    none is missing;
+ *  - at EVERY boundary, every `tenant_health_` object that exists (derived from
+ *    the catalog, so an unlisted one is still found) is a listed private
+ *    object, owned by the applying role, with no provider entry, no column
+ *    grant and no effective privilege;
+ *  - at every boundary, every baseline object keeps its provider answer
+ *    exactly, and any other new object keeps the default, so nothing outside
+ *    the private set was restricted mid-deployment either;
+ *  - NON-VACUITY: each private object first appears at the finish of the
+ *    migration that creates it -- absent when that migration started, present
+ *    at every later boundary -- so it was observed at its own commit rather
+ *    than only at the end.
+ */
+export function assertProviderBoundaries(rows: readonly Haw70ProviderBoundaryRow[], saved: {
+  readonly baseline: readonly Haw70ProviderAclRow[]
+  readonly additions: readonly string[]
+}, applier: string): void {
+  interface Boundary { readonly migration: string; readonly operation: string
+    readonly finished: boolean; readonly rolledBack: boolean; readonly acl: Haw70ProviderAclRow[] }
+  const byOrdinal = new Map<number, Boundary>()
+  for (const row of rows) {
+    if (!Number.isInteger(row.ordinal)) fail('provider boundary observation')
+    let boundary = byOrdinal.get(row.ordinal)
+    if (boundary === undefined) {
+      boundary = { migration: row.migration_name, operation: row.operation, finished: row.finished,
+        rolledBack: row.rolled_back, acl: [] }
+      byOrdinal.set(row.ordinal, boundary)
+    } else if (boundary.migration !== row.migration_name || boundary.operation !== row.operation
+      || boundary.finished !== row.finished || boundary.rolledBack !== row.rolled_back) {
+      fail('provider boundary observation')
+    }
+    if (row.identity === null) continue
+    if (row.object_kind === null || row.owner === null || row.provider_grants === null
+      || row.provider_column_grants === null) {
+      fail('provider boundary observation')
+    }
+    boundary.acl.push({ object_kind: row.object_kind, identity: row.identity, owner: row.owner,
+      provider_grants: row.provider_grants, provider_column_grants: row.provider_column_grants,
+      provider_effective: row.provider_effective })
+  }
+  const boundaries = [...byOrdinal.entries()].sort((a, b) => a[0] - b[0]).map(entry => entry[1])
+
+  // ---- coverage: the real boundaries, all of them, in order ---------------
+  let current = -1
+  let finished = false
+  for (const boundary of boundaries) {
+    if (boundary.rolledBack) fail('provider boundary coverage')
+    if (boundary.operation === 'INSERT') {
+      if ((current >= 0 && !finished) || boundary.finished) fail('provider boundary coverage')
+      current += 1
+      finished = false
+      if (saved.additions[current] !== boundary.migration) fail('provider boundary coverage')
+    } else if (boundary.operation === 'UPDATE') {
+      if (current < 0 || saved.additions[current] !== boundary.migration) fail('provider boundary coverage')
+      if (finished && !boundary.finished) fail('provider boundary coverage')
+      finished = boundary.finished
+    } else {
+      fail('provider boundary coverage')
+    }
+  }
+  if (saved.additions.length === 0 || current !== saved.additions.length - 1 || !finished) {
+    fail('provider boundary coverage')
+  }
+
+  // ---- containment and preservation at every boundary ---------------------
+  const privateKeys = new Set(HAW70_PROVIDER_PRIVATE_OBJECTS.map(providerKey))
+  const baselineKeys = new Set(saved.baseline.map(providerKey))
+  const presence = boundaries.map(boundary => {
+    const byKey = new Map(boundary.acl.map(row => [providerKey(row), row]))
+    if (byKey.size !== boundary.acl.length) fail('provider boundary duplication')
+    for (const before of saved.baseline) {
+      const after = byKey.get(providerKey(before))
+      if (after === undefined || after.owner !== before.owner
+        || after.provider_grants !== before.provider_grants
+        || after.provider_column_grants !== before.provider_column_grants
+        || after.provider_effective !== before.provider_effective) {
+        fail('provider boundary preservation')
+      }
+    }
+    for (const row of boundary.acl) {
+      const key = providerKey(row)
+      if (baselineKeys.has(key)) continue
+      if (isPrivateIdentity(row.identity)) {
+        if (!privateKeys.has(key)) fail('provider boundary inventory')
+        if (row.owner !== applier) fail('provider boundary owner')
+        if (row.provider_grants !== '' || row.provider_column_grants !== 0) fail('provider boundary grant')
+        if (row.provider_effective !== false) fail('provider boundary access')
+        continue
+      }
+      const privileges = PROVIDER_DEFAULT_PRIVILEGES[row.object_kind]
+      if (privileges === undefined
+        || grantSet(row.provider_grants) !== canonical(privileges.map(p => `${p}/${applier}`).sort())
+        || row.provider_effective !== true) {
+        fail('provider boundary preservation')
+      }
+    }
+    return byKey
+  })
+
+  // ---- non-vacuity: each object observed at its own commit -----------------
+  for (const target of HAW70_PROVIDER_PRIVATE_OBJECTS) {
+    const key = providerKey(target)
+    const first = presence.findIndex(byKey => byKey.has(key))
+    if (first < 0) fail('provider boundary creation')
+    const boundary = boundaries[first]
+    if (boundary.migration !== target.migration || boundary.operation !== 'UPDATE') {
+      fail('provider boundary creation')
+    }
+    if (presence.slice(first).some(byKey => !byKey.has(key))) fail('provider boundary creation')
+  }
 }

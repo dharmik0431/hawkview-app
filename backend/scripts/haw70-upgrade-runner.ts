@@ -15,15 +15,21 @@ import {
   assertLegacyTagsNull, assertNoOp, assertRowsUnchanged,
   assertUpgradedCatalog,
   buildHaw70LegacyFixture,
+  HAW70_BOUNDARY_OBSERVER, HAW70_BOUNDARY_OBSERVER_REMOVAL, HAW70_PROVIDER_FIXTURE,
+  assertBoundaryObserver, assertProviderBaseline, assertProviderBoundaries, assertProviderContainment,
+  assertProviderFixture, assertProviderRoleAbsent,
 } from './haw70-upgrade-witness.js'
 import type { Haw70AuthorityRow, Haw70AuthorityStateRow, Haw70FixtureIdentifiers, Haw70HistoryRow, Haw70SnapshotTagRow } from './haw70-upgrade-witness.js'
+import type { Haw70BoundaryObserverRow, Haw70ProviderAclRow, Haw70ProviderBoundaryRow,
+  Haw70ProviderDefaultRow, Haw70ProviderRoleRow } from './haw70-upgrade-witness.js'
 
 /**
  * HAW-70 STAGED UPGRADE DRIVER — real, and deliberately UNREGISTERED.
  *
  * This is not another descriptive planner. It performs the actual ordered
- * transition: empty target, baseline deployment, verified baseline history,
- * committed legacy fixture, candidate deployment, verified
+ * transition: empty target, a provider-like default-grant model, baseline
+ * deployment, verified baseline history, committed legacy fixture, candidate
+ * deployment observed at every committed boundary, verified
  * history/backfill/preservation/catalog, a second deployment proving a no-op,
  * and cleanup of only its own fixture rows.
  *
@@ -107,7 +113,8 @@ export interface Haw70UpgradeBoundary {
 
 export type Haw70Phase =
   | 'validate-context' | 'validate-source' | 'materialize' | 'qualify-tools'
-  | 'connect' | 'target-empty' | 'baseline-deploy' | 'baseline-history' | 'legacy-fixture'
+  | 'connect' | 'target-empty' | 'provider-fixture' | 'baseline-deploy' | 'baseline-history'
+  | 'legacy-fixture' | 'boundary-observer' | 'candidate-boundaries'
   | 'candidate-deploy' | 'candidate-history' | 'preservation' | 'backfill'
   | 'catalog' | 'no-op-deploy' | 'no-op-verify' | 'cleanup' | 'completed'
 
@@ -133,8 +140,9 @@ export interface Haw70UpgradeOutcome {
 
 const PHASES: readonly Haw70Phase[] = Object.freeze([
   'validate-context', 'validate-source', 'materialize', 'qualify-tools', 'connect',
-  'target-empty', 'baseline-deploy', 'baseline-history', 'legacy-fixture', 'candidate-deploy',
-  'candidate-history', 'preservation', 'backfill', 'catalog', 'no-op-deploy',
+  'target-empty', 'provider-fixture', 'baseline-deploy', 'baseline-history', 'legacy-fixture',
+  'boundary-observer', 'candidate-deploy', 'candidate-boundaries', 'candidate-history',
+  'preservation', 'backfill', 'catalog', 'no-op-deploy',
   'no-op-verify', 'cleanup', 'completed',
 ])
 
@@ -448,6 +456,29 @@ export async function executeHaw70UpgradeStages(
     if (emptiness[0].history_present !== false) throw new Haw70WitnessMismatch('pre-existing migration history')
     if (Number(emptiness[0].public_objects) !== 0) throw new Haw70WitnessMismatch('pre-existing application objects')
 
+    // ---- 3a. the provider default-grant model, BEFORE anything is created -
+    //
+    // A hosted provider can grant every object the creating role makes in
+    // `public` to its `service_role`. The model goes in before the baseline
+    // deployment so main's objects AND the candidate's are created under it,
+    // which is the order a provider-hosted database actually has. It is
+    // committed, because both deployments run in their own processes.
+    phase = 'provider-fixture'
+    assertProviderRoleAbsent(await rows<Haw70ProviderRoleRow>('providerRole',
+      HAW70_WITNESS_QUERIES.providerRole))
+    await rows('provider:begin', 'BEGIN')
+    for (const statement of HAW70_PROVIDER_FIXTURE) {
+      await rows(`provider:${statement.name}`, statement.sql)
+    }
+    await rows('provider:commit', 'COMMIT')
+    // Named as soon as it exists, so a run that fails later still reports it.
+    retained.push('service_role: the provider-like role and its three default-privilege entries for the '
+      + 'applying role in public, which model a hosted provider and stay in this disposable database')
+    const providerDefaults = await rows<Haw70ProviderDefaultRow>('providerDefaults',
+      HAW70_WITNESS_QUERIES.providerDefaults)
+    assertProviderFixture(await rows<Haw70ProviderRoleRow>('providerRole',
+      HAW70_WITNESS_QUERIES.providerRole), providerDefaults, server.user)
+
     // ---- 4. baseline deployment and exact history ------------------------
     phase = 'baseline-deploy'
     revalidate()
@@ -460,6 +491,12 @@ export async function executeHaw70UpgradeStages(
     const baselineHistory = await rows<Haw70HistoryRow>('history', HAW70_WITNESS_QUERIES.history)
     assertExactHistory(baselineHistory, baselineExpected, 'baseline history')
     const savedBaselineHistory = baselineHistory.map(row => ({ ...row }))
+    // NON-VACUITY: the model reached everything main ships, so the containment
+    // check after the candidate cannot pass over objects that never carried
+    // the provider default.
+    const providerBaseline = await rows<Haw70ProviderAclRow>('providerAcl',
+      HAW70_WITNESS_QUERIES.providerAcl)
+    assertProviderBaseline(providerBaseline, server.user)
 
     // ---- 5. the committed legacy fixture ---------------------------------
     phase = 'legacy-fixture'
@@ -489,6 +526,27 @@ export async function executeHaw70UpgradeStages(
       HAW70_WITNESS_QUERIES.fixtureSyncStates, [[identifiers.syncState]])
     if (savedSyncStates.length !== 1) throw new Haw70WitnessMismatch('fixture sibling visibility')
 
+    // ---- 5a. the committed-boundary observer -----------------------------
+    //
+    // An end-state check cannot see a commit that came before it. Each HAW-70
+    // migration commits on its own and other sessions can use what it created
+    // from then on, and a failure later leaves those commits in place. The
+    // observer records the provider answer at every history write the
+    // candidate deployment makes, which is every committed boundary and every
+    // state a failed migration can leave. It is named in `retained` until it
+    // has been removed, so a run that stops in between still reports it.
+    phase = 'boundary-observer'
+    await rows('observer:begin', 'BEGIN')
+    for (const statement of HAW70_BOUNDARY_OBSERVER) {
+      await rows(`observer:${statement.name}`, statement.sql)
+    }
+    await rows('observer:commit', 'COMMIT')
+    const observerRetained = 'haw70_boundary_observer: the committed-boundary observer schema and its '
+      + 'history trigger, installed for the candidate deployment and not yet removed'
+    retained.push(observerRetained)
+    assertBoundaryObserver(await rows<Haw70BoundaryObserverRow>('boundaryObserver',
+      HAW70_WITNESS_QUERIES.boundaryObserver), true)
+
     // ---- 6. candidate deployment and its verifications -------------------
     phase = 'candidate-deploy'
     revalidate()
@@ -496,6 +554,17 @@ export async function executeHaw70UpgradeStages(
       stageRoot, candidateCommit: assembled.candidateCommit })
     deployments += 1
     requireClean(candidateRun, 'candidate deployment')
+
+    // READ, THEN REMOVE, THEN JUDGE, so the observer is gone before any other
+    // read and before a boundary failure stops the run.
+    phase = 'candidate-boundaries'
+    const providerBoundaries = await rows<Haw70ProviderBoundaryRow>('providerBoundaries',
+      HAW70_WITNESS_QUERIES.providerBoundaries)
+    await rows('observer:remove', HAW70_BOUNDARY_OBSERVER_REMOVAL)
+    assertBoundaryObserver(await rows<Haw70BoundaryObserverRow>('boundaryObserver',
+      HAW70_WITNESS_QUERIES.boundaryObserver), false)
+    retained.splice(retained.indexOf(observerRetained), 1)
+    assertProviderBoundaries(providerBoundaries, { baseline: providerBaseline, additions }, server.user)
 
     phase = 'candidate-history'
     const candidateHistory = await rows<Haw70HistoryRow>('history', HAW70_WITNESS_QUERIES.history)
@@ -541,6 +610,8 @@ export async function executeHaw70UpgradeStages(
       writerTriggers: await rows<never>('writerTriggers', HAW70_WITNESS_QUERIES.writerTriggers),
       observationSequence: await rows<never>('observationSequence',
         HAW70_WITNESS_QUERIES.observationSequence),
+      providerAcl: await rows<never>('providerAcl', HAW70_WITNESS_QUERIES.providerAcl),
+      providerDefaults: await rows<never>('providerDefaults', HAW70_WITNESS_QUERIES.providerDefaults),
     })
     const catalog = await readCatalog()
     const inventory = expectedTriggerInventory(stageRoot, 'candidate')
@@ -553,6 +624,13 @@ export async function executeHaw70UpgradeStages(
           timing: row.timing, mode: row.forEachRow ? 'ROW' : 'STATEMENT',
           events: row.events })),
     })
+    // THE HAW-70 PRIVATE OBJECTS LOST WHAT THE PROVIDER DEFAULT GAVE THEM, and
+    // nothing else did. Read through the shared reader, so the repeat
+    // deployment's no-op comparison covers it as well.
+    assertProviderContainment({
+      acl: catalog.providerAcl as readonly Haw70ProviderAclRow[],
+      defaults: catalog.providerDefaults as readonly Haw70ProviderDefaultRow[],
+    }, { baseline: providerBaseline, defaults: providerDefaults }, server.user)
 
     // ---- 7. the same candidate again must change nothing -----------------
     //

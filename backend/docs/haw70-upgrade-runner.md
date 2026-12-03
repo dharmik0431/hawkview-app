@@ -143,13 +143,20 @@ Cleanup deletes, child-first: fixture snapshots, then sync states, then
 customer tenants. It issues no `TRUNCATE`, no `DROP`, no trigger disable, no
 `ALTER TABLE`, and never touches `_prisma_migrations`.
 
-Three things are retained on purpose and reported in `outcome.retained`:
+Four things are retained on purpose and reported in `outcome.retained`:
 
 1. **The authority tombstones.** Deleting the fixture organizations would
    cascade them away, destroying the evidence that the backfill ran.
 2. **The two fixture organizations**, for the same reason.
 3. **The sync-state delete's effect on the authorities**, which is observed
    rather than suppressed — see below, because it is not uniform.
+4. **The provider model**: the `service_role` role and its three
+   default-privilege entries for the applying role in `public`. They stay in
+   the disposable database.
+
+The committed-boundary observer is NOT retained: it is removed straight after
+the candidate deployment. A run that stops while it is installed reports it in
+`outcome.retained` as well, so nothing the driver made goes unreported.
 
 ### The retained revisions are 2, 3 and 2 — not all 2
 
@@ -198,8 +205,10 @@ Privileges are read as **effective** answers for every privilege the committed
 `REVOKE` clauses name, on the table *and* the `tenant_health_observation_sequence`
 sequence, for `PUBLIC` and for the conditional `anon` and `authenticated`
 roles. A role that does not exist is recorded as absent and nothing is
-asserted about privileges it cannot hold; no role is created. Reading
-`relacl IS NULL` as "PUBLIC holds nothing" is the mistaken rule this replaces.
+asserted about privileges it cannot hold; `anon` and `authenticated` are never
+created. Reading `relacl IS NULL` as "PUBLIC holds nothing" is the mistaken
+rule this replaces. The one role the driver does create, `service_role`, is the
+provider model described below.
 
 The source-writer inventory covers the six relations the HAW-70 invalidators
 are installed on — `customer_tenants`, `directory_audit_logs`, `sync_states`,
@@ -392,7 +401,11 @@ Stated plainly, because the receipt is detailed enough to be mistaken for more
 than it is.
 
 The stub accepts the connection and answers two initial identity/emptiness
-queries; the observer then **refuses the first baseline migration child**. So
+queries and the provider model's two reads (the role absent before the
+fixture's `CREATE ROLE`, then present with exactly the fixture's three
+default-privilege entries, written out in the stub as PostgreSQL 16 reports
+them); the fixture statements themselves get empty results. The observer then
+**refuses the first baseline migration child**. So
 the assertions expect `completed: false`, phase `baseline-deploy` and zero
 completed deployments. This is not actual-adapter execution of baseline
 history, the fixture writes, the candidate upgrade, the no-op comparison or
@@ -406,6 +419,110 @@ fake-core suite covers that staged control flow; physical migration and
 database semantics remain evidence a registered disposable-CI run would have
 to produce. No second database simulator is built to paper over this.
 
+
+## The provider default-grant model and every committed boundary
+
+A hosted provider can give the role that creates objects default privileges
+that grant each new table, view, sequence and function in `public` to its
+`service_role`, which bypasses row level security. A stock disposable
+PostgreSQL has no such role, so without a model of it the staged upgrade could
+not observe whether the candidate leaves the HAW-70 private protocol objects
+reachable by it.
+
+**The model, before anything is created** (`provider-fixture`). After the
+empty-target proof and before the baseline deployment, the driver refuses a
+pre-existing `service_role` and a non-superuser applier, then creates
+`service_role` (`NOLOGIN NOSUPERUSER NOINHERIT BYPASSRLS`, no memberships) and
+three `ALTER DEFAULT PRIVILEGES IN SCHEMA public ... TO service_role` entries
+for the applying role — the role both deployments connect as — in one committed
+transaction. The database's ENTIRE default-privilege inventory must then be
+exactly those entries. After the baseline deployment every object in `public`
+must carry exactly the modelled default from the applying role and be
+effectively reachable, with named sentinels present (`_prisma_migrations`,
+`customer_tenants`, `organizations`, `tenant_health_snapshots`, main's
+`tenant_audit_reconciliation_work` and its guard function). That is the
+non-vacuity check: a model that granted nothing cannot pass.
+
+**Why the end state is not enough.** Each HAW-70 migration commits on its own,
+and other sessions — a released API still running during a deployment among
+them — can use an object from the moment its creating transaction commits.
+Prisma's migration lock serializes migrations, not other sessions, and a
+failure later in the deployment leaves the earlier commits in place. So each
+HAW-70 migration that creates a private protocol object restricts what it
+creates inside its own transaction, before `COMMIT` (see
+`haw70-writer-permission-boundary.md`), and the driver checks every committed
+boundary, not only the final catalog.
+
+**The observer** (`boundary-observer` / `candidate-boundaries`). After the
+legacy fixture and before the candidate deployment, the driver installs, in
+one committed transaction, a schema `haw70_boundary_observer` with an
+`AFTER INSERT OR UPDATE` row trigger on `public._prisma_migrations`. Prisma
+writes a migration's history row before running its script and again after it,
+so the trigger fires between migrations, with each migration's own transaction
+either not yet begun or already committed. At each write it records the same
+`providerAcl` answer the catalog check uses, for every object in `public`.
+The write that starts a migration shows the state committed before it, which
+is also exactly the state left behind if that migration then fails; the write
+that finishes it shows what it committed. Straight after the deployment the
+driver reads the evidence, removes the observer (`DROP SCHEMA ... CASCADE`,
+which also drops the trigger) and proves it gone, and only then judges:
+
+- **coverage**: the recorded writes are, in order, exactly the candidate's
+  additions — each started once, finished before the next starts, none rolled
+  back — so no boundary is missing;
+- at **every** boundary, every `tenant_health_` object that exists (derived from
+  the catalog, so an unlisted one is still found) is a listed private object,
+  owned by the applying role, with no `service_role` entry from any grantor, no
+  column grant and no effective privilege by any route;
+- at every boundary, every baseline object keeps its provider answer exactly,
+  and any other new object keeps the default;
+- **non-vacuity**: each private object first appears at the finish of the
+  migration the witness names as its creator — absent when that migration
+  started, present at every later boundary.
+
+The final catalog check then repeats the containment and preservation on the
+end state, and the repeat deployment's no-op comparison covers it.
+
+The nonconnecting suite pins all of this against fake rows derived from the
+staged candidate bytes, including a final-only revoke (every earlier commit
+exposed, only the end clean) and an aborted final migration whose start state
+is reachable, each failing at its own named check. It also walks every staged
+migration in order, main's included, recognising each statement that makes an
+object carrying an ACL (a table, view, materialized view, sequence, function or
+procedure, with or without `OR REPLACE`, `IF NOT EXISTS` or quoting, and the
+implicit sequence of a serial or identity column in a `CREATE TABLE` or an
+`ALTER TABLE ... ADD`) and each `DROP` of one. So an `OR REPLACE` of an object
+that already exists counts as no creation, and a drop followed by a re-creation
+counts as one. It requires:
+
+- no HAW-70 addition to create such an object outside the `tenant_health_`
+  prefix;
+- each creating transaction to carry exactly one block, as the last thing before
+  its single `COMMIT`, naming exactly what that transaction creates;
+- all blocks to be the same code apart from their targets, with no bare `CASE`
+  as an `IF` condition (PL/pgSQL ends the condition at its first top-level
+  `THEN`, so a bare one does not compile);
+- no migration, main's interleaved ones included, to name `service_role` outside
+  a block or grant through a default privilege (main's lockdown only revokes
+  defaults from `anon` and `authenticated`), and none of main's to name a
+  private object.
+
+Statements built inside `EXECUTE` strings are not parsed; no HAW-70 addition
+creates an object that way.
+
+**What this does not establish.** The order of Prisma's history writes (start,
+step, finish, per migration) comes from the schema engine's behaviour; the
+engine builds those statements at run time, so it cannot be pinned offline, and
+the coverage check fails closed if a registered run shows another order. The
+model is PostgreSQL 16 only: the `MAINTAIN` branch of the restriction is not
+exercised. The staged run covers the upgrade order (all of main, then the
+candidate). A fresh deployment interleaves main's three later migrations among
+HAW-70's. In the registered jobs that order is covered by the source structure
+above, which pins what each transaction creates and restricts, and not by an
+observed run. The database suite's per-block replay restricts the real objects
+block by block, but it observes no boundary and runs no interleaved migration.
+`anon` and `authenticated` are not modelled here. Nothing here reads, or claims
+anything about, a production role, grant or default.
 
 ## How this is registered in CI
 

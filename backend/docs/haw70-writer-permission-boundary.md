@@ -174,6 +174,105 @@ CI database. Use explicit grants and scoped policies, independent writer/observe
 connections, bounded waits and guaranteed RESET ROLE/transaction cleanup; remove
 only test-created objects and roles. Never exercise this matrix on local/live DBs.
 
+## Provider default grants on the private protocol objects
+
+A hosted provider's default privileges can grant each table, view, sequence and
+function the creating role makes in `public` to its `service_role`, which
+bypasses row level security. The HAW-70 migrations revoke `PUBLIC`, `anon` and
+`authenticated`, but on such a database `service_role` would still receive
+direct DML, sequence and EXECUTE rights on the private protocol state.
+
+**Scope.** Exactly the 24 HAW-70 private protocol objects: the authority, append
+log and reconciliation-marker tables, the effective-state view, the observation
+and append-id sequences, and the eighteen protocol functions. Nothing released
+main ships is touched, so `service_role` keeps every grant it holds on main's
+objects, `tenant_health_snapshots` included, and on anything outside `public`
+such as the provider's authentication schema. No default privilege is altered.
+
+**Placement: inside each creating transaction.** A single revoke at the end of
+the candidate would leave each earlier committed state exposed, both while the
+deployment runs and after a later migration fails. So each of the thirteen
+migrations that creates a private object ends with one block, immediately before
+its `COMMIT`, naming exactly the objects that transaction creates.
+`20261130190300` drops and re-creates `tenant_health_begin_publication(uuid,
+uuid)`, which gives it a fresh default, so its block restricts it again. The
+block is the same code in every migration; only its target list differs. It:
+
+- does nothing where `service_role` does not exist;
+- refuses if `service_role` is a superuser, since no object grant contains one;
+- resolves each target by exact name and kind and refuses if it is missing, of
+  another kind, owned by `service_role`, or not owned by the applying role,
+  because a non-owner `REVOKE` only warns and revokes nothing;
+- revokes `ALL` from `service_role` by catalog-derived identity;
+- then refuses if `service_role` still holds any grant entry from any grantor,
+  any column grant, or any effective privilege by any route, which also covers
+  rights inherited through a role membership.
+
+A refusal aborts that migration's transaction, so its objects never commit and
+the deployment stops before the application starts.
+
+**Consequences.** After the restriction, `service_role` and anything that
+inherits it or `SET ROLE`s to it cannot read or write the private state or call
+the protocol functions. Every HAW-70 function is `SECURITY INVOKER`, so a
+`service_role` write that reaches an HAW-70 invalidator on an input table is
+refused with `42501` and rolls back as a whole. It is never accepted without its
+invalidation. The repository's own service-key use goes to the provider's
+authentication API, and supported data writes go through Prisma as the owning
+role. Out-of-repository use of `service_role` for data writes is not attested
+here.
+
+**What the registered suites check, source and disposable CI only.** The
+database suite replays each block from its migration's committed bytes, in
+deployment order, in one rolled-back transaction with a provider-like role and
+default. It checks:
+
+- each block restricts exactly the objects it lists, against the real objects;
+- objects listed later keep the default until their own block runs;
+- nothing else moves, including main's objects and a modelled authentication
+  schema owned by another role;
+- intentional unrelated reads and writes and the authentication model survive;
+- a `service_role` input write is refused atomically, with the tenant row,
+  authority, append log and the non-transactional append-id sequence unchanged;
+- the real capture and publisher still run as the owner-rights identity.
+
+Eleven mutation controls, each confirmed applied, cover:
+
+- an omitted target and a disabled revoke;
+- inherited access to a table, a function and a sequence;
+- a column grant from another grantor;
+- a superuser provider and a non-owner applier;
+- a target owned by the provider, a kind mismatch and a missing target.
+
+Each refusal is asserted with the target it names. That each block lists
+exactly what its own transaction creates is read from the bytes by the runner
+suite's static check, not by this replay. The staged upgrade is specified to
+observe the real committed boundaries of a Prisma deployment under the model
+(see `haw70-upgrade-runner.md`).
+
+**Residuals, not claimed contained.**
+
+- A `pg_read_all_data` member still reads the private tables, the view and the
+  sequences. No object grant removes that.
+- An owner or member of the owning role keeps the owner's rights. Membership is
+  an identity decision.
+- PostgreSQL 17 `MAINTAIN` is handled in the block but not exercised on the
+  PostgreSQL 16 CI.
+- The provider's own role topology is modelled, not read.
+
+**Deployment risk.** These checks fail closed. If the applying role does not own
+the objects it creates, or `service_role` is a superuser or inherits access, the
+first creating migration (`20261109150300`) raises and the deployment stops
+before the application starts. What is left is not the previous schema:
+
+- the three HAW-70 migrations before it (`20261109150000`, `150100`, `150200`)
+  stay committed. On `tenant_health_snapshots` they add three nullable columns
+  and `NOT VALID` checks, re-add its two foreign keys `NOT VALID`, and build a
+  concurrent unique index with the unique constraint attached to it. No private
+  object exists yet.
+- Prisma records `20261109150300` as failed, so every later
+  `prisma migrate deploy` refuses until an operator resolves that row. This
+  document does not prescribe that recovery.
+
 ## Release state and fallback
 
 This audit adds no database test execution. The parent still has eighteen skipped

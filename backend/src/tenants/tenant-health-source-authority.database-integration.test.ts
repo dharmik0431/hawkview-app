@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { readFileSync, readdirSync } from 'node:fs'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
 import pg from 'pg'
 import { PrismaPg } from '@prisma/adapter-pg'
 import { PrismaClient } from '../generated/prisma/client.js'
@@ -19,6 +21,10 @@ import {
   HISTORICAL_RECONCILIATION_GENERATION as repairGeneration,
   HISTORICAL_RECONCILIATION_FINGERPRINT as repairFingerprint,
 } from './tenant-health-historical-reconciliation.js'
+import {
+  captureSourceObservation, publishTenantHealthObservation,
+  type HealthPublicationStore, type HealthPublicationTx, type HealthSourceScope, type PreviousHealthEvaluation,
+} from './tenant-health-source-publication.js'
 
 // The registered backend CI applies committed migrations before this suite.
 // Only the registered hosted disposable job may exercise this migration witness.
@@ -5498,5 +5504,682 @@ test('HAW-70 truncation refuses source, parent cascade and multi-table operation
         await f.writer.query(`DROP ROLE "${role}"`)
       }
       assert.deepEqual(await triggerState(), guards)
+    }
+  })
+
+/* ============ HAW-70 provider default grants on the private protocol objects ============ */
+//
+// A hosted provider can give the role that creates objects default privileges
+// that grant each new table, view, sequence and function in `public` to its
+// `service_role`, which bypasses row level security. Every HAW-70 migration
+// that creates a private protocol object therefore removes that grant from what
+// it creates INSIDE ITS OWN TRANSACTION, before it commits, so no committed
+// state -- and no state a later failed migration leaves -- exposes the object.
+// The registered database is a stock PostgreSQL with no such role, so every
+// block took its absent-role branch here. These cases model the provider
+// INSIDE ONE ROLLED-BACK TRANSACTION -- the role, its default privileges, the
+// modelled identities and every grant -- and replay each block from its
+// migration's committed bytes. Nothing they create survives the transaction,
+// and they assert so. The staged upgrade observes the real commit boundaries.
+
+const MIGRATIONS_DIRECTORY = fileURLToPath(new globalThis.URL('../../prisma/migrations/', import.meta.url))
+const RESTRICTION_BEGIN = '-- haw70:provider-restriction:begin\n'
+const RESTRICTION_END = '-- haw70:provider-restriction:end\n'
+
+/** The thirteen HAW-70 transactions that create a private protocol object, in deployment order. */
+const RESTRICTING_MIGRATIONS = [
+  '20261109150300_tenant_health_source_authority_table',
+  '20261113021500_tenant_health_tenant_deletion_tombstone',
+  '20261113031300_tenant_health_audit_source_revision',
+  '20261113144000_tenant_health_authority_on_tenant_insert',
+  '20261113170000_tenant_health_reconciliation_marker',
+  '20261114191500_tenant_health_sync_state_source_revision',
+  '20261115003500_tenant_health_truncate_refusal',
+  '20261116024500_tenant_health_input_snapshot_source_revision',
+  '20261130190000_tenant_health_source_invalidation_log',
+  '20261130190200_tenant_health_remaining_input_writers',
+  '20261130190300_tenant_health_fold_coherence_and_retrofit',
+  '20261130190400_tenant_health_fold_headroom_reserve',
+  '20261203120000_tenant_health_fold_headroom_floor',
+] as const
+
+interface ProviderRestriction {
+  readonly migration: string
+  readonly bytes: Buffer
+  readonly block: string
+  readonly targets: readonly string[]
+}
+
+/**
+ * Every migration's restriction, cut from its committed bytes at the two
+ * markers, read from the WHOLE directory so a block outside the expected set
+ * is found too.
+ */
+function providerRestrictions(): readonly ProviderRestriction[] {
+  const found: ProviderRestriction[] = []
+  for (const migration of readdirSync(MIGRATIONS_DIRECTORY).filter(name => /^\d{14}_/.test(name)).sort()) {
+    const bytes = readFileSync(`${MIGRATIONS_DIRECTORY}${migration}/migration.sql`)
+    const sql = bytes.toString('utf8')
+    const begins = sql.split(RESTRICTION_BEGIN).length - 1
+    const ends = sql.split(RESTRICTION_END).length - 1
+    if (begins === 0 && ends === 0) continue
+    assert.equal(begins, 1, `${migration}: exactly one begin marker`)
+    assert.equal(ends, 1, `${migration}: exactly one end marker`)
+    const marked = sql.slice(sql.indexOf(RESTRICTION_BEGIN), sql.indexOf(RESTRICTION_END))
+    const block = marked.slice(marked.indexOf('DO $$\n')).trimEnd()
+    assert.match(block, /^DO \$\$\n/)
+    assert.match(block, /\nEND \$\$;$/)
+    const targets = [...block.matchAll(/^ {4}\['(table|view|sequence|function)', '([^']+)'\],?$/gm)]
+      .map(match => `${match[1]}:${match[2]}`)
+    assert.ok(targets.length > 0, `${migration}: names its targets`)
+    assert.equal(new Set(targets).size, targets.length, `${migration}: no target twice`)
+    found.push({ migration, bytes, block, targets })
+  }
+  assert.deepEqual(found.map(entry => entry.migration), [...RESTRICTING_MIGRATIONS])
+  return found
+}
+
+/** The union of every block's targets: the 24 private protocol objects. */
+function restrictedTargets(restrictions: readonly ProviderRestriction[]): string[] {
+  const targets = [...new Set(restrictions.flatMap(entry => entry.targets))].sort()
+  assert.equal(targets.length, 24, 'the blocks together name the 24 private objects')
+  return targets
+}
+
+/**
+ * The private set DERIVED FROM THE CATALOG, independently of the block: every
+ * `tenant_health_` relation and function in `public` except the pre-existing
+ * snapshot table. Indexes are not privilege-bearing and are not listed.
+ */
+const PRIVATE_FROM_CATALOG = `
+  SELECT CASE c.relkind WHEN 'S' THEN 'sequence' WHEN 'v' THEN 'view'
+           WHEN 'm' THEN 'materialized view' ELSE 'table' END || ':public.' || c.relname AS key
+    FROM pg_class c
+   WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
+     AND starts_with(c.relname, 'tenant_health_') AND c.relname <> 'tenant_health_snapshots'
+  UNION ALL
+  SELECT 'function:public.' || p.proname || '(' || pg_catalog.oidvectortypes(p.proargtypes) || ')'
+    FROM pg_proc p
+   WHERE p.pronamespace = 'public'::regnamespace AND starts_with(p.proname, 'tenant_health_')
+   ORDER BY 1`
+
+/**
+ * What ONE ROLE holds on every relation and function in `public`: its grant
+ * entries from any grantor, its column grants, and its EFFECTIVE access by any
+ * route -- a direct grant, PUBLIC, an inherited membership or a predefined
+ * role such as pg_read_all_data.
+ */
+const ACCESS_FOR_ROLE = `
+  WITH target AS (SELECT oid FROM pg_roles WHERE rolname = $1::name),
+  objects AS (
+    SELECT CASE c.relkind WHEN 'S' THEN 'sequence' WHEN 'v' THEN 'view'
+             WHEN 'm' THEN 'materialized view' ELSE 'table' END || ':public.' || c.relname AS key,
+           c.oid, false AS is_function, c.relkind = 'S' AS is_sequence,
+           pg_get_userbyid(c.relowner) AS owner,
+           COALESCE(c.relacl, acldefault(CASE c.relkind WHEN 'S' THEN 's'::"char" ELSE 'r'::"char" END,
+             c.relowner)) AS acl
+      FROM pg_class c
+     WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
+    UNION ALL
+    SELECT 'function:public.' || p.proname || '(' || pg_catalog.oidvectortypes(p.proargtypes) || ')',
+           p.oid, true, false, pg_get_userbyid(p.proowner),
+           COALESCE(p.proacl, acldefault('f'::"char", p.proowner))
+      FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace)
+  SELECT o.key, o.owner,
+    COALESCE((SELECT string_agg(a.privilege_type || '/' || pg_get_userbyid(a.grantor), ','
+                ORDER BY a.privilege_type COLLATE "C")
+              FROM aclexplode(o.acl) a WHERE a.grantee = (SELECT oid FROM target)), '') AS entries,
+    CASE WHEN o.is_function THEN 0 ELSE (SELECT count(*) FROM pg_attribute att
+      CROSS JOIN LATERAL aclexplode(att.attacl) a
+      WHERE att.attrelid = o.oid AND att.attacl IS NOT NULL
+        AND a.grantee = (SELECT oid FROM target)) END::int AS column_entries,
+    CASE
+      WHEN o.is_function THEN has_function_privilege($1::name, o.oid, 'EXECUTE')
+      WHEN o.is_sequence THEN has_sequence_privilege($1::name, o.oid, 'USAGE')
+        OR has_sequence_privilege($1::name, o.oid, 'SELECT')
+        OR has_sequence_privilege($1::name, o.oid, 'UPDATE')
+      ELSE has_table_privilege($1::name, o.oid, 'SELECT') OR has_table_privilege($1::name, o.oid, 'INSERT')
+        OR has_table_privilege($1::name, o.oid, 'UPDATE') OR has_table_privilege($1::name, o.oid, 'DELETE')
+        OR has_table_privilege($1::name, o.oid, 'TRUNCATE')
+        OR has_table_privilege($1::name, o.oid, 'REFERENCES')
+        OR has_table_privilege($1::name, o.oid, 'TRIGGER')
+        OR has_any_column_privilege($1::name, o.oid, 'SELECT')
+        OR has_any_column_privilege($1::name, o.oid, 'INSERT')
+        OR has_any_column_privilege($1::name, o.oid, 'UPDATE')
+        OR has_any_column_privilege($1::name, o.oid, 'REFERENCES')
+    END AS effective
+  FROM objects o ORDER BY o.key`
+
+const DEFAULT_ACL = `SELECT defaclrole::regrole::text AS role, defaclnamespace::regnamespace::text AS schema,
+    defaclobjtype::text AS type, defaclacl::text AS acl
+  FROM pg_default_acl ORDER BY 1, 2, 3, 4`
+
+type ObjectAccess = { key: string; owner: string; entries: string; column_entries: number; effective: boolean }
+
+/** The provider default, per object kind, from `grantor`. PostgreSQL 16 privilege names. */
+function providerDefault(key: string, grantor: string): string {
+  const kind = key.slice(0, key.indexOf(':'))
+  const privileges = kind === 'function' ? ['EXECUTE']
+    : kind === 'sequence' ? ['SELECT', 'UPDATE', 'USAGE']
+      : ['DELETE', 'INSERT', 'REFERENCES', 'SELECT', 'TRIGGER', 'TRUNCATE', 'UPDATE']
+  return privileges.map(privilege => `${privilege}/${grantor}`).join(',')
+}
+
+test('HAW-70 every creation transaction carries its provider restriction, applied here from these bytes and inert without the role',
+  { skip: !RUN, timeout: 60_000 }, async () => {
+    const client = new pg.Client({ connectionString: URL! })
+    await client.connect()
+    try {
+      const restrictions = providerRestrictions()
+      const targets = restrictedTargets(restrictions)
+      for (const { migration, bytes } of restrictions) {
+        const applied = await client.query<{ checksum: string }>(`SELECT checksum FROM _prisma_migrations
+           WHERE migration_name = $1 AND finished_at IS NOT NULL AND rolled_back_at IS NULL`, [migration])
+        assert.equal(applied.rowCount, 1, `the registered job applied ${migration}`)
+        // Prisma records the SHA-256 of the file it ran: these bytes, block included.
+        assert.equal(applied.rows[0].checksum, createHash('sha256').update(bytes).digest('hex'),
+          `${migration} was applied from the bytes that carry its restriction`)
+      }
+      // The disposable database has no provider role, so each block took its
+      // absent-role branch when its migration was applied.
+      assert.equal((await client.query(`SELECT 1 FROM pg_roles WHERE rolname = 'service_role'`)).rowCount, 0)
+      assert.deepEqual((await client.query<{ key: string }>(PRIVATE_FROM_CATALOG)).rows
+        .map(row => row.key).sort(), targets,
+      'the blocks name exactly the private objects the catalog holds')
+
+      // Replayed with the role absent, they change nothing at all.
+      await client.query('BEGIN')
+      const everyone = async () => ({
+        access: (await client.query(ACCESS_FOR_ROLE, ['pg_database_owner'])).rows,
+        acl: (await client.query(`SELECT c.oid::regclass::text AS name, c.relacl::text AS acl FROM pg_class c
+            WHERE c.relnamespace = 'public'::regnamespace ORDER BY 1`)).rows,
+        functions: (await client.query(`SELECT p.oid::regprocedure::text AS name, p.proacl::text AS acl
+            FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace ORDER BY 1`)).rows,
+        defaults: (await client.query(DEFAULT_ACL)).rows,
+      })
+      const before = await everyone()
+      assert.ok(before.acl.length > 0 && before.functions.length > 0)
+      for (const { block } of restrictions) await client.query(block)
+      assert.deepEqual(await everyone(), before)
+    } finally {
+      try { await client.query('ROLLBACK') } finally { await client.end() }
+    }
+  })
+
+test('HAW-70 each creation transaction\'s restriction removes a provider-like default grant from exactly the objects it lists, and nothing else loses access',
+  { skip: !RUN, timeout: 240_000 }, async t => {
+    const client = new pg.Client({ connectionString: URL! })
+    await client.connect()
+    const suffix = randomUUID().replaceAll('-', '').slice(0, 12)
+    const roles = {
+      // A modelled API identity that holds the OWNER'S rights and is ALSO a
+      // member of service_role, as the creating role is on the provider.
+      owner: `haw70_provider_owner_${suffix}`,
+      // A non-owner that inherits service_role's rights.
+      inheritor: `haw70_provider_inheritor_${suffix}`,
+      // A NOINHERIT login-side role that can only SET ROLE to service_role.
+      authenticator: `haw70_provider_authenticator_${suffix}`,
+      // A pg_read_all_data reader: a residual no object grant can remove.
+      reader: `haw70_provider_reader_${suffix}`,
+      // Holds one direct grant and is then granted TO service_role, for the
+      // inherited-access control.
+      holder: `haw70_provider_holder_${suffix}`,
+      // Owns a modelled authentication schema outside `public`, as a hosted
+      // provider's auth service owns its own, and grants it to service_role.
+      authAdmin: `haw70_provider_auth_admin_${suffix}`,
+    }
+    const authSchema = `haw70_provider_auth_${suffix}`
+    const probes = {
+      table: `haw70_provider_probe_${suffix}`,
+      view: `haw70_provider_probe_view_${suffix}`,
+      fn: `haw70_provider_probe_fn_${suffix}`,
+    }
+    const id = (name: string) => client.escapeIdentifier(name)
+    const organizationId = randomUUID()
+    const tenantId = randomUUID()
+    const authUserId = randomUUID()
+    const startingDefaults = (await client.query(DEFAULT_ACL)).rows
+    try {
+      const applier = (await client.query<{ name: string; superuser: boolean }>(
+        `SELECT current_user AS name, rolsuper AS superuser FROM pg_roles WHERE rolname = current_user`)).rows[0]
+      assert.equal(applier.superuser, true, 'only a superuser can model the provider role')
+      assert.equal((await client.query(`SELECT 1 FROM pg_roles WHERE rolname = 'service_role'`)).rowCount, 0)
+      const restrictions = providerRestrictions()
+      const targets = restrictedTargets(restrictions)
+      const privateKeys = new Set(targets)
+      const restriction = (migration: typeof RESTRICTING_MIGRATIONS[number]) =>
+        restrictions.find(entry => entry.migration === migration)!
+
+      await client.query('BEGIN')
+      try {
+        await client.query(`INSERT INTO organizations (id, name, slug, updated_at)
+          VALUES ($1, 'HAW-70 provider grant fixture', $2, now())`, [organizationId, `haw70-provider-${suffix}`])
+        await client.query(`INSERT INTO customer_tenants (id, organization_id, microsoft_tenant_id, updated_at)
+          VALUES ($1, $2, $3, now())`, [tenantId, organizationId, randomUUID()])
+
+        // ---- THE PROVIDER MODEL ------------------------------------------
+        await client.query('CREATE ROLE service_role NOLOGIN NOSUPERUSER NOINHERIT BYPASSRLS')
+        await client.query('GRANT USAGE ON SCHEMA public TO service_role')
+        await client.query(`CREATE ROLE ${id(roles.owner)} NOLOGIN NOSUPERUSER INHERIT BYPASSRLS`)
+        await client.query(`GRANT ${id(applier.name)} TO ${id(roles.owner)}`)
+        await client.query(`GRANT service_role TO ${id(roles.owner)}`)
+        await client.query(`CREATE ROLE ${id(roles.inheritor)} NOLOGIN NOSUPERUSER INHERIT BYPASSRLS`)
+        await client.query(`GRANT service_role TO ${id(roles.inheritor)}`)
+        await client.query(`CREATE ROLE ${id(roles.authenticator)} NOLOGIN NOSUPERUSER NOINHERIT`)
+        await client.query(`GRANT service_role TO ${id(roles.authenticator)}`)
+        await client.query(`CREATE ROLE ${id(roles.reader)} NOLOGIN NOSUPERUSER INHERIT`)
+        await client.query(`GRANT pg_read_all_data TO ${id(roles.reader)}`)
+        // The modelled authentication service: its own owner, its own schema,
+        // its own grant to service_role. Nothing HAW-70 does may touch it.
+        await client.query(`CREATE ROLE ${id(roles.authAdmin)} NOLOGIN NOSUPERUSER`)
+        await client.query(`CREATE SCHEMA ${id(authSchema)} AUTHORIZATION ${id(roles.authAdmin)}`)
+        await client.query(`SET LOCAL ROLE ${id(roles.authAdmin)}`)
+        await client.query(`CREATE TABLE ${id(authSchema)}.users (id uuid PRIMARY KEY, email text NOT NULL)`)
+        await client.query(`INSERT INTO ${id(authSchema)}.users VALUES ($1, 'provider-model@example.test')`,
+          [authUserId])
+        await client.query(`GRANT USAGE ON SCHEMA ${id(authSchema)} TO service_role`)
+        await client.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${id(authSchema)}.users TO service_role`)
+        await client.query('RESET ROLE')
+
+        // The default mechanism itself: objects created from here on carry it.
+        await client.query('ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO service_role')
+        await client.query('ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO service_role')
+        await client.query('ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON FUNCTIONS TO service_role')
+        const modelledDefaults = (await client.query(DEFAULT_ACL)).rows
+        await client.query(`CREATE TABLE public.${id(probes.table)} (id bigserial PRIMARY KEY)`)
+        await client.query(`CREATE VIEW public.${id(probes.view)} AS SELECT id FROM public.${id(probes.table)}`)
+        await client.query(`CREATE FUNCTION public.${id(probes.fn)}() RETURNS integer LANGUAGE sql AS 'SELECT 1'`)
+        const access = async (role: string): Promise<Map<string, ObjectAccess>> =>
+          new Map((await client.query<ObjectAccess>(ACCESS_FOR_ROLE, [role])).rows.map(row => [row.key, row]))
+        const created = await access('service_role')
+        for (const key of [`table:public.${probes.table}`, `sequence:public.${probes.table}_id_seq`,
+          `view:public.${probes.view}`, `function:public.${probes.fn}()`]) {
+          assert.equal(created.get(key)?.entries, providerDefault(key, applier.name), `default reaches ${key}`)
+        }
+
+        // Every EXISTING object receives the identical entry the default would
+        // have given it at creation. The probes above show the two are the same.
+        await client.query('GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role')
+        await client.query('GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO service_role')
+        await client.query('GRANT ALL ON ALL FUNCTIONS IN SCHEMA public TO service_role')
+        const exposed = await access('service_role')
+        for (const [key, row] of exposed) {
+          assert.equal(row.entries, providerDefault(key, row.owner), `provider-equivalent grant on ${key}`)
+          assert.equal(row.effective, true, key)
+        }
+        // NON-VACUITY: every private object is reachable before any block runs.
+        for (const key of targets) assert.equal(exposed.get(key)?.effective, true, `exposed ${key}`)
+
+        // ---- THE PROBE MATRIX --------------------------------------------
+        const pending = async () => (await client.query<{ n: string }>(
+          `SELECT count(*)::text AS n FROM public.tenant_health_source_invalidations
+            WHERE organization_id = $1 AND customer_tenant_id = $2`, [organizationId, tenantId])).rows[0].n
+        const operations: readonly { name: string; sql: string; params: unknown[]; appends?: true
+          unrelated?: true }[] = [
+          { name: 'authority read', params: [tenantId],
+            sql: 'SELECT count(*) FROM public.tenant_health_source_authorities WHERE customer_tenant_id = $1' },
+          { name: 'effective state read', params: [tenantId],
+            sql: 'SELECT count(*) FROM public.tenant_health_source_authority_state WHERE customer_tenant_id = $1' },
+          { name: 'append log read', params: [tenantId],
+            sql: 'SELECT count(*) FROM public.tenant_health_source_invalidations WHERE customer_tenant_id = $1' },
+          { name: 'reconciliation marker read', params: [],
+            sql: 'SELECT count(*) FROM public.tenant_health_reconciliation_generations' },
+          { name: 'observation sequence draw', params: [],
+            sql: `SELECT nextval('public.tenant_health_observation_sequence')` },
+          { name: 'append id sequence read', params: [],
+            sql: 'SELECT last_value FROM public.tenant_health_source_invalidations_id_seq' },
+          { name: 'authority write', params: [tenantId],
+            sql: 'UPDATE public.tenant_health_source_authorities SET live = live WHERE customer_tenant_id = $1' },
+          { name: 'publication function', params: [organizationId, tenantId],
+            sql: 'SELECT authority_found FROM public.tenant_health_begin_publication($1::uuid, $2::uuid)' },
+          { name: 'input helper', params: [],
+            sql: `SELECT public.tenant_health_input_columns('public.customer_tenants'::regclass)` },
+          { name: 'tenant input write', params: [tenantId, organizationId], appends: true,
+            sql: `UPDATE public.customer_tenants SET display_name = 'HAW-70 provider probe'
+                   WHERE id = $1 AND organization_id = $2` },
+          // UNRELATED: main's own tables, and the modelled authentication schema.
+          { name: 'unrelated read', params: [organizationId], unrelated: true,
+            sql: 'SELECT count(*) FROM public.organizations WHERE id = $1' },
+          { name: 'unrelated write', params: [organizationId], unrelated: true,
+            sql: 'UPDATE public.organizations SET name = name WHERE id = $1' },
+          { name: 'auth read', params: [authUserId], unrelated: true,
+            sql: `SELECT count(*) FROM ${id(authSchema)}.users WHERE id = $1` },
+          { name: 'auth write', params: [authUserId], unrelated: true,
+            sql: `UPDATE ${id(authSchema)}.users SET email = email WHERE id = $1` },
+        ]
+        // Each operation runs inside a savepoint that is always rolled back,
+        // which also undoes the SET LOCAL ROLE chain. Sequences are the one
+        // non-transactional effect, so nothing here calls setval.
+        const attempt = async (chain: readonly string[], operation: typeof operations[number]) => {
+          await client.query('SAVEPOINT provider_probe')
+          try {
+            const before = operation.appends ? await pending() : null
+            for (const role of chain) await client.query(`SET LOCAL ROLE ${id(role)}`)
+            await client.query(operation.sql, operation.params)
+            if (before === null) return 'ok'
+            await client.query('RESET ROLE')
+            const appended = BigInt(await pending()) - BigInt(before)
+            return appended === 1n ? 'ok+append' : `ok+${appended}`
+          } catch (error) {
+            const code = (error as { code?: unknown }).code
+            return code === '42501' ? 'denied' : `error:${String(code)}`
+          } finally {
+            await client.query('ROLLBACK TO SAVEPOINT provider_probe')
+            await client.query('RELEASE SAVEPOINT provider_probe')
+          }
+        }
+        const identities: Record<string, readonly string[]> = {
+          'service_role': ['service_role'],
+          'inheritor of service_role': [roles.inheritor],
+          'authenticator (NOINHERIT)': [roles.authenticator],
+          'authenticator SET ROLE service_role': [roles.authenticator, 'service_role'],
+          'owner-rights API identity': [roles.owner],
+          'pg_read_all_data reader': [roles.reader],
+        }
+        const matrix = async () => {
+          const result: Record<string, Record<string, string>> = {}
+          for (const [label, chain] of Object.entries(identities)) {
+            result[label] = {}
+            for (const operation of operations) result[label][operation.name] = await attempt(chain, operation)
+          }
+          return result
+        }
+        // `onPrivate` for the HAW-70 private objects, `onUnrelated` for the rest.
+        const profile = (onPrivate: string, onUnrelated: string) => Object.fromEntries(operations.map(operation =>
+          [operation.name, operation.unrelated ? onUnrelated
+            : operation.appends && onPrivate === 'ok' ? 'ok+append' : onPrivate]))
+        const readerResidual = {
+          'authority read': 'ok', 'effective state read': 'ok', 'append log read': 'ok',
+          'reconciliation marker read': 'ok', 'observation sequence draw': 'denied',
+          'append id sequence read': 'ok', 'authority write': 'denied', 'publication function': 'denied',
+          'input helper': 'denied', 'tenant input write': 'denied',
+          'unrelated read': 'ok', 'unrelated write': 'denied', 'auth read': 'ok', 'auth write': 'denied',
+        }
+        const exposedMatrix = await matrix()
+        t.diagnostic(`provider matrix BEFORE any restriction: ${JSON.stringify(exposedMatrix)}`)
+        // THE NEGATIVE CONTROL: under the provider default, service_role -- and
+        // anything that inherits or SETs to it -- reaches every private object.
+        assert.deepEqual(exposedMatrix, {
+          'service_role': profile('ok', 'ok'),
+          'inheritor of service_role': profile('ok', 'ok'),
+          'authenticator (NOINHERIT)': profile('denied', 'denied'),
+          'authenticator SET ROLE service_role': profile('ok', 'ok'),
+          'owner-rights API identity': profile('ok', 'ok'),
+          'pg_read_all_data reader': readerResidual,
+        })
+
+        // ---- MUTATION CONTROLS, each confirmed applied, each rolled back ---
+        // A textual mutation must change the block, or its control proves nothing.
+        const edited = (label: string, original: string, from: string | RegExp, to: string) => {
+          const sql = original.replace(from, to)
+          assert.notEqual(sql, original, `${label}: the mutation changed the block`)
+          return sql
+        }
+        const mutated = async (label: string, sql: string, setup?: () => Promise<void>) => {
+          await client.query('SAVEPOINT provider_mutation')
+          try {
+            if (setup !== undefined) await setup()
+            await client.query(sql)
+            return { label, outcome: 'completed', detail: undefined, keys: (await access('service_role')) }
+          } catch (error) {
+            return { label, outcome: String((error as Error).message),
+              detail: (error as { detail?: string }).detail, keys: null }
+          } finally {
+            await client.query('ROLLBACK TO SAVEPOINT provider_mutation')
+            await client.query('RELEASE SAVEPOINT provider_mutation')
+          }
+        }
+        const authority = restriction('20261109150300_tenant_health_source_authority_table')
+        const ledger = restriction('20261130190000_tenant_health_source_invalidation_log')
+        const writers = restriction('20261130190200_tenant_health_remaining_input_writers')
+        // (a) A target its block forgets stays exposed, and only that one: the
+        // catalog-derived set and the staged upgrade's boundary check find it.
+        const omittedLine = "    ['function', 'public.tenant_health_input_projection(jsonb, text[])'],\n"
+        assert.equal(writers.block.split(omittedLine).length, 2, 'the omitted target line exists once')
+        const omission = await mutated('omitted target', edited('omitted target', writers.block, omittedLine, ''))
+        assert.equal(omission.outcome, 'completed', 'the block cannot see what it does not list')
+        assert.deepEqual(writers.targets.filter(key => {
+          const row = omission.keys!.get(key)!
+          return row.entries !== '' || row.effective
+        }), ['function:public.tenant_health_input_projection(jsonb, text[])'])
+        // (b) With the revoke disabled, the block's own postcondition refuses.
+        const revoke = /^ {4}EXECUTE pg_catalog\.format\('REVOKE ALL PRIVILEGES ON %s %s FROM service_role',\n[^;]*;\n/m
+        assert.equal(authority.block.match(new RegExp(revoke.source, 'gm'))?.length, 1)
+        assert.equal((await mutated('revoke disabled',
+          edited('revoke disabled', authority.block, revoke, '    NULL;\n'))).outcome,
+        'TENANT_HEALTH_PROVIDER_GRANT_SURVIVES')
+        // (c) Access INHERITED through a membership survives any object revoke,
+        // and the effective postcondition refuses it.
+        assert.equal((await mutated('inherited access', authority.block, async () => {
+          await client.query(`CREATE ROLE ${id(roles.holder)} NOLOGIN`)
+          await client.query(`GRANT SELECT ON public.tenant_health_source_authorities TO ${id(roles.holder)}`)
+          await client.query(`GRANT ${id(roles.holder)} TO service_role WITH INHERIT TRUE`)
+        })).outcome, 'TENANT_HEALTH_PROVIDER_ACCESS_SURVIVES')
+        // (d) A superuser provider role cannot be contained by object grants.
+        assert.equal((await mutated('superuser provider', authority.block, async () => {
+          await client.query('ALTER ROLE service_role SUPERUSER')
+        })).outcome, 'TENANT_HEALTH_PROVIDER_ROLE_IS_SUPERUSER')
+        // Each refusal below also names the target it refused, so it is the
+        // listed object -- not an earlier one -- that tripped the stated arm.
+        const refusal = (result: { outcome: string; detail?: string }) => [result.outcome, result.detail]
+        // (e) A non-owner applying it would only WARN on each revoke; it refuses.
+        assert.deepEqual(refusal(await mutated('non-owner applier', authority.block, async () => {
+          await client.query(`SET LOCAL ROLE ${id(roles.inheritor)}`)
+        })), ['TENANT_HEALTH_PROVIDER_TARGET_UNRESTRICTABLE', 'public.tenant_health_source_authorities'])
+        // (f) A target of another kind than listed is refused, not revoked as it.
+        assert.deepEqual(refusal(await mutated('kind mismatch', edited('kind mismatch', ledger.block,
+          "['view', 'public.tenant_health_source_authority_state']",
+          "['table', 'public.tenant_health_source_authority_state']"))),
+        ['TENANT_HEALTH_PROVIDER_TARGET_UNRESTRICTABLE', 'public.tenant_health_source_authority_state'])
+        // (g) A missing target is refused rather than skipped.
+        assert.deepEqual(refusal(await mutated('missing target', edited('missing target', authority.block,
+          "'public.tenant_health_observation_sequence'", "'public.tenant_health_observation_sequence_absent'"))),
+        ['TENANT_HEALTH_PROVIDER_TARGET_UNRESTRICTABLE', 'public.tenant_health_observation_sequence_absent'])
+        // (h) A target the PROVIDER owns is refused: an owner keeps every right
+        // whatever is revoked. The applier is a superuser here, so neither the
+        // missing-object nor the non-owner arm can be what refuses.
+        assert.deepEqual(refusal(await mutated('provider-owned target', writers.block, async () => {
+          await client.query('ALTER FUNCTION public.tenant_health_input_projection(jsonb, text[]) OWNER TO service_role')
+        })), ['TENANT_HEALTH_PROVIDER_TARGET_UNRESTRICTABLE', 'public.tenant_health_input_projection(jsonb, text[])'])
+        // (i) and (j): the effective postcondition on a FUNCTION and on a
+        // SEQUENCE target, each through access inherited from a holder.
+        assert.deepEqual(refusal(await mutated('inherited function access', writers.block, async () => {
+          await client.query(`CREATE ROLE ${id(roles.holder)} NOLOGIN`)
+          await client.query(`GRANT EXECUTE ON FUNCTION public.tenant_health_input_columns(regclass) TO ${id(roles.holder)}`)
+          await client.query(`GRANT ${id(roles.holder)} TO service_role WITH INHERIT TRUE`)
+        })), ['TENANT_HEALTH_PROVIDER_ACCESS_SURVIVES', 'public.tenant_health_input_columns(regclass)'])
+        assert.deepEqual(refusal(await mutated('inherited sequence access', authority.block, async () => {
+          await client.query(`CREATE ROLE ${id(roles.holder)} NOLOGIN`)
+          await client.query(`GRANT USAGE ON SEQUENCE public.tenant_health_observation_sequence TO ${id(roles.holder)}`)
+          await client.query(`GRANT ${id(roles.holder)} TO service_role WITH INHERIT TRUE`)
+        })), ['TENANT_HEALTH_PROVIDER_ACCESS_SURVIVES', 'public.tenant_health_observation_sequence'])
+        // (k) A COLUMN grant from another grantor survives the owner's revoke --
+        // a REVOKE removes only its own grantor's entries -- and the grant
+        // postcondition refuses it before any effective check runs.
+        assert.deepEqual(refusal(await mutated('column grant from another grantor', authority.block, async () => {
+          await client.query(`CREATE ROLE ${id(roles.holder)} NOLOGIN`)
+          await client.query(`GRANT USAGE ON SCHEMA public TO ${id(roles.holder)}`)
+          await client.query(`GRANT SELECT (organization_id) ON public.tenant_health_source_authorities
+            TO ${id(roles.holder)} WITH GRANT OPTION`)
+          await client.query(`SET LOCAL ROLE ${id(roles.holder)}`)
+          await client.query('GRANT SELECT (organization_id) ON public.tenant_health_source_authorities TO service_role')
+          await client.query('RESET ROLE')
+        })), ['TENANT_HEALTH_PROVIDER_GRANT_SURVIVES', 'public.tenant_health_source_authorities'])
+
+        // ---- EACH TRANSACTION'S BLOCK, in deployment order ----------------
+        // Replayed against the real objects, after each block exactly the
+        // objects THAT BLOCK AND ITS PREDECESSORS LIST are restricted; those
+        // listed later are untouched and still carry the default; nothing
+        // outside the private set moved. That each list is exactly what its
+        // own transaction creates is read from the bytes by the runner suite's
+        // static check, and the committed boundaries of a real deployment are
+        // observed by the staged upgrade; this replay does not itself observe
+        // a boundary or main's interleaved migrations.
+        const untouched = [...exposed.values()].filter(row => !privateKeys.has(row.key))
+        assert.ok(untouched.some(row => row.key === 'table:public.tenant_audit_reconciliation_work'))
+        assert.ok(untouched.some(row =>
+          row.key === 'function:public.tenant_audit_reconciliation_revision_monotonic()'))
+        assert.ok(untouched.some(row => row.key === 'table:public.customer_tenants'))
+        assert.ok(untouched.some(row => row.key === 'table:public.tenant_health_snapshots'))
+        const restricted = new Set<string>()
+        for (const { migration, block, targets: own } of restrictions) {
+          await client.query(block)
+          for (const key of own) restricted.add(key)
+          const now = await access('service_role')
+          for (const key of targets) {
+            const row = now.get(key)
+            assert.ok(row !== undefined, key)
+            if (restricted.has(key)) {
+              assert.equal(row.entries, '', `${migration}: no service_role entry on ${key}`)
+              assert.equal(row.column_entries, 0, `${migration}: ${key}`)
+              assert.equal(row.effective, false, `${migration}: no effective service_role access to ${key}`)
+              assert.equal(row.owner, applier.name, `${migration}: ${key} is owned by the applying role`)
+            } else {
+              assert.equal(row.entries, providerDefault(key, row.owner), `${migration}: ${key} not yet its turn`)
+              assert.equal(row.effective, true, `${migration}: ${key} not yet its turn`)
+            }
+          }
+          assert.deepEqual([...now.values()].filter(row => !privateKeys.has(row.key)), untouched,
+            `${migration}: every other object keeps exactly what service_role held`)
+        }
+        assert.deepEqual([...restricted].sort(), targets)
+        assert.deepEqual((await client.query(DEFAULT_ACL)).rows, modelledDefaults,
+          'no default privilege changed')
+        assert.deepEqual((await client.query<{ key: string }>(PRIVATE_FROM_CATALOG)).rows
+          .map(row => row.key).sort(), targets)
+        for (const [label, role] of [['inheritor', roles.inheritor],
+          ['authenticator', roles.authenticator]] as const) {
+          const reach = await access(role)
+          for (const key of targets) assert.equal(reach.get(key)?.effective, false, `${label}: ${key}`)
+        }
+
+        const restrictedMatrix = await matrix()
+        t.diagnostic(`provider matrix AFTER every restriction: ${JSON.stringify(restrictedMatrix)}`)
+        assert.deepEqual(restrictedMatrix, {
+          'service_role': profile('denied', 'ok'),
+          'inheritor of service_role': profile('denied', 'ok'),
+          'authenticator (NOINHERIT)': profile('denied', 'denied'),
+          'authenticator SET ROLE service_role': profile('denied', 'ok'),
+          'owner-rights API identity': profile('ok', 'ok'),
+          // A residual the restriction does not claim to remove, unchanged by it.
+          'pg_read_all_data reader': readerResidual,
+        })
+        t.diagnostic(`ownership: ${targets.length} private objects owned by the applying role; `
+          + 'the modelled API identity holds the owner role\'s rights by INHERIT membership and is also '
+          + 'a member of service_role, which after the restriction confers nothing on the private objects')
+
+        // ---- A SEMANTIC UNTRUSTED SOURCE WRITE ROLLS BACK ATOMICALLY -------
+        // service_role writing a health INPUT is refused as a whole: the tenant
+        // row, the authority's revision, the append log and the append-id
+        // sequence -- which no rollback would restore -- are all unchanged. It
+        // is never accepted without its invalidation.
+        const sourceState = async () => (await client.query(`SELECT t.display_name, t.updated_at::text AS updated,
+            a.incarnation::text, a.source_revision::text, a.live, a.current_snapshot_id::text AS pointer,
+            (SELECT count(*) FROM public.tenant_health_source_invalidations i
+              WHERE i.organization_id = t.organization_id AND i.customer_tenant_id = t.id)::text AS pending,
+            (SELECT last_value::text || '/' || is_called::text
+               FROM public.tenant_health_source_invalidations_id_seq) AS append_ids
+          FROM public.customer_tenants t
+          JOIN public.tenant_health_source_authorities a
+            ON a.organization_id = t.organization_id AND a.customer_tenant_id = t.id
+          WHERE t.id = $1 AND t.organization_id = $2`, [tenantId, organizationId])).rows
+        const beforeWrite = await sourceState()
+        assert.equal(beforeWrite.length, 1)
+        await client.query('SAVEPOINT untrusted_source_write')
+        await client.query('SET LOCAL ROLE service_role')
+        const untrusted = await client.query(`UPDATE public.customer_tenants
+            SET display_name = 'HAW-70 untrusted source write' WHERE id = $1 AND organization_id = $2`,
+        [tenantId, organizationId]).then(() => ['applied', ''],
+          (error: { code?: unknown; message?: unknown }) => [String(error.code), String(error.message)])
+        await client.query('ROLLBACK TO SAVEPOINT untrusted_source_write')
+        await client.query('RELEASE SAVEPOINT untrusted_source_write')
+        assert.equal(untrusted[0], '42501', 'refused as a whole, not applied without its invalidation')
+        // Refused by the PROTOCOL, not by the tenant table: service_role keeps
+        // its write on customer_tenants (the matrix's unrelated write above), so
+        // the denial names a private object the invalidator had to reach.
+        assert.match(untrusted[1], /^permission denied for (table|sequence|view|function) tenant_health_/)
+        assert.deepEqual(await sourceState(), beforeWrite)
+
+        // ---- LEGITIMATE PROTOCOL EXECUTION, by the owner-rights identity ---
+        // The real capture and the real publisher, through a pg binding whose
+        // transactions are savepoints inside this rolled-back transaction.
+        await client.query(`SET LOCAL ROLE ${id(roles.owner)}`)
+        assert.equal((await client.query(`UPDATE public.customer_tenants SET display_name = 'HAW-70 provider owner write'
+          WHERE id = $1 AND organization_id = $2`, [tenantId, organizationId])).rowCount, 1)
+        const scope: HealthSourceScope = { organizationId, customerTenantId: tenantId }
+        const query = async <Row>(sql: string, params: readonly unknown[]) =>
+          (await client.query(sql, [...params])).rows as Row[]
+        const evaluation = `SELECT overall_status AS "overallStatus", evaluated_at AS "evaluatedAt", payload,
+            health_model_version AS "healthModelVersion" FROM public.tenant_health_snapshots`
+        let savepoints = 0
+        const store: HealthPublicationStore = {
+          query,
+          transaction: async work => {
+            const name = `provider_publication_${savepoints++}`
+            await client.query(`SAVEPOINT ${name}`)
+            try {
+              const tx: HealthPublicationTx = {
+                query,
+                pointed: async pointer => ((await client.query(`${evaluation}
+                    WHERE id = $1 AND organization_id = $2 AND customer_tenant_id = $3
+                      AND source_incarnation = $4 AND source_revision = $5 AND observation_sequence = $6`,
+                [pointer.snapshotId, organizationId, tenantId, pointer.incarnation,
+                  pointer.sourceRevision.toString(), pointer.observationSequence.toString()])).rows[0]
+                  ?? null) as PreviousHealthEvaluation,
+                latestOfClass: async tag => ((await client.query(tag === null
+                  ? `${evaluation} WHERE organization_id = $1 AND customer_tenant_id = $2
+                       AND source_incarnation IS NULL ORDER BY created_at DESC LIMIT 1`
+                  : `${evaluation} WHERE organization_id = $1 AND customer_tenant_id = $2
+                       AND source_incarnation = $3 AND source_revision = $4
+                     ORDER BY observation_sequence DESC LIMIT 1`,
+                tag === null ? [organizationId, tenantId]
+                  : [organizationId, tenantId, tag.incarnation, tag.sourceRevision.toString()])).rows[0]
+                  ?? null) as PreviousHealthEvaluation,
+                record: async tag => {
+                  const snapshotId = randomUUID()
+                  await client.query(`INSERT INTO public.tenant_health_snapshots
+                      (id, organization_id, customer_tenant_id, health_model_version, overall_status, payload,
+                       evaluated_at, source_incarnation, source_revision, observation_sequence)
+                    VALUES ($1, $2, $3, 1, 'UNKNOWN', '{}'::jsonb, now(), $4, $5, $6)`,
+                  [snapshotId, organizationId, tenantId, tag?.incarnation ?? null,
+                    tag?.sourceRevision.toString() ?? null, tag?.observationSequence.toString() ?? null])
+                  return snapshotId
+                },
+              }
+              const result = await work(tx)
+              await client.query(`RELEASE SAVEPOINT ${name}`)
+              return result
+            } catch (error) {
+              await client.query(`ROLLBACK TO SAVEPOINT ${name}`)
+              throw error
+            }
+          },
+        }
+        const observation = await captureSourceObservation(store, scope)
+        assert.ok(observation !== null && observation.live, 'the owner identity observes its live authority')
+        assert.equal(observation.sourceRevision, 2n, 'committed 1 plus the owner write\'s pending append')
+        const outcome = await publishTenantHealthObservation(store, scope, observation, () => true)
+        assert.equal(outcome.action, 'published')
+        assert.equal(outcome.currency.current, true)
+        assert.equal(outcome.foldedAppends, 1n)
+        await client.query('RESET ROLE')
+        const pointed = (await client.query<{ current_snapshot_id: string; pending: string }>(
+          `SELECT current_snapshot_id::text, pending_invalidations::text AS pending
+             FROM public.tenant_health_source_authority_state
+            WHERE organization_id = $1 AND customer_tenant_id = $2`, [organizationId, tenantId])).rows
+        assert.deepEqual(pointed, [{ current_snapshot_id: outcome.snapshotId, pending: '0' }])
+      } finally {
+        await client.query('ROLLBACK')
+      }
+      // NOTHING SURVIVES: no role, no default privilege, no probe, no model.
+      assert.equal((await client.query(`SELECT 1 FROM pg_roles WHERE rolname = 'service_role'
+         OR rolname = ANY($1::text[])`, [Object.values(roles)])).rowCount, 0)
+      assert.deepEqual((await client.query(DEFAULT_ACL)).rows, startingDefaults)
+      assert.equal((await client.query(`SELECT 1 FROM pg_class WHERE relnamespace = 'public'::regnamespace
+         AND starts_with(relname, 'haw70_provider_probe_')`)).rowCount, 0)
+      assert.equal((await client.query('SELECT 1 FROM pg_namespace WHERE nspname = $1', [authSchema])).rowCount, 0)
+      assert.equal((await client.query('SELECT 1 FROM customer_tenants WHERE id = $1', [tenantId])).rowCount, 0)
+    } finally {
+      await client.end()
     }
   })

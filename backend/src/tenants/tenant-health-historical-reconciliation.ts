@@ -37,17 +37,17 @@ const migrations = [
   ['20261109150000_tenant_health_source_authority_foundation', 'ce0df409a71bcaae640557748e4b023fce897b12ed3859472bb6693b14dc06c7'],
   ['20261109150100_tenant_health_exact_source_index', '426dab1e008e8188fa5c7196ab1a571bc8442712512b00a48f66d81e81622646'],
   ['20261109150200_tenant_health_attach_source_key', '6b84872e74f195bca528c22e2eca3e06bf1c7cc9f3778a0cd8669962fc058635'],
-  ['20261109150300_tenant_health_source_authority_table', '107fa1aa16d1b85254893c4f9b972fcceeb70581dfc1fcc2461d723df01b66d7'],
+  ['20261109150300_tenant_health_source_authority_table', '8e1f5a41f44e157628bbae851511e34e4e3da8d6193ea257b57c0871cc2364b3'],
   ['20261109150400_tenant_health_source_authority_backfill', 'ca7d4907b2db96076209b305442ae59ce234b85c9912ad48438281114b4a4917'],
   ['20261109150500_tenant_health_snapshot_constraint_validation', '7ff0babbe4bfbaa61ecc9233d96cbd5ecbe0b95cbaab2c29b62ac12346566f70'],
-  ['20261113021500_tenant_health_tenant_deletion_tombstone', 'efb9ee3db27556af643e6dcc421ed6738cd54da616f822aa04a507eb24f78c8f'],
-  ['20261113031300_tenant_health_audit_source_revision', 'ff87eac71fbd84aef782c63b415b405f8fb323a0f818a0a4fc2eb6c6b24d828b'],
-  ['20261113144000_tenant_health_authority_on_tenant_insert', '32905bc2628d3c75f015ee819812164299ded402e2ece4e45ff8f18d91865a0a'],
-  ['20261113170000_tenant_health_reconciliation_marker', '1d7aa9c81cd8712db3484eab6295f447517ed41fa2864adc17963ce2a1a66a1c'],
+  ['20261113021500_tenant_health_tenant_deletion_tombstone', 'bdce7b35de84ab2cc766b840489a438360cc15bd2382a6d61fdbef1c8309c3d6'],
+  ['20261113031300_tenant_health_audit_source_revision', '7dc2812f03a20bcfa4b22cc7ce4de4da70d46980c66a8ba27e92831adbdb4e75'],
+  ['20261113144000_tenant_health_authority_on_tenant_insert', '9c77445aab00277ef70415316aae8e5435c07adf7f7fa2bb982826ff02131ee2'],
+  ['20261113170000_tenant_health_reconciliation_marker', '7ae8fb81a1ca8d7f4ef2b20c6d65ffd3fbd47836519f742485a9a7dc1fafec2e'],
   // The aggregate headroom floor. Both +1 statements below charge against it,
   // so this runner must refuse a schema that does not have it rather than run
   // there uncharged.
-  ['20261203120000_tenant_health_fold_headroom_floor', '30d12f2f7f411f2915b2193d68abc16b33745da3e5aeec5e1fa95aa1350a2375'],
+  ['20261203120000_tenant_health_fold_headroom_floor', 'd522a875b0e7e34b3630400127bee7172f38b0a4f20f10263b8abdb804362e86'],
 ] as const
 
 const triggers = [

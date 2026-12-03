@@ -192,7 +192,10 @@ test('actual committed source stages exactly the pinned 83 and 103 file sets and
   // RE-MEASURED for 20261203120000 (the headroom floor migration plus the two
   // modelled floor columns): `git ls-tree -r -l` over the candidate stage paths
   // sums to 422_887, and the same method reproduces 403_194 at e40c826.
-  assert.equal(result.receipt.stages.candidate.bytes, 422_887);
+  // RE-MEASURED again for the provider restriction blocks in the thirteen
+  // creating transactions: the same method sums to 478_371, and reproduces
+  // 422_887 at 8750187.
+  assert.equal(result.receipt.stages.candidate.bytes, 478_371);
   assert.equal(candidateSource.sql.filter(path => !baselineSource.sql.includes(path)).length, 20);
 
   // ACTUAL copied bytes: every staged file equals the raw Git blob it came from.

@@ -13,7 +13,10 @@ import {
   executeHaw70UpgradeStages, haw70ApplyTriggerDeclarations, haw70ChildLaunchRequest,
   haw70ClientOptions, haw70DirtyExecutableSource, haw70StatusCommand, runHaw70StagedUpgrade,
 } from './haw70-upgrade-runner.js'
-import { HAW70_WITNESS_QUERIES } from './haw70-upgrade-witness.js'
+import {
+  HAW70_BOUNDARY_OBSERVER, HAW70_BOUNDARY_OBSERVER_REMOVAL, HAW70_PROVIDER_FIXTURE,
+  HAW70_PROVIDER_PRIVATE_OBJECTS, HAW70_PROVIDER_SENTINELS, HAW70_WITNESS_QUERIES,
+} from './haw70-upgrade-witness.js'
 import type {
   Haw70DeployOutcome, Haw70DeployRequest, Haw70QualifyRequest, Haw70Session,
   Haw70TriggerDeclaration, Haw70UpgradeBoundary,
@@ -362,6 +365,101 @@ const CATALOG = {
   observationSequence: [{ last_value: '1', is_called: false }],
 }
 
+/* ========================== the provider default-grant model ========================== */
+
+/**
+ * THE RESTRICTION BLOCKS' OWN TARGET LISTS, read from the staged candidate
+ * bytes, each attributed to the FIRST migration whose transaction names it.
+ * The fake's private rows -- and the boundary at which each first appears --
+ * come from here and NOT from the witness constant, so the containment and
+ * boundary assertions are not checked against the list they are written from.
+ */
+const RESTRICTION_BEGIN = '-- haw70:provider-restriction:begin\n'
+const RESTRICTION_END = '-- haw70:provider-restriction:end\n'
+const restrictionBlocks = (root: string): { migration: string; text: string; block: string
+  targets: { kind: string; identity: string }[] }[] =>
+  readdirSync(root).filter(name => /^[0-9]{14}_/.test(name)).sort().flatMap(migration => {
+    const text = readFileSync(join(root, migration, 'migration.sql'), 'utf8')
+    if (!text.includes(RESTRICTION_BEGIN) && !text.includes(RESTRICTION_END)) return []
+    const block = text.slice(text.indexOf(RESTRICTION_BEGIN), text.indexOf(RESTRICTION_END) + RESTRICTION_END.length)
+    return [{ migration, text, block, targets: [...block
+      .matchAll(/^ {4}\['(table|view|sequence|function)', '([^']+)'\],?$/gm)]
+      .map(match => ({ kind: match[1], identity: match[2] })) }]
+  })
+const RESTRICTIONS = restrictionBlocks(join(stagedRoot, 'candidate', 'migrations'))
+const PROVIDER_TARGETS = RESTRICTIONS.flatMap(({ migration, targets }) =>
+  targets.map(target => ({ ...target, migration })))
+  .filter((target, index, all) => all.findIndex(other =>
+    other.kind === target.kind && other.identity === target.identity) === index)
+
+const PROVIDER_PRIVILEGES: Record<string, string[]> = {
+  table: ['DELETE', 'INSERT', 'REFERENCES', 'SELECT', 'TRIGGER', 'TRUNCATE', 'UPDATE'],
+  view: ['DELETE', 'INSERT', 'REFERENCES', 'SELECT', 'TRIGGER', 'TRUNCATE', 'UPDATE'],
+  sequence: ['SELECT', 'UPDATE', 'USAGE'],
+  function: ['EXECUTE'],
+}
+const providerGrants = (kind: string): string =>
+  PROVIDER_PRIVILEGES[kind].map(privilege => `${privilege}/hawkview_ci`).join(',')
+const providerRow = (kind: string, identity: string, granted: boolean) => ({
+  object_kind: kind, identity, owner: 'hawkview_ci',
+  provider_grants: granted ? providerGrants(kind) : '', provider_column_grants: 0,
+  provider_effective: granted })
+/** What main ships, as the model reaches it: the sentinels plus ordinary neighbours. */
+const PROVIDER_BASELINE = [
+  ...HAW70_PROVIDER_SENTINELS.map(({ kind, identity }) => providerRow(kind, identity, true)),
+  providerRow('table', 'public.sync_states', true),
+  providerRow('table', 'public.directory_audit_logs', true),
+  providerRow('table', 'public.tenant_entra_snapshots', true),
+].sort((a, b) => a.identity < b.identity ? -1 : 1)
+/** After the candidate: main's objects unchanged, the private objects carrying nothing. */
+const PROVIDER_CANDIDATE = [
+  ...PROVIDER_BASELINE,
+  ...PROVIDER_TARGETS.map(({ kind, identity }) => providerRow(kind, identity, false)),
+].sort((a, b) => a.identity < b.identity ? -1 : 1)
+const PROVIDER_DEFAULTS = Object.entries({ r: PROVIDER_PRIVILEGES.table, S: PROVIDER_PRIVILEGES.sequence,
+  f: PROVIDER_PRIVILEGES.function }).flatMap(([object_type, privileges]) => privileges.map(privilege_type => ({
+  object_type, schema_name: 'public', for_role: 'hawkview_ci', grantee: 'service_role',
+  grantor: 'hawkview_ci', privilege_type, is_grantable: false })))
+const PROVIDER_ROLE_ABSENT = { present: false, superuser: false, can_login: false, bypass_rls: false,
+  memberships: 0, applier_superuser: true }
+const PROVIDER_ROLE_PRESENT = { present: true, superuser: false, can_login: false, bypass_rls: true,
+  memberships: 0, applier_superuser: true }
+
+/**
+ * WHAT THE BOUNDARY OBSERVER RECORDS for a correct candidate, as Prisma writes
+ * its history: per pending migration, the start (the state a failure there
+ * leaves), a step update, and the finish (the state it committed). At every
+ * one, main's objects carry the default and every private object that exists
+ * carries nothing. Each private object first exists at the finish of the
+ * migration whose block first names it.
+ */
+const BASELINE_NAMES = new Set(stageMigrations('baseline').map(row => row.migration_name))
+const ADDITIONS = stageMigrations('candidate').map(row => row.migration_name)
+  .filter(name => !BASELINE_NAMES.has(name))
+const providerBoundaryRows = (): Record<string, unknown>[] => {
+  const rows: Record<string, unknown>[] = []
+  let ordinal = 0
+  const event = (migration: string, operation: string, finished: boolean, upTo: number) => {
+    ordinal += 1
+    const existing = PROVIDER_TARGETS.filter(target => ADDITIONS.indexOf(target.migration) < upTo)
+    for (const row of [...PROVIDER_BASELINE,
+      ...existing.map(({ kind, identity }) => providerRow(kind, identity, false))]) {
+      rows.push({ ordinal, migration_name: migration, operation, finished, rolled_back: false, ...row })
+    }
+  }
+  ADDITIONS.forEach((migration, index) => {
+    event(migration, 'INSERT', false, index)
+    event(migration, 'UPDATE', false, index + 1)
+    event(migration, 'UPDATE', true, index + 1)
+  })
+  return rows
+}
+const PROVIDER_BOUNDARIES = providerBoundaryRows()
+const AUTHORITY_MIGRATION = '20261109150300_tenant_health_source_authority_table'
+const LEDGER_MIGRATION = '20261130190000_tenant_health_source_invalidation_log'
+const isPrivateRow = (row: Record<string, unknown>): boolean =>
+  /^public\.tenant_health_/.test(String(row.identity)) && row.identity !== 'public.tenant_health_snapshots'
+
 /* ================================ the environment ================================ */
 
 const REF = 'refs/heads/codex/haw70-staged-upgrade-runner-20261123'
@@ -508,6 +606,15 @@ function fakeBoundary(overrides: Record<string, Override> = {}, options: {
       case 'observationSequence': return copy(CATALOG.observationSequence)
       case 'triggers': return copy(TRUNCATE_GUARDS)
       case 'writerTriggers': return copy(WRITER_TRIGGERS)
+      // Absent until the fixture creates it; the fixture is the first write.
+      case 'providerRole': return [call === 1 ? { ...PROVIDER_ROLE_ABSENT } : { ...PROVIDER_ROLE_PRESENT }]
+      case 'providerDefaults': return copy(PROVIDER_DEFAULTS)
+      // Read once after the baseline, then by the shared catalog reader twice.
+      case 'providerAcl': return copy((call === 1 ? PROVIDER_BASELINE : PROVIDER_CANDIDATE) as unknown as Rows)
+      // Installed before the candidate deployment, removed straight after it.
+      case 'boundaryObserver': return [call === 1 ? { schemas: 1, history_triggers: 1 }
+        : { schemas: 0, history_triggers: 0 }]
+      case 'providerBoundaries': return copy(PROVIDER_BOUNDARIES as unknown as Rows)
       // DELETE ... RETURNING "id": the rows the driver now counts.
       case 'cleanup:snapshots': return store.snapshotIds.map(id => ({ id }))
       case 'cleanup:syncStates': {
@@ -576,13 +683,17 @@ test('the exported phase order is the order the body runs', () => {
   // materialize BEFORE connect and target-empty, which is what the body does.
   // Pinning the constant's own earlier (wrong) order made a returned
   // `phase: 'materialize'` read as "connected, target proved empty".
-  // ALL SEVENTEEN, in order. Pinning only the first six left positions 7-16
-  // free to be permuted exactly as 3-5 had been.
+  // ALL TWENTY-ONE, in order (twenty assigned by the body after the initial
+  // `validate-context`). Pinning only the first six left positions 7-16
+  // free to be permuted exactly as 3-5 had been. `provider-fixture` sits
+  // between the empty-target proof and the baseline deployment, because the
+  // provider default must exist before anything is created; the boundary
+  // observer brackets the candidate deployment and nothing else.
   assert.deepEqual([...HAW70_UPGRADE_PHASES], [
     'validate-context', 'validate-source', 'materialize', 'qualify-tools', 'connect',
-    'target-empty', 'baseline-deploy', 'baseline-history', 'legacy-fixture', 'candidate-deploy',
-    'candidate-history', 'preservation', 'backfill', 'catalog', 'no-op-deploy',
-    'no-op-verify', 'cleanup', 'completed',
+    'target-empty', 'provider-fixture', 'baseline-deploy', 'baseline-history', 'legacy-fixture',
+    'boundary-observer', 'candidate-deploy', 'candidate-boundaries', 'candidate-history',
+    'preservation', 'backfill', 'catalog', 'no-op-deploy', 'no-op-verify', 'cleanup', 'completed',
   ])
   assert.equal(new Set(HAW70_UPGRADE_PHASES).size, HAW70_UPGRADE_PHASES.length)
   // And the body assigns them in exactly that order, read from the source
@@ -859,7 +970,13 @@ test('a correct fake progression crosses every stage in order with three deploym
   // way: strip what cannot be a statement before scanning.
   const withoutLiterals = (sql: string): string => sql.replace(/'[^']*'/g, "''")
   const destructive = /\bTRUNCATE\b|\bDROP\s+(TABLE|SCHEMA)\b|\bDISABLE\s+TRIGGER\b|\bALTER\s+TABLE\b|\bCREATE\s+(TABLE|INDEX|TRIGGER|FUNCTION|SEQUENCE)\b/i
+  // The boundary observer is the one exception, and an exact one: its
+  // statements create and drop ONLY its own schema and the one history
+  // trigger, and are pinned below to the frozen constants byte for byte.
+  const observerStatements = new Set(['observer:begin', 'observer:commit', 'observer:remove',
+    ...HAW70_BOUNDARY_OBSERVER.map(statement => `observer:${statement.name}`)])
   for (const query of harness.queries) {
+    if (observerStatements.has(query.name)) continue
     assert.doesNotMatch(withoutLiterals(query.sql), destructive, query.name)
   }
   // CONTROLS ON THE STRIPPER, in both directions. The privilege query really
@@ -885,8 +1002,75 @@ test('a correct fake progression crosses every stage in order with three deploym
       for (const value of supplied) assert.ok(ownedIds.has(value), `${name} -> ${value}`)
     }
   }
-  assert.equal(outcome.retained.length, 3)
+  assert.equal(outcome.retained.length, 4)
   assert.ok(outcome.retained.some(line => /tombstone/i.test(line)))
+  assert.ok(outcome.retained.some(line => /^service_role: /.test(line)))
+
+  // THE PROVIDER MODEL is created after the empty-target proof and BEFORE the
+  // baseline history is read, exactly as committed, and is checked after.
+  assert.deepEqual(names.filter(name => name.startsWith('provider:')),
+    ['provider:begin', ...HAW70_PROVIDER_FIXTURE.map(statement => `provider:${statement.name}`),
+      'provider:commit'])
+  for (const statement of HAW70_PROVIDER_FIXTURE) {
+    assert.equal(harness.queries.find(query => query.name === `provider:${statement.name}`)?.sql,
+      statement.sql)
+  }
+  assert.ok(order('targetEmptiness') < order('providerRole'))
+  assert.ok(order('providerRole') < order('provider:begin'))
+  assert.ok(order('provider:commit') < order('providerDefaults'))
+  assert.ok(order('providerDefaults') < last('providerRole'))
+  assert.ok(last('providerRole') < order('history'))
+  assert.ok(order('history') < order('providerAcl'))
+  assert.ok(order('providerAcl') < order('begin'))
+  // Read once after the baseline and twice through the shared catalog reader.
+  assert.equal(names.filter(name => name === 'providerAcl').length, 3)
+  assert.equal(names.filter(name => name === 'providerDefaults').length, 3)
+  // The fixture creates ONE role and three default entries, and nothing else:
+  // no grant on an object, no membership, no other role.
+  assert.deepEqual(HAW70_PROVIDER_FIXTURE.map(statement => statement.sql.split(' ').slice(0, 3).join(' ')),
+    ['CREATE ROLE "service_role"', 'ALTER DEFAULT PRIVILEGES', 'ALTER DEFAULT PRIVILEGES',
+      'ALTER DEFAULT PRIVILEGES'])
+
+  // THE BOUNDARY OBSERVER brackets the candidate deployment exactly: installed
+  // and committed after the legacy fixture, its evidence read and the observer
+  // removed before the candidate history or anything else is read.
+  assert.deepEqual(names.filter(name => name.startsWith('observer:')),
+    ['observer:begin', ...HAW70_BOUNDARY_OBSERVER.map(statement => `observer:${statement.name}`),
+      'observer:commit', 'observer:remove'])
+  for (const statement of HAW70_BOUNDARY_OBSERVER) {
+    assert.equal(harness.queries.find(query => query.name === `observer:${statement.name}`)?.sql,
+      statement.sql)
+  }
+  assert.equal(harness.queries.find(query => query.name === 'observer:remove')?.sql,
+    HAW70_BOUNDARY_OBSERVER_REMOVAL)
+  assert.ok(order('commit') < order('observer:begin'))
+  // Between installing it and removing it the driver reads nothing else: the
+  // candidate deployment runs in its own process meanwhile.
+  assert.deepEqual(names.slice(order('observer:commit') + 1, order('observer:remove')),
+    ['boundaryObserver', 'providerBoundaries'])
+  assert.ok(order('observer:remove') < last('boundaryObserver'))
+  assert.ok(last('boundaryObserver') < names.indexOf('history', order('observer:remove')))
+  assert.equal(names.filter(name => name === 'boundaryObserver').length, 2)
+  assert.equal(names.filter(name => name === 'providerBoundaries').length, 1)
+  assert.ok(!outcome.retained.some(line => /haw70_boundary_observer/.test(line)))
+  // It records the CATALOG reader the containment check uses, not a copy, and
+  // nothing outside its own schema and the one history trigger.
+  assert.ok(HAW70_BOUNDARY_OBSERVER.find(statement => statement.name === 'record')!.sql
+    .includes(HAW70_WITNESS_QUERIES.providerAcl))
+  for (const statement of HAW70_BOUNDARY_OBSERVER) {
+    assert.match(statement.sql, /^CREATE (SCHEMA|SEQUENCE|TABLE|FUNCTION|TRIGGER) "haw70_boundary_observer"/)
+  }
+  // Inside the exception: the record function only INSERTs into its own
+  // schema and changes nothing else, and the trigger attaches to the history
+  // table alone. The begin/commit pair is exactly that.
+  const recordBody = withoutLiterals(HAW70_BOUNDARY_OBSERVER.find(statement => statement.name === 'record')!.sql)
+  assert.doesNotMatch(recordBody, /\bTRUNCATE\b|\bDELETE\b|\bUPDATE\s+"?[A-Za-z_]|\bDROP\b|\bALTER\b/i)
+  assert.deepEqual([...recordBody.matchAll(/\bINSERT\s+INTO\s+("[^"]+"\."[^"]+")/gi)].map(match => match[1]),
+    ['"haw70_boundary_observer"."events"', '"haw70_boundary_observer"."acl"'])
+  assert.match(HAW70_BOUNDARY_OBSERVER.find(statement => statement.name === 'trigger')!.sql,
+    /\bON "public"\."_prisma_migrations"\s/)
+  assert.deepEqual(['observer:begin', 'observer:commit'].map(label =>
+    harness.queries.find(query => query.name === label)?.sql), ['BEGIN', 'COMMIT'])
   assert.deepEqual(harness.state(), { closed: 1, connected: 1 })
 })
 
@@ -1092,6 +1276,166 @@ test('each independently authored defect fails at its own check and stops the ru
       .filter(row => row.object_kind !== 'sequence') }, 'authority privilege observation'],
     ['no privilege rows for a required role', { privileges: ctx => ctx.base
       .filter(row => row.role_name !== 'authenticated') }, 'authority privilege observation'],
+    // ---- the provider default-grant model --------------------------------
+    // Before the fixture: refuse a role someone else made, and a non-superuser.
+    ['provider role already present', { providerRole: ctx => ctx.call === 1
+      ? [{ ...ctx.base[0], present: true }] : ctx.base }, 'pre-existing provider role'],
+    ['applier cannot model a provider', { providerRole: ctx => ctx.call === 1
+      ? [{ ...ctx.base[0], applier_superuser: false }] : ctx.base }, 'provider fixture authority'],
+    ['provider role observed twice', { providerRole: ctx => [...ctx.base, ...ctx.base] },
+      'provider role observation'],
+    // After the fixture: the role must be the modelled one.
+    ['modelled role can log in', { providerRole: ctx => ctx.call === 1 ? ctx.base
+      : [{ ...ctx.base[0], can_login: true }] }, 'provider fixture role'],
+    ['modelled role does not bypass row security', { providerRole: ctx => ctx.call === 1 ? ctx.base
+      : [{ ...ctx.base[0], bypass_rls: false }] }, 'provider fixture role'],
+    ['modelled role is a superuser', { providerRole: ctx => ctx.call === 1 ? ctx.base
+      : [{ ...ctx.base[0], superuser: true }] }, 'provider fixture role'],
+    ['modelled role holds a membership', { providerRole: ctx => ctx.call === 1 ? ctx.base
+      : [{ ...ctx.base[0], memberships: 1 }] }, 'provider fixture role'],
+    // The whole default inventory is exactly the fixture's three entries.
+    ['function default missing', { providerDefaults: ctx => ctx.call === 1
+      ? ctx.base.filter(row => row.object_type !== 'f') : ctx.base }, 'provider fixture defaults'],
+    ['a pre-existing default for another role', { providerDefaults: ctx => ctx.call === 1
+      ? [...ctx.base, { ...ctx.base[0], for_role: 'other_role' }] : ctx.base }, 'provider fixture defaults'],
+    ['default carrying a grant option', { providerDefaults: ctx => ctx.call === 1
+      ? ctx.base.map((row, i) => i === 0 ? { ...row, is_grantable: true } : row) : ctx.base },
+    'provider fixture defaults'],
+    // NON-VACUITY: the model must have reached what main ships.
+    ['empty baseline inventory', { providerAcl: ctx => ctx.call === 1 ? [] : ctx.base },
+      'provider baseline non-vacuity'],
+    ['baseline object the model never reached', { providerAcl: ctx => ctx.call === 1
+      ? ctx.base.map(row => row.identity === 'public.customer_tenants'
+        ? { ...row, provider_grants: '', provider_effective: false } : row) : ctx.base },
+    'provider baseline non-vacuity'],
+    ['baseline grant short one privilege', { providerAcl: ctx => ctx.call === 1
+      ? ctx.base.map(row => row.identity === 'public.organizations'
+        ? { ...row, provider_grants: String(row.provider_grants).replace('TRUNCATE/hawkview_ci,', '') }
+        : row) : ctx.base }, 'provider baseline non-vacuity'],
+    ['baseline sentinel absent', { providerAcl: ctx => ctx.call === 1
+      ? ctx.base.filter(row => row.identity !== 'public.tenant_audit_reconciliation_work') : ctx.base },
+    'provider baseline sentinel'],
+    // CONTAINMENT, after the candidate.
+    ['private table keeps its provider grant', { providerAcl: ctx => ctx.call === 1 ? ctx.base
+      : ctx.base.map(row => row.identity === 'public.tenant_health_source_authorities'
+        ? { ...row, provider_grants: 'SELECT/hawkview_ci' } : row) }, 'provider private grant'],
+    ['private sequence keeps a grant from another grantor', { providerAcl: ctx => ctx.call === 1
+      ? ctx.base : ctx.base.map(row => row.identity === 'public.tenant_health_observation_sequence'
+        ? { ...row, provider_grants: 'USAGE/other_grantor' } : row) }, 'provider private grant'],
+    ['private table keeps a column grant', { providerAcl: ctx => ctx.call === 1 ? ctx.base
+      : ctx.base.map(row => row.identity === 'public.tenant_health_source_invalidations'
+        ? { ...row, provider_column_grants: 1 } : row) }, 'provider private grant'],
+    ['private function reachable through a membership', { providerAcl: ctx => ctx.call === 1
+      ? ctx.base : ctx.base.map(row => row.identity === 'public.tenant_health_begin_publication(uuid, uuid)'
+        ? { ...row, provider_effective: true } : row) }, 'provider private access'],
+    ['private view access not observed', { providerAcl: ctx => ctx.call === 1 ? ctx.base
+      : ctx.base.map(row => row.identity === 'public.tenant_health_source_authority_state'
+        ? { ...row, provider_effective: null } : row) }, 'provider private access'],
+    ['private object absent', { providerAcl: ctx => ctx.call === 1 ? ctx.base
+      : ctx.base.filter(row => row.identity !== 'public.tenant_health_input_projection(jsonb, text[])') },
+    'provider private object presence'],
+    ['private object owned by another role', { providerAcl: ctx => ctx.call === 1 ? ctx.base
+      : ctx.base.map(row => row.identity === 'public.tenant_health_reconciliation_generations'
+        ? { ...row, owner: 'service_role' } : row) }, 'provider private object owner'],
+    ['an unlisted private object', { providerAcl: ctx => ctx.call === 1 ? ctx.base
+      : [...ctx.base, { ...ctx.base[0], object_kind: 'function', identity: 'public.tenant_health_unlisted()',
+        provider_grants: 'EXECUTE/hawkview_ci', provider_effective: true }] }, 'provider private inventory'],
+    ['a sweeping revoke on main\'s tenant table', { providerAcl: ctx => ctx.call === 1 ? ctx.base
+      : ctx.base.map(row => row.identity === 'public.customer_tenants'
+        ? { ...row, provider_grants: '', provider_effective: false } : row) }, 'provider grant preservation'],
+    ['main\'s reconciliation guard lost its grant', { providerAcl: ctx => ctx.call === 1 ? ctx.base
+      : ctx.base.map(row => row.identity === 'public.tenant_audit_reconciliation_revision_monotonic()'
+        ? { ...row, provider_grants: '', provider_effective: false } : row) }, 'provider grant preservation'],
+    ['a baseline object gone after the upgrade', { providerAcl: ctx => ctx.call === 1 ? ctx.base
+      : ctx.base.filter(row => row.identity !== 'public.sync_states') }, 'provider grant preservation'],
+    ['a candidate-added object without the default', { providerAcl: ctx => ctx.call === 1 ? ctx.base
+      : [...ctx.base, { ...ctx.base[0], identity: 'public.haw70_added_elsewhere', provider_grants: '',
+        provider_effective: false }] }, 'provider grant preservation'],
+    ['default privileges changed by the candidate', { providerDefaults: ctx => ctx.call === 1 ? ctx.base
+      : ctx.base.filter(row => row.object_type !== 'S') }, 'provider default privileges unchanged'],
+    // The repeat deployment is compared over the provider reads as well.
+    ['repeat deployment restored a private grant', { providerAcl: ctx => ctx.call === 3
+      ? ctx.base.map(row => row.identity === 'public.tenant_health_refuse_truncate()'
+        ? { ...row, provider_grants: 'EXECUTE/hawkview_ci', provider_effective: true } : row) : ctx.base },
+    'second deployment no-op'],
+    ['repeat deployment changed a default', { providerDefaults: ctx => ctx.call === 3
+      ? ctx.base.filter(row => row.object_type !== 'r') : ctx.base }, 'second deployment no-op'],
+    // POSITIVE CONTROLS: legitimate alternatives that must still complete.
+    ['provider rows in another order are accepted', { providerAcl: ctx => [...ctx.base].reverse() }, null],
+    ['a candidate-added object carrying the default is accepted', { providerAcl: ctx => ctx.call === 1
+      ? ctx.base : [...ctx.base, { ...ctx.base[0], identity: 'public.haw70_added_elsewhere' }] }, null],
+    // ---- every committed boundary of the candidate deployment ------------
+    ['boundary observer not installed', { boundaryObserver: ctx => ctx.call === 1
+      ? [{ schemas: 0, history_triggers: 0 }] : ctx.base }, 'boundary observer installation'],
+    ['another trigger already on the history table', { boundaryObserver: ctx => ctx.call === 1
+      ? [{ schemas: 1, history_triggers: 2 }] : ctx.base }, 'boundary observer installation'],
+    ['observer trigger survives removal', { boundaryObserver: ctx => ctx.call === 2
+      ? [{ schemas: 0, history_triggers: 1 }] : ctx.base }, 'boundary observer removal'],
+    // THE DEFECT THIS EXISTS FOR: a final-only revoke. Every earlier commit
+    // exposes the private objects and only the very end is clean.
+    ['final-only revocation exposes every earlier commit', { providerBoundaries: ctx => ctx.base.map(row =>
+      isPrivateRow(row) && !(row.migration_name === ADDITIONS[ADDITIONS.length - 1] && row.finished)
+        ? { ...row, provider_grants: providerGrants(String(row.object_kind)), provider_effective: true }
+        : row) }, 'provider boundary grant'],
+    ['one intermediate commit exposes one object', { providerBoundaries: ctx => ctx.base.map(row =>
+      row.migration_name === AUTHORITY_MIGRATION && row.finished === true
+        && row.identity === 'public.tenant_health_source_authorities'
+        ? { ...row, provider_grants: 'SELECT/hawkview_ci' } : row) }, 'provider boundary grant'],
+    // The state a failed LAST migration leaves behind is its start event.
+    ['the state an aborted final migration leaves is reachable', { providerBoundaries: ctx => ctx.base.map(row =>
+      isPrivateRow(row) && row.migration_name === ADDITIONS[ADDITIONS.length - 1] && row.operation === 'INSERT'
+        ? { ...row, provider_effective: true } : row) }, 'provider boundary access'],
+    ['a column grant at one boundary', { providerBoundaries: ctx => ctx.base.map(row =>
+      row.migration_name === LEDGER_MIGRATION && row.finished === true
+        && row.identity === 'public.tenant_health_source_invalidations'
+        ? { ...row, provider_column_grants: 1 } : row) }, 'provider boundary grant'],
+    ['a private object owned by another role at a boundary', { providerBoundaries: ctx => ctx.base.map(row =>
+      row.migration_name === LEDGER_MIGRATION && row.finished === true
+        && row.identity === 'public.tenant_health_source_authority_state'
+        ? { ...row, owner: 'service_role' } : row) }, 'provider boundary owner'],
+    ['a transient unlisted protocol object', { providerBoundaries: ctx => [...ctx.base,
+      ...ctx.base.filter(row => row.migration_name === LEDGER_MIGRATION && row.finished === true
+        && row.identity === 'public.customer_tenants').map(row => ({ ...row, object_kind: 'function',
+        identity: 'public.tenant_health_transient()', provider_grants: '', provider_effective: false }))] },
+    'provider boundary inventory'],
+    ['main\'s object restricted mid-deployment', { providerBoundaries: ctx => ctx.base.map(row =>
+      row.migration_name === LEDGER_MIGRATION && row.operation === 'INSERT'
+        && row.identity === 'public.customer_tenants'
+        ? { ...row, provider_grants: '', provider_effective: false } : row) }, 'provider boundary preservation'],
+    ['main\'s object absent at one boundary', { providerBoundaries: ctx => ctx.base.filter(row =>
+      !(row.migration_name === AUTHORITY_MIGRATION && row.operation === 'INSERT'
+        && row.identity === 'public.sync_states')) }, 'provider boundary preservation'],
+    ['no boundary recorded', { providerBoundaries: () => [] }, 'provider boundary coverage'],
+    ['a migration never finished', { providerBoundaries: ctx => ctx.base.filter(row =>
+      !(row.migration_name === AUTHORITY_MIGRATION && row.finished === true)) }, 'provider boundary coverage'],
+    ['a migration never started', { providerBoundaries: ctx => ctx.base.filter(row =>
+      !(row.migration_name === AUTHORITY_MIGRATION && row.operation === 'INSERT')) }, 'provider boundary coverage'],
+    ['a rolled-back history row', { providerBoundaries: ctx => ctx.base.map(row =>
+      row.migration_name === AUTHORITY_MIGRATION ? { ...row, rolled_back: true } : row) },
+    'provider boundary coverage'],
+    ['a baseline migration rewritten during the upgrade', { providerBoundaries: ctx => ctx.base.map(row =>
+      row.migration_name === ADDITIONS[0] && row.operation === 'UPDATE' && row.finished === false
+        ? { ...row, migration_name: [...BASELINE_NAMES][0] } : row) }, 'provider boundary coverage'],
+    ['the last migration missing', { providerBoundaries: ctx => ctx.base.filter(row =>
+      row.migration_name !== ADDITIONS[ADDITIONS.length - 1]) }, 'provider boundary coverage'],
+    ['an object visible when its migration started', { providerBoundaries: ctx => [...ctx.base,
+      ...ctx.base.filter(row => row.migration_name === AUTHORITY_MIGRATION && row.operation === 'INSERT'
+        && row.identity === 'public.customer_tenants').map(row => ({ ...row, object_kind: 'table',
+        identity: 'public.tenant_health_source_authorities', provider_grants: '', provider_effective: false }))] },
+    'provider boundary creation'],
+    ['an object that vanishes after its commit', { providerBoundaries: ctx => ctx.base.filter(row =>
+      !(row.migration_name === LEDGER_MIGRATION && row.identity === 'public.tenant_health_source_authorities')) },
+    'provider boundary creation'],
+    ['one event reported with two operations', { providerBoundaries: ctx => ctx.base.map((row, index) =>
+      index === 1 ? { ...row, operation: 'UPDATE' } : row) }, 'provider boundary observation'],
+    ['an object twice in one event', { providerBoundaries: ctx => [...ctx.base, ctx.base[0]] },
+      'provider boundary duplication'],
+    // POSITIVE CONTROLS: legitimate shapes that must still complete.
+    ['boundary rows in another order', { providerBoundaries: ctx => [...ctx.base].reverse() }, null],
+    ['more step updates per migration', { providerBoundaries: ctx => [
+      ...ctx.base.map(row => ({ ...row, ordinal: Number(row.ordinal) * 10 })),
+      ...ctx.base.filter(row => row.operation === 'UPDATE' && row.finished === false)
+        .map(row => ({ ...row, ordinal: Number(row.ordinal) * 10 + 5 }))] }, null],
     // ---- writer timing, mode and events ---------------------------------
     ['writer trigger timing changed to BEFORE', { writerTriggers: ctx => ctx.base.map(row =>
       row.tgname === 'tenant_health_sync_state_delete_invalidate'
@@ -1415,6 +1759,169 @@ test('a transport rejection and a cleanup failure both preserve the first failur
   assert.equal(cleanupFailure.harness.state().closed, 1)
 })
 
+test('a run stopped while the boundary observer is installed reports it as retained', async () => {
+  const { outcome, harness } = await run({}, { rejectQuery: 'providerBoundaries' })
+  assert.equal(outcome.completed, false)
+  assert.equal(outcome.phase, 'candidate-boundaries')
+  assert.equal(harness.deploys.length, 2)
+  assert.ok(outcome.retained.some(line => /^haw70_boundary_observer: /.test(line)))
+  assert.ok(!harness.queries.some(query => query.name === 'observer:remove'))
+  // A boundary failure is judged only AFTER removal, so it is not retained.
+  const judged = await run({ providerBoundaries: () => [] })
+  assert.equal(judged.outcome.phase, 'candidate-boundaries')
+  assert.ok(judged.harness.queries.some(query => query.name === 'observer:remove'))
+  assert.ok(!judged.outcome.retained.some(line => /haw70_boundary_observer/.test(line)))
+})
+
+test('every HAW-70 transaction that creates a private object restricts exactly what it creates, before COMMIT', () => {
+  // READ FROM THE STAGED CANDIDATE BYTES, independently of the witness list
+  // and of the restriction blocks' own lists: what each migration CREATEs.
+  //
+  // The reader walks EVERY staged migration in order, main's included, so it
+  // knows which objects already exist. It recognises every statement shape
+  // that makes an object carrying an ACL -- a table, view, materialized view,
+  // sequence or function, with or without OR REPLACE / IF NOT EXISTS / quoted
+  // or unqualified names, and the implicit sequence of a serial or identity
+  // column, in a CREATE TABLE or an ALTER TABLE ... ADD -- and every DROP of
+  // one. `CREATE OR REPLACE` of an object that already exists keeps its ACL,
+  // so it creates nothing; of one that does not (or was dropped earlier in the
+  // same migration), it creates a fresh object with a fresh default.
+  const root = join(stagedRoot, 'candidate', 'migrations')
+  const name = String.raw`(?:"?[A-Za-z_][\w$]*"?\.)?"?[A-Za-z_][\w$]*"?`
+  const kinds = String.raw`TABLE|VIEW|MATERIALIZED\s+VIEW|SEQUENCE|FUNCTION|PROCEDURE`
+  const qualified = (raw: string) => { const bare = raw.replaceAll('"', ''); return bare.includes('.') ? bare : `public.${bare}` }
+  const kindOf = (raw: string) => {
+    const kind = raw.toLowerCase().replace(/\s+/g, ' ')
+    return kind === 'procedure' ? 'function' : kind
+  }
+  // Argument TYPES: a CREATE names each argument, a DROP lists types only.
+  const signature = (args: string, named: boolean) => args.slice(1, -1).split(',').map(argument => argument.trim())
+    .filter(Boolean).map(argument => named ? argument.split(/\s+/).slice(1).join(' ') : argument.split(/\s+/).join(' '))
+    .join(', ')
+  interface Event { readonly at: number; readonly op: 'create' | 'replace' | 'drop'; readonly key: string }
+  const events = (sql: string): Event[] => {
+    const found: Event[] = []
+    for (const match of sql.matchAll(new RegExp(String.raw`^[ \t]*DROP\s+(${kinds})\s+(?:IF\s+EXISTS\s+)?(${name})\s*(\([^)]*\))?`, 'gim'))) {
+      const kind = kindOf(match[1])
+      found.push({ at: match.index, op: 'drop',
+        key: `${kind}:${qualified(match[2])}${kind === 'function' ? `(${signature(match[3] ?? '()', false)})` : ''}` })
+    }
+    for (const match of sql.matchAll(new RegExp(String.raw`^[ \t]*CREATE\s+(OR\s+REPLACE\s+)?(?:(?:UNLOGGED|TEMP|TEMPORARY)\s+)?(${kinds})\s+(?:IF\s+NOT\s+EXISTS\s+)?(${name})\s*(\([^)]*\))?`, 'gim'))) {
+      const kind = kindOf(match[2])
+      const identity = qualified(match[3])
+      found.push({ at: match.index, op: match[1] === undefined ? 'create' : 'replace',
+        key: `${kind}:${identity}${kind === 'function' ? `(${signature(match[4] ?? '()', true)})` : ''}` })
+      if (kind !== 'table') continue
+      const body = sql.slice(match.index, sql.indexOf('\n);', match.index))
+      for (const column of body.matchAll(/^\s+"?([a-z_]+)"?\s+(?:(?:small|big)?serial\b|[^,\n]*\bGENERATED\s+(?:ALWAYS|BY\s+DEFAULT)\s+AS\s+IDENTITY)/gim)) {
+        found.push({ at: match.index, op: 'create', key: `sequence:${identity}_${column[1]}_seq` })
+      }
+    }
+    for (const match of sql.matchAll(new RegExp(String.raw`ALTER\s+TABLE\s+(?:ONLY\s+)?(${name})[^;]*?\bADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?"?([a-z_]+)"?\s+(?:(?:small|big)?serial\b|[^,;]*\bGENERATED\s+(?:ALWAYS|BY\s+DEFAULT)\s+AS\s+IDENTITY)`, 'gi'))) {
+      found.push({ at: match.index, op: 'create', key: `sequence:${qualified(match[1])}_${match[2]}_seq` })
+    }
+    return found.sort((a, b) => a.at - b.at)
+  }
+  // The reader's own controls: each shape it must recognise, and the
+  // OR REPLACE rule in both directions.
+  assert.deepEqual(events(`CREATE OR REPLACE FUNCTION "public"."tenant_health_x"(a uuid, b bigint)\nCREATE TABLE IF NOT EXISTS tenant_health_y (\n  id bigint GENERATED ALWAYS AS IDENTITY,\n  n serial\n);\nALTER TABLE ONLY "tenant_health_y" ADD COLUMN z bigserial;\nDROP FUNCTION IF EXISTS public.tenant_health_x(uuid, bigint);\nCREATE MATERIALIZED VIEW public.tenant_health_m AS SELECT 1;\n`)
+    .map(event => `${event.op} ${event.key}`), [
+    'replace function:public.tenant_health_x(uuid, bigint)',
+    'create table:public.tenant_health_y', 'create sequence:public.tenant_health_y_id_seq',
+    'create sequence:public.tenant_health_y_n_seq', 'create sequence:public.tenant_health_y_z_seq',
+    'drop function:public.tenant_health_x(uuid, bigint)', 'create materialized view:public.tenant_health_m',
+  ])
+  const existing = new Set<string>()
+  const createdBy = new Map<string, { key: string; at: number }[]>()
+  for (const migration of readdirSync(root).filter(entry => /^[0-9]{14}_/.test(entry)).sort()) {
+    const sql = readFileSync(join(root, migration, 'migration.sql'), 'utf8')
+    const restriction = RESTRICTIONS.find(entry => entry.migration === migration)
+    const created: { key: string; at: number }[] = []
+    for (const event of events(restriction === undefined ? sql : sql.replace(restriction.block, ''))) {
+      if (event.op === 'drop') { existing.delete(event.key); continue }
+      if (event.op === 'replace' && existing.has(event.key)) continue
+      existing.add(event.key)
+      created.push({ key: event.key, at: event.at })
+    }
+    createdBy.set(migration, created)
+  }
+  const restricting: string[] = []
+  for (const migration of ADDITIONS) {
+    const sql = readFileSync(join(root, migration, 'migration.sql'), 'utf8')
+    const created = createdBy.get(migration)!
+    // THE PRIVATE SET IS THE PREFIX, and nothing HAW-70 adds falls outside it:
+    // an addition creating any other object carrying an ACL would need its own
+    // decision, not a silent provider grant.
+    assert.deepEqual(created.filter(object => !/^[a-z ]+:public\.tenant_health_/.test(object.key)), [], migration)
+    const objects = created.filter(object => object.key !== 'table:public.tenant_health_snapshots')
+    const restriction = RESTRICTIONS.find(entry => entry.migration === migration)
+    if (objects.length === 0) {
+      assert.equal(restriction, undefined, `${migration} creates nothing to restrict`)
+      continue
+    }
+    restricting.push(migration)
+    assert.ok(restriction !== undefined, `${migration} creates ${objects.map(o => o.key).join(', ')}`)
+    // ONE transaction, and the block is the last thing in it before COMMIT.
+    assert.equal(sql.match(/^BEGIN;$/gm)?.length, 1, `${migration}: one BEGIN`)
+    assert.equal(sql.match(/^COMMIT;$/gm)?.length, 1, `${migration}: one COMMIT`)
+    assert.ok(sql.endsWith(`${restriction.block}COMMIT;\n`), `${migration}: block, then COMMIT, then nothing`)
+    const begin = /^BEGIN;$/m.exec(sql)!.index
+    const block = sql.indexOf(RESTRICTION_BEGIN)
+    for (const object of objects) {
+      assert.ok(begin < object.at && object.at < block, `${migration}: ${object.key} in the same transaction`)
+    }
+    // EXACTLY what it creates: nothing missing and nothing borrowed.
+    assert.deepEqual(restriction.targets.map(target => `${target.kind}:${target.identity}`).sort(),
+      [...new Set(objects.map(object => object.key))].sort(), migration)
+  }
+  assert.deepEqual(RESTRICTIONS.map(entry => entry.migration), restricting)
+  assert.equal(restricting.length, 13)
+  // The re-created publication entry point is found as NEW by the reader --
+  // dropped, then created again -- not borrowed from its first creator.
+  assert.ok(createdBy.get('20261130190300_tenant_health_fold_coherence_and_retrofit')!
+    .some(object => object.key === 'function:public.tenant_health_begin_publication(uuid, uuid)'))
+  // ONE design: every block is the same code, and only its targets differ.
+  const skeletons = RESTRICTIONS.map(entry =>
+    entry.block.replace(/^ {4}\['(?:table|view|sequence|function)', '[^']+'\],?\n/gm, ''))
+  assert.equal(new Set(skeletons).size, 1)
+  // A PL/pgSQL IF condition ends at its first top-level THEN, so a CASE in
+  // one must be parenthesised; a bare one does not compile. No block has one.
+  assert.doesNotMatch(skeletons[0], /^\s*(?:ELS)?IF\s+CASE\b/im)
+  // The witness's independent list agrees with the blocks, creator included.
+  const key = (entry: { kind: string; identity: string; migration: string }) =>
+    `${entry.migration}|${entry.kind}:${entry.identity}`
+  assert.deepEqual(PROVIDER_TARGETS.map(key).sort(), HAW70_PROVIDER_PRIVATE_OBJECTS.map(key).sort())
+  // AND NOTHING ELSE GRANTS THE PROVIDER: no migration, main's interleaved
+  // ones included, names the role outside a block or GRANTS through a default
+  // privilege -- main's lockdown only REVOKEs defaults from anon/authenticated
+  // -- and on main's side none names a private object, so a fresh deployment's
+  // interleaving cannot re-grant what a block removed. Comments are stripped
+  // first: the blocks' own header explains default privileges in prose.
+  const privateNames = [...new Set(HAW70_PROVIDER_PRIVATE_OBJECTS.map(target =>
+    target.identity.replace(/^public\./, '').replace(/\(.*$/, '')))]
+  const withoutComments = (sql: string) => sql.replace(/--[^\n]*/g, '')
+  let defaultRevocations = 0
+  for (const migration of readdirSync(root).filter(entry => /^[0-9]{14}_/.test(entry))) {
+    const sql = readFileSync(join(root, migration, 'migration.sql'), 'utf8')
+    const restriction = RESTRICTIONS.find(entry => entry.migration === migration)
+    const outside = restriction === undefined ? sql : sql.replace(restriction.block, '')
+    assert.doesNotMatch(outside, /service_role/i, migration)
+    for (const statement of withoutComments(sql).matchAll(/ALTER\s+DEFAULT\s+PRIVILEGES\b[^;']*/gi)) {
+      assert.match(statement[0], /\bREVOKE\b/i, `${migration}: ${statement[0]}`)
+      assert.doesNotMatch(statement[0], /\bGRANT\b|service_role/i, `${migration}: ${statement[0]}`)
+      defaultRevocations += 1
+    }
+    if (!BASELINE_NAMES.has(migration)) {
+      assert.doesNotMatch(withoutComments(outside), /DEFAULT\s+PRIVILEGES/i, migration)
+    }
+    if (BASELINE_NAMES.has(migration)) {
+      for (const name of privateNames) assert.ok(!sql.includes(name), `${migration} names ${name}`)
+    }
+  }
+  // Non-vacuity: main's lockdown really is read, as three REVOKE-only defaults.
+  assert.equal(defaultRevocations, 3)
+})
+
 test('no outcome ever carries a credential, URL, row value or raw error', async () => {
   // AN ABSENCE SEARCH IS ONLY EVIDENCE OVER AN OUTCOME THAT REACHED THE STAGES
   // WHERE A LEAK COULD HAPPEN.
@@ -1440,7 +1947,7 @@ test('no outcome ever carries a credential, URL, row value or raw error', async 
   assert.equal(harness.deploys.length, 3)
   assert.equal(outcome.counts.deployments, 3)
   assert.equal(outcome.counts.candidateMigrations, 101)
-  assert.equal(outcome.retained.length, 3)
+  assert.equal(outcome.retained.length, 4)
   const serialized = JSON.stringify(outcome)
   assert.equal(serialized.includes('://'), false)
   assert.equal(serialized.includes('hawkview_ci'), false)

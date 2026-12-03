@@ -2,7 +2,7 @@
   "baselineCommit": "8acedbf42fffa9e9933d454280a7567589c33507",
   "reviewedCandidateCommit": "9addf6ea48f66920d0d708baa4150f6d82eadc5e",
   "baselineDigest": "8b78626ed93ca6e10c6f3a636603541b7eec77357b6207bad3bfddace6582fa0",
-  "candidateDigest": "b6eae994e15d888a382bde268e9bf4ad02d8c1ce7b2e873b5722ae2408303c07",
+  "candidateDigest": "c846793b2b4b3be19bf1e40069ceec7212555fdcad891c7a9da8896d640d7c50",
   "baselineFiles": [
     {
       "path": "backend/package-lock.json",
@@ -859,7 +859,7 @@
     {
       "path": "backend/prisma/migrations/20261109150300_tenant_health_source_authority_table/migration.sql",
       "mode": "100644",
-      "sha256": "107fa1aa16d1b85254893c4f9b972fcceeb70581dfc1fcc2461d723df01b66d7"
+      "sha256": "8e1f5a41f44e157628bbae851511e34e4e3da8d6193ea257b57c0871cc2364b3"
     },
     {
       "path": "backend/prisma/migrations/20261109150400_tenant_health_source_authority_backfill/migration.sql",
@@ -884,27 +884,27 @@
     {
       "path": "backend/prisma/migrations/20261113021500_tenant_health_tenant_deletion_tombstone/migration.sql",
       "mode": "100644",
-      "sha256": "efb9ee3db27556af643e6dcc421ed6738cd54da616f822aa04a507eb24f78c8f"
+      "sha256": "bdce7b35de84ab2cc766b840489a438360cc15bd2382a6d61fdbef1c8309c3d6"
     },
     {
       "path": "backend/prisma/migrations/20261113031300_tenant_health_audit_source_revision/migration.sql",
       "mode": "100644",
-      "sha256": "ff87eac71fbd84aef782c63b415b405f8fb323a0f818a0a4fc2eb6c6b24d828b"
+      "sha256": "7dc2812f03a20bcfa4b22cc7ce4de4da70d46980c66a8ba27e92831adbdb4e75"
     },
     {
       "path": "backend/prisma/migrations/20261113144000_tenant_health_authority_on_tenant_insert/migration.sql",
       "mode": "100644",
-      "sha256": "32905bc2628d3c75f015ee819812164299ded402e2ece4e45ff8f18d91865a0a"
+      "sha256": "9c77445aab00277ef70415316aae8e5435c07adf7f7fa2bb982826ff02131ee2"
     },
     {
       "path": "backend/prisma/migrations/20261113170000_tenant_health_reconciliation_marker/migration.sql",
       "mode": "100644",
-      "sha256": "1d7aa9c81cd8712db3484eab6295f447517ed41fa2864adc17963ce2a1a66a1c"
+      "sha256": "7ae8fb81a1ca8d7f4ef2b20c6d65ffd3fbd47836519f742485a9a7dc1fafec2e"
     },
     {
       "path": "backend/prisma/migrations/20261114191500_tenant_health_sync_state_source_revision/migration.sql",
       "mode": "100644",
-      "sha256": "21db5c3ed2e3d5494f6672485066af661226c06f4226ac6d8054eb6171d727e8"
+      "sha256": "687b5b88bd867280f80e5b8780b3c7bf64658346ae2a3cb50350de54355542e5"
     },
     {
       "path": "backend/prisma/migrations/20261114233000_tenant_health_writer_row_security_guard/migration.sql",
@@ -914,12 +914,12 @@
     {
       "path": "backend/prisma/migrations/20261115003500_tenant_health_truncate_refusal/migration.sql",
       "mode": "100644",
-      "sha256": "d22274cd4d651181bb8eb9616e04bfd3960b3c2d3e94ef3095541e37af098d78"
+      "sha256": "c62a5d954eb1f35f2d6695c2bcd63a12a8ac716670d389e5126e8c3c17918896"
     },
     {
       "path": "backend/prisma/migrations/20261116024500_tenant_health_input_snapshot_source_revision/migration.sql",
       "mode": "100644",
-      "sha256": "be5b556f4255fd6dd4994c481d0306f1e648e902c7f369e5a9b513bd48782fe6"
+      "sha256": "2d1ad1afe06f2bc8ad6919e6310fd869d51f266692872cdd1b4792f2499db100"
     },
     {
       "path": "backend/prisma/migrations/20261126210000_m365_audit_attempt_observation/migration.sql",
@@ -929,7 +929,7 @@
     {
       "path": "backend/prisma/migrations/20261130190000_tenant_health_source_invalidation_log/migration.sql",
       "mode": "100644",
-      "sha256": "5cdc4d8b0b4a40c4fd4dc5f1199c7d9783947b5ede97d077a00cfccb0e07fe6f"
+      "sha256": "337cb07267db3534d86dffc9c55a64fbfd21930e3c4eaeb0368e9979e519d8a3"
     },
     {
       "path": "backend/prisma/migrations/20261130190100_tenant_health_lifecycle_discards_pending/migration.sql",
@@ -939,22 +939,22 @@
     {
       "path": "backend/prisma/migrations/20261130190200_tenant_health_remaining_input_writers/migration.sql",
       "mode": "100644",
-      "sha256": "e91fc418fe614d6a5bcc60e13aeaa07104507e74d0333d869cf2a0d620dd73e4"
+      "sha256": "415f62952f3f7a4908daae4ee580d19fae33d488c3da756c0fd6290d45580a8c"
     },
     {
       "path": "backend/prisma/migrations/20261130190300_tenant_health_fold_coherence_and_retrofit/migration.sql",
       "mode": "100644",
-      "sha256": "fb86b79384a5dd61960528edbf0b48710a0498eec9f11ee8859525fb2db0c651"
+      "sha256": "8e4fe6461be8274e33521ddba65f58392fd879c78de4119638e76fc3f84e96a4"
     },
     {
       "path": "backend/prisma/migrations/20261130190400_tenant_health_fold_headroom_reserve/migration.sql",
       "mode": "100644",
-      "sha256": "f938dba145df8ec258571804de9fa21af20603eeb56d47da41fb6a58fb712756"
+      "sha256": "634415d9b7453e89a0f38f3dc34d44e6005bfccbc667348f5ca1d8dc39b1f1f2"
     },
     {
       "path": "backend/prisma/migrations/20261203120000_tenant_health_fold_headroom_floor/migration.sql",
       "mode": "100644",
-      "sha256": "30d12f2f7f411f2915b2193d68abc16b33745da3e5aeec5e1fa95aa1350a2375"
+      "sha256": "d522a875b0e7e34b3630400127bee7172f38b0a4f20f10263b8abdb804362e86"
     },
     {
       "path": "backend/prisma/migrations/migration_lock.toml",
