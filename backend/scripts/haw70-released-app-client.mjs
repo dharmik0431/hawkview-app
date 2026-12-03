@@ -696,6 +696,9 @@ export class Haw70ReleasedAppClient {
    * @param input.driverPath   defaults to this module's own sibling, so the
    *                           launch derivation resolves it from real bytes.
    * @param input.spawn        injected by the controls; the real one by default.
+   * @param input.instrumentation  candidate only: 'capture' or 'none', passed as
+   *                           --instrumentation when given and omitted otherwise,
+   *                           so every launch that does not name it is unchanged.
    */
   static async start(input) {
     const {
@@ -708,6 +711,7 @@ export class Haw70ReleasedAppClient {
       secrets = [],
       role = 'released',
       candidateClientDigest,
+      instrumentation,
     } = input
     // THE ROLE IS CLOSED. The released role is the original witness's and is
     // passed exactly as before (no flag); the candidate role is named, and
@@ -717,9 +721,14 @@ export class Haw70ReleasedAppClient {
     if (role === 'candidate' && !/^[0-9a-f]{64}$/.test(candidateClientDigest ?? '')) {
       throw new Error('the candidate role needs the derived client digest')
     }
+    if (instrumentation !== undefined
+      && (role !== 'candidate' || (instrumentation !== 'capture' && instrumentation !== 'none'))) {
+      throw new Error('instrumentation is named only for the candidate, as capture or none')
+    }
     const child = spawn(execPath,
       ['--import', 'tsx', driverPath, '--app-root', appRoot, '--receipt', receiptPath,
-        ...(role === 'candidate' ? ['--role', 'candidate', '--candidate-client', candidateClientDigest] : [])],
+        ...(role === 'candidate' ? ['--role', 'candidate', '--candidate-client', candidateClientDigest] : []),
+        ...(instrumentation === undefined ? [] : ['--instrumentation', instrumentation])],
       { cwd: appRoot, stdio: ['pipe', 'pipe', 'pipe'],
         env: { ...env, SCHEDULER_SHARED_SECRET: schedulerSecret } })
     const application = new Haw70ReleasedAppClient(child, now, [schedulerSecret, ...secrets])

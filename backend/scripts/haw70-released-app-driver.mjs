@@ -55,6 +55,26 @@ const receiptPath = argument('receipt');
  */
 const role = argument('role') ?? 'released';
 if (role !== 'released' && role !== 'candidate') throw new Error('--role must be released or candidate');
+/**
+ * THE MEASUREMENT INSTRUMENTATION, NAMED AT LAUNCH. `capture` is the default
+ * and what every launch without the flag gets: the candidate's pg capture seam
+ * (below) and, in every role, the transaction hold. `none` is candidate-only
+ * and installs NEITHER -- no wrapper on pg's Client.query or Pool.connect and
+ * no Proxy around prisma.$transaction -- so the process serves through the
+ * application's own request path, its logging included, carrying nothing of
+ * this witness but what every role carries: the network policy, the startup
+ * lifecycle and the provider seams. Such a process cannot open a capture, park
+ * a transaction or report pool counters; the parent measures it from outside
+ * and proves its work complete from the database. `ready` reports what was
+ * actually installed, so the parent asserts the mode rather than assuming it.
+ */
+const instrumentationMode = argument('instrumentation') ?? 'capture';
+if (instrumentationMode !== 'capture' && instrumentationMode !== 'none') {
+  throw new Error('--instrumentation must be capture or none');
+}
+if (instrumentationMode === 'none' && role !== 'candidate') {
+  throw new Error('only the candidate runs without instrumentation');
+}
 if (typeof appRoot !== 'string' || !isAbsolute(appRoot)) throw new Error('--app-root must be absolute');
 if (typeof receiptPath !== 'string' || !isAbsolute(receiptPath)) throw new Error('--receipt must be absolute');
 if (process.cwd() !== appRoot) throw new Error('the driver must run with cwd at the materialized app root');
@@ -443,6 +463,8 @@ const serializeHaw70Values = (params) => (Array.isArray(params) ? params.map((va
     : Buffer.isBuffer(value) ? `\\x${value.toString('hex')}` : value)) : []);
 let capture = null;
 const instrumentation = { installed: false, poolMax: null };
+/** Whether the transaction hold wraps the application's client in this process. */
+let holdInstalled = false;
 async function installInstrumentation() {
   if (instrumentation.installed) throw new Error('instrumentation is one-shot');
   instrumentation.installed = true;
@@ -476,11 +498,13 @@ async function installInstrumentation() {
         if (active.shapes.size >= HAW70_CAPTURE_SHAPES) { active.statementsUnshaped += 1; return; }
         let firstValues = serializeHaw70Values(params);
         let valuesRetained = true;
+        let valuesChars = 0;
         try {
-          if (JSON.stringify(firstValues).length > HAW70_CAPTURE_VALUES_BYTES) { firstValues = null; valuesRetained = false; }
-        } catch { firstValues = null; valuesRetained = false; }
+          valuesChars = JSON.stringify(firstValues).length;
+          if (valuesChars > HAW70_CAPTURE_VALUES_BYTES) { firstValues = null; valuesRetained = false; valuesChars = 0; }
+        } catch { firstValues = null; valuesRetained = false; valuesChars = 0; }
         shape = { text: key, count: 0, totalMs: 0, maxMs: 0, rows: 0, returned: 0, bytesRead: 0, bytesWritten: 0,
-          errors: 0, errorCodes: new Set(), firstValues, valuesRetained, pids: new Set() };
+          errors: 0, errorCodes: new Set(), firstValues, valuesRetained, valuesChars, pids: new Set() };
         active.shapes.set(key, shape);
       }
       const results = Array.isArray(result) ? result : result ? [result] : [];
@@ -642,7 +666,7 @@ async function construct() {
     // THE CANDIDATE'S MEASUREMENT SEAM, installed before Nest constructs the
     // pool so every connection the application opens is observed. Inert
     // until `captureBegin`; it changes no argument and no result.
-    if (role === 'candidate') await installInstrumentation();
+    if (role === 'candidate' && instrumentationMode === 'capture') await installInstrumentation();
     // THE RELEASED fetchGraphPage IS REPLACED, and the transport re-states its
     // body: the lifecycle checks before and after, the Authorization and
     // Accept defaults, the 4th argument (method, body, headers, accepted
@@ -704,7 +728,10 @@ async function construct() {
   await lifecycle.phase('providers', async () => {
     const { PrismaService } = await released('prisma/prisma.service.js');
     const prisma = app.get(PrismaService);
-    installHold(prisma);
+    if (instrumentationMode === 'capture') {
+      installHold(prisma);
+      holdInstalled = true;
+    }
     state.prisma = prisma;
     state.sync = app.get(SyncClass);
   });
@@ -723,6 +750,7 @@ async function construct() {
     target: { candidateCommit: target.candidateCommit, releasedCommit: target.releasedCommit },
     oldClientFileCount: receipt.generatedClient.fileCount,
     denialScope: denial.scope,
+    instrumentation: { mode: instrumentationMode, pgCapture: instrumentation.installed, transactionHold: holdInstalled },
     listening: true,
     providersAcquired: ['prisma', 'sync'],
     phases: lifecycle.evidence().completed,
@@ -797,6 +825,7 @@ const operations = {
   },
   /** Arm a hold on ONE relation and scope. */
   async armHold({ relation, organizationId, customerTenantId, at }) {
+    if (!holdInstalled) throw new Error('no transaction hold is installed in this process');
     if (hold) throw new Error('a hold is already armed');
     if (relation === 'publication') {
       if (role !== 'candidate') throw new Error('only the candidate publishes; a publication hold is candidate-only');
@@ -881,6 +910,7 @@ const operations = {
     const baseline = memorySample();
     capture = {
       label, startedAt: performance.now(), baseline, peak: { ...baseline }, samples: 0,
+      peakRssSample: { ...baseline, sample: 0, atMs: 0, source: 'baseline' },
       shapes: new Map(), statementsIssued: 0, statementCount: 0, statementsUnshaped: 0, uninstrumented: 0,
       inFlight: 0, peakInFlight: 0, sockets: new Map(),
       checkedOut: 0, peakCheckedOut: 0, peakWaiting: 0, peakCheckoutWaitMs: 0, peakTotal: 0, connectRequests: 0,
@@ -891,6 +921,10 @@ const operations = {
       if (!capture) return;
       const now = memorySample();
       capture.samples += 1;
+      if (now.rss > capture.peak.rss) {
+        capture.peakRssSample = { ...now, sample: capture.samples, atMs: performance.now() - capture.startedAt,
+          source: 'interval' };
+      }
       for (const key of Object.keys(now)) capture.peak[key] = Math.max(capture.peak[key], now[key]);
     };
     capture.timer = setInterval(sample, 20);
@@ -934,6 +968,10 @@ const operations = {
     inFlightAtClose: closing.inFlight, checkedOutAtClose: closing.checkedOut };
     clearInterval(closing.timer);
     const end = memorySample();
+    if (end.rss > closing.peak.rss) {
+      closing.peakRssSample = { ...end, sample: closing.samples + 1, atMs: performance.now() - closing.startedAt,
+        source: 'end' };
+    }
     for (const key of Object.keys(end)) closing.peak[key] = Math.max(closing.peak[key], end[key]);
     capture = null;
     let socketRead = 0;
@@ -950,7 +988,7 @@ const operations = {
         statementsShaped: shaped, statementsUnshaped: closing.statementsUnshaped,
         accounted: shaped + closing.statementsUnshaped === closing.statementCount },
       memory: { baseline: closing.baseline, sampledPeak: closing.peak, end, samples: closing.samples,
-        sampleIntervalMs: 20 },
+        sampleIntervalMs: 20, peakRssSample: closing.peakRssSample },
       pool: { configuredMax: instrumentation.poolMax, peakCheckedOut: closing.peakCheckedOut,
         checkedOutAtEnd: closing.checkedOut, peakWaiting: closing.peakWaiting,
         peakCheckoutWaitMs: closing.peakCheckoutWaitMs, peakTotal: closing.peakTotal,
@@ -959,15 +997,26 @@ const operations = {
       database: { statementCount: closing.statementCount, distinctShapes: closing.shapes.size,
         statementsUnshaped: closing.statementsUnshaped, uninstrumented: closing.uninstrumented,
         peakInFlight: closing.peakInFlight, socketsObserved: closing.sockets.size,
-        socketBytesRead: socketRead, socketBytesWritten: socketWritten },
+        socketBytesRead: socketRead, socketBytesWritten: socketWritten,
+        // WHAT THE OBSERVER ITSELF HELD at the close, as lengths only: every
+        // distinct SQL text and every retained first-values serialization.
+        retained: [...closing.shapes.values()].reduce((sum, shape) => ({
+          textChars: sum.textChars + shape.text.length, valueChars: sum.valueChars + shape.valuesChars,
+          valuesDropped: sum.valuesDropped + (shape.valuesRetained ? 0 : 1) }),
+        { textChars: 0, valueChars: 0, valuesDropped: 0 }) },
       shapes: [...closing.shapes.values()].map((shape) => ({ ...shape, errorCodes: [...shape.errorCodes],
         pids: [...shape.pids].sort((a, b) => a - b) })),
     };
   },
-  /** An instantaneous sample, outside any window: memory and the pool's own counters. */
+  /**
+   * An instantaneous sample, outside any window: memory, the pool's configured
+   * maximum when the capture seam saw it (null without instrumentation), the
+   * mode this process runs in, and the bytes its stdout still has queued.
+   */
   async metrics() {
     if (role !== 'candidate') throw new Error('metrics are candidate-only');
-    return { memory: memorySample(), poolMax: instrumentation.poolMax, captureOpen: capture !== null };
+    return { memory: memorySample(), poolMax: instrumentation.poolMax, captureOpen: capture !== null,
+      instrumentation: instrumentationMode, stdoutQueuedBytes: process.stdout.writableLength ?? null };
   },
   async outboundAttempts() { return { attempts: denial.attempts(), denied: denial.denied() }; },
   /**

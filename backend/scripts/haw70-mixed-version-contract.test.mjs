@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -1470,6 +1471,361 @@ test('the rollout and fleet witness keep the reviewed boundaries in their review
   assert.ok(deployCall < cleanup);
   assert.equal(/\bassert\./.test(code.sequel.slice(deployCall, refusal)), false,
     'no assertion may run before the cleanup is observed');
+});
+
+test('the fleet gates the endpoint in an uninstrumented arm, keeps the detailed arm\'s evidence, and says which is which', () => {
+  const at = (source, needle, from = 0) => {
+    const index = source.indexOf(needle, from);
+    assert.ok(index >= 0, `missing: ${needle}`);
+    return index;
+  };
+  // A brace-less control header: `if (...)`, `for (...)`, `while (...)` with nothing after its
+  // condition, a bare `else`, or a condition still open at the end of the line.
+  const controlHeader = (line) => {
+    const head = line.match(/^\s*(?:(?:\}\s*)?else\s*$|(?:\}\s*)?(?:else\s+)?(?:if|for)\s*\(|while\s*\()/);
+    if (head === null) return false;
+    if (/else\s*$/.test(head[0])) return true;
+    let depth = 0;
+    for (let i = head[0].length - 1; i < line.length; i += 1) {
+      if (line[i] === '(') depth += 1;
+      else if (line[i] === ')' && (depth -= 1) === 0) return line.slice(i + 1).trim() === '';
+    }
+    return true;
+  };
+  // A statement on its own line: only indentation before it, so nothing on its line conditions it,
+  // and the line before is not a brace-less control header that conditions it from there.
+  const ownLine = (source, index) => {
+    const start = source.lastIndexOf('\n', index - 1) + 1;
+    const prefix = source.slice(start, index);
+    assert.match(prefix, /^ *$/, `not on its own line: ${prefix}${source.slice(index, index + 60)}`);
+    const previous = source.slice(0, Math.max(start - 1, 0)).split('\n').findLast((line) => line.trim() !== '') ?? '';
+    assert.equal(controlHeader(previous), false, `conditioned by the line before: ${previous.trim()}`);
+    return prefix;
+  };
+  // The header test itself, on the forms it must tell apart.
+  for (const header of ['          if (gateCurrency)', '  } else if (capturing)', '    else', '    for (const x of y)',
+    '    while (busy)', '    if (a &&']) assert.equal(controlHeader(header), true, header);
+  for (const statement of ['    if (capturing) {', '    if (x) throw y', '    } else {', '    for (const x of y) run(x)',
+    '    const kept = await settle(null, 0)', '    primary = { error }', '    } while (busy)']) {
+    assert.equal(controlHeader(statement), false, statement);
+  }
+  assert.equal(controlHeader('    } else'), true, 'a bare else after a closing brace');
+  // (1) THE DRIVER installs neither seam without instrumentation, refuses the
+  // mode outside the candidate, and reports what it actually installed.
+  assert.match(code.driver, /if \(instrumentationMode === 'none' && role !== 'candidate'\) \{/);
+  assert.equal([...code.driver.matchAll(/await installInstrumentation\(\)/g)].length, 1, 'one capture installation');
+  assert.match(code.driver,
+    /if \(role === 'candidate' && instrumentationMode === 'capture'\) await installInstrumentation\(\);/);
+  assert.equal([...code.driver.matchAll(/^\s+installHold\(prisma\);$/gm)].length, 1, 'one hold installation');
+  assert.match(code.driver,
+    /if \(instrumentationMode === 'capture'\) \{\s*\n\s*installHold\(prisma\);\s*\n\s*holdInstalled = true;\s*\n\s*\}/);
+  assert.match(code.driver, /instrumentation: \{ mode: instrumentationMode, pgCapture: instrumentation\.installed, transactionHold: holdInstalled \},/);
+  const armHold = at(code.driver, '  async armHold({ relation, organizationId, customerTenantId, at }) {');
+  assert.equal(code.driver.indexOf("if (!holdInstalled) throw new Error('no transaction hold is installed in this process');",
+    armHold), code.driver.indexOf('\n', armHold) + 5, 'a hold refuses first when no hold wraps the client');
+  // The capture's own memory record keeps its peaks and adds the rss peak's sample.
+  assert.match(code.driver, /sampleIntervalMs: 20, peakRssSample: closing\.peakRssSample \}/);
+  // (2) THE CLIENT passes the flag only when it is named, so other launches are unchanged.
+  assert.match(code.client, /\.\.\.\(instrumentation === undefined \? \[\] : \['--instrumentation', instrumentation\]\)\],/);
+  // (3) THE ARMS: lightweight, then detailed, each launched as named and held to what it reports.
+  const lightweight = at(code.sequel, "const lightweight = await measureArm('none')");
+  const detailed = at(code.sequel, "await measureArm('capture')", lightweight);
+  assert.equal(code.sequel.split('await measureArm(').length - 1, 2, 'exactly two arms');
+  // ADJACENT: nothing between the arms, so no lightweight verdict is asserted before the detailed
+  // arm has produced its evidence, and a memory verdict is read once, by the gate.
+  assert.match(code.sequel, /const lightweight = await measureArm\('none'\)\s*\n\s*let detailedFailure: unknown = null\s*\n\s*try \{\s*\n\s*await measureArm\('capture'\)\s*\n\s*\} catch \(error\) \{\s*\n\s*detailedFailure = error\s*\n\s*\}/);
+  assert.equal((code.sequel.match(/\.pass\b/g) ?? []).length, 1, 'a memory verdict is read once, by the gate');
+  assert.match(code.sequel, /candidateClientDigest: candidateClient\.client\.digest,\s*\n\s*instrumentation: mode \}\)/);
+  assert.match(code.sequel, /candidateSource: candidateSource\.digest, instrumentation: mode \}\)/);
+  assert.match(code.sequel,
+    /assert\.deepEqual\(ready\.instrumentation, \{ mode, pgCapture: mode === 'capture', transactionHold: mode === 'capture' \},/);
+  // (4) ONE WINDOW, SETTLED ONCE: the test signal checked immediately before
+  // the window opens and again immediately before its requests; the parent's
+  // instrument in both arms and the capture only when capturing; the closed
+  // /proc window retained and printed before any later read is awaited, each
+  // later read classified on its own; nothing thrown or asserted before the
+  // telemetry except a capture that could not open or a cancellation, each
+  // after its window settled.
+  const pollStart = at(code.sequel, 'const poll = async (label: string, concurrent: number, gateCurrency: boolean) => {');
+  const pollBody = code.sequel.slice(pollStart, at(code.sequel, "const first = await poll('poll 1, publish', 1, true)", pollStart));
+  const open = at(pollBody, 'const window = openHaw70ProcWindow(candidate.pid)');
+  const windowCheck = at(pollBody, "stillRunning(`the ${arm} arm's ${label} window`)");
+  assert.match(pollBody.slice(windowCheck, open), /^stillRunning\(`the \$\{arm\} arm's \$\{label\} window`\)\s*$/,
+    'a window checks the test signal after its last preparatory read, immediately before it opens');
+  assert.equal(ownLine(pollBody, windowCheck), ownLine(pollBody, open), 'the window check stands unconditioned beside the open');
+  // NOTHING ELSE THROWS INSIDE AN OPEN WINDOW: the window check, before the open, is a window's
+  // only stillRunning; the request check is its only cancellation; nothing returns early.
+  assert.equal(pollBody.split('stillRunning(').length - 1, 1, 'no other cancellation check inside a window');
+  const settleAt = at(pollBody, 'const settle = async (capture: any, issued: number) => {', open);
+  const settleBody = pollBody.slice(settleAt, at(pollBody, '\n          }\n', settleAt));
+  const once = at(settleBody, 'if (settled) throw');
+  const closed = at(settleBody, 'const memory = closeHaw70ProcWindow(window, ceilings.rssGrowthMiB)', once);
+  const retained = at(settleBody, 'result.windows.push({ label, memory, inChildGrowthMiB, issued })', closed);
+  const printed = at(settleBody, 'diagnostic(`fleet ${arm} ${label} process (${standing}):', retained);
+  assert.match(settleBody.slice(printed),
+    /^[^\n]*pid=\$\{candidate\.pid\}`\s*\n\s*\+ ` requests=\$\{issued\}`\s*\n[^\n]*describeHaw70ProcMemory\(memory, ceilings\.rssGrowthMiB\)/);
+  // SETTLED ONCE by construction: the guard, its mark and the close are one sequence, and the
+  // retention and the print each stand on their own line, unconditioned.
+  assert.match(settleBody, /if \(settled\) throw new Error\(`\$\{label\}: a window settles once`\)\s*\n\s*settled = true\s*\n\s*const memory = closeHaw70ProcWindow\(window, ceilings\.rssGrowthMiB\)/);
+  // Both at the settle's own depth: the indentation of its once-mark, which the regex above
+  // fixes as the settle's first statements, so no braced block can hold either.
+  const settleDepth = ownLine(settleBody, at(settleBody, 'settled = true', once));
+  assert.equal(ownLine(settleBody, retained), settleDepth, 'the verdict is retained in every window');
+  assert.equal(ownLine(settleBody, printed), settleDepth, 'and its process line queued in every window');
+  assert.equal(settleDepth, `${ownLine(code.sequel, code.sequel.indexOf('const settle = async (capture: any, issued: number) => {'))}  `,
+    'the once-mark is a statement of the settle itself');
+  // The capture is read without trusting its shape until the verdict is printed: every read
+  // before that point is optional all the way down, and none precedes the close.
+  const captureReads = settleBody.slice(0, printed).replace('const settle = async (capture: any, issued: number) => {', '')
+    .match(/\bcapture\b[\w?.!\[\]]*/g) ?? [];
+  assert.deepEqual(captureReads, ['capture?.memory?.sampledPeak?.rss', 'capture?.memory?.baseline?.rss'],
+    'the capture is read without trusting its shape until the verdict is retained and printed');
+  assert.ok(settleBody.indexOf('capture?.memory?.sampledPeak?.rss') > closed, 'and only after the window closed');
+  assert.ok(settleBody.search(/\bawait\b/) > printed, 'nothing is awaited before the closed window is retained and printed');
+  for (const read of ["await evidence(() => measured.send('metrics'))", 'await evidence(() => fleetHistory())',
+    'await evidence(() => fleetAuthority())']) at(settleBody, read, printed);
+  assert.equal(/\bawait (?!evidence\()/.test(settleBody), false, 'every later read is classified on its own');
+  const begin = at(pollBody, "await measured.send('captureBegin', { label })", settleAt);
+  assert.ok(pollBody.lastIndexOf('if (capturing) {', begin) > settleAt, 'a capture opens only when capturing');
+  assert.equal(code.sequel.split("send('captureBegin'").length - 1, 1, 'and nowhere else');
+  const openFailed = at(pollBody, 'const kept = await settle(null, 0)', begin);
+  const rethrow = at(pollBody, 'throw error', openFailed);
+  const openFailedLine = at(pollBody,
+    'diagnostic(`fleet ${arm} ${label} capture: could not open, so no request was issued;`', openFailed);
+  assert.ok(openFailedLine < rethrow, 'a capture that could not open is printed before it is rethrown');
+  assert.equal(ownLine(pollBody, openFailedLine), ownLine(pollBody, openFailed), 'and printed unconditioned');
+  const requests = at(pollBody, 'const outcomes = await Promise.allSettled(', rethrow);
+  // NO REQUEST AFTER CANCELLATION: the last check sits immediately before the
+  // requests, after every await that prepares them, and a cancelled window is
+  // settled -- its verdict kept and printed -- before the cancellation is thrown.
+  const requestCheck = at(pollBody, "const cancelled = cancellation(`the ${arm} arm's ${label} requests`)", rethrow);
+  assert.match(pollBody.slice(requestCheck, requests),
+    /^const cancelled = cancellation\(`the \$\{arm\} arm's \$\{label\} requests`\)\s*\n\s*if \(cancelled !== null\) \{\s*\n\s*const kept = await settle\(null, 0\)\s*\n\s*diagnostic\(`fleet \$\{arm\} \$\{label\} cancelled: no request was issued;`\s*\n\s*\+ ` instrumentation=\$\{mode\} \$\{kept\.evidenceLine\}`\)\s*\n\s*throw cancelled\s*\n\s*\}\s*$/,
+    'the requests check the signal immediately before they are issued, and a cancelled window settles first');
+  assert.equal(ownLine(pollBody, requestCheck), ownLine(pollBody, requests), 'the request check stands unconditioned');
+  assert.equal(pollBody.split('cancellation(').length - 1, 1, 'the request check is the only cancellation inside a window');
+  const quiet = at(pollBody, 'quiet = await catalogQuiet(f.observer)', requests);
+  const settledAt = at(pollBody, 'const kept = await settle(capture, concurrent)', quiet);
+  assert.equal(pollBody.split('await settle(').length - 1, 3, 'a window settles at one of three exclusive points');
+  const settleEnd = settleAt + settleBody.length;
+  assert.equal(/\breturn\b/.test(pollBody.slice(open, settleAt) + pollBody.slice(settleEnd, settledAt)), false,
+    'nothing returns between the open and the settlement');
+  // AN AWAIT THAT REJECTS IS A THROW: the open window awaits exactly its capture open, its two
+  // early settlements, its requests, its capture close and its catalog read, and each that can
+  // reject is caught and kept, so the window always reaches its settlement.
+  const windowRegion = pollBody.slice(open, settleAt) + pollBody.slice(settleEnd, settledAt);
+  assert.equal((windowRegion.match(/\bawait\b/g) ?? []).length, 6, 'no other await inside an open window');
+  assert.match(windowRegion, /if \(capturing\) \{\s*\n\s*try \{\s*\n\s*await measured\.send\('captureBegin', \{ label \}\)\s*\n\s*\} catch \(error\) \{\s*\n\s*const kept = await settle\(null, 0\)/);
+  assert.match(windowRegion, /const outcomes = await Promise\.allSettled\(/);
+  assert.match(windowRegion, /if \(capturing\) \{\s*\n\s*try \{\s*\n\s*capture = await measured\.send\('captureEnd', \{ drainMs: 10_000, quietMs: 50 \}\)\s*\n\s*\} catch \(error\) \{\s*\n\s*closeFailure = error\s*\n\s*\}\s*\n\s*\}/);
+  assert.match(windowRegion, /\n\s*try \{ quiet = await catalogQuiet\(f\.observer\) \} catch \(error\) \{ quietFailure = error \}\n/);
+  // THE POLL'S OWN STATEMENTS stand at the poll's own depth, which its header fixes, so no braced
+  // block holds the child's first edge read, the window's check, open or settlement, the
+  // telemetry, the catalog proof or the row counts.
+  const pollDepth = `${ownLine(code.sequel, pollStart)}  `;
+  const childBeforeAt = at(pollBody, "const childBefore = await evidence(() => measured.send('metrics'))");
+  assert.ok(childBeforeAt < windowCheck, "the child's first edge read precedes the window");
+  for (const anchor of ["const childBefore = await evidence(() => measured.send('metrics'))",
+    "stillRunning(`the ${arm} arm's ${label} window`)", 'const window = openHaw70ProcWindow(candidate.pid)',
+    'const kept = await settle(capture, concurrent)', 'diagnostic(`fleet ${arm} ${label}: instrumentation=${mode} ${kept.evidenceLine};',
+    'const responses = settledResponses', 'assert.equal(quiet!.quiet, true,', 'diagnostic(`fleet ${arm} ${label} rows: ']) {
+    assert.equal(ownLine(pollBody, at(pollBody, anchor)), pollDepth, `at the poll's own depth: ${anchor}`);
+  }
+  // THE CHILD'S EDGE READS are printed in both arms: the gated arm's only heap, external and
+  // ArrayBuffers figures. The detailed arm's database and pool ledger is printed too.
+  assert.match(settleBody,
+    /const evidenceLine = `\$\{describeChildMemory\(childBefore\.read \? childBefore\.value : undefined,\s*\n\s*childAfter\.read \? childAfter\.value : undefined\)\} stdoutLines=/);
+  at(pollBody, 'diagnostic(`fleet ${arm} ${label} ledger: db dbSocketIn=${capture.database.socketBytesRead}B`');
+  const telemetry = at(pollBody, 'diagnostic(`fleet ${arm} ${label}: instrumentation=${mode} ${kept.evidenceLine};', settledAt);
+  assert.equal(ownLine(pollBody, telemetry), ownLine(pollBody, settledAt), 'the telemetry is printed in both arms');
+  assert.equal(pollBody.slice(open, telemetry).match(/\bthrow\b/g).length, 3,
+    'before the telemetry, only the settle-once guard, the rethrow of a capture that could not open, and a cancellation');
+  assert.equal(/\bthrow\b/.test(pollBody.slice(0, open)), false);
+  assert.equal(/\bassert\./.test(pollBody.slice(0, telemetry)), false, 'no assertion of the window precedes its telemetry');
+  assert.match(pollBody.slice(settledAt, telemetry),
+    /const captureText = \(\): string => \{\s*\n\s*try \{[\s\S]*\} catch \(error\) \{\s*\n\s*return `in-process capture: unreadable/,
+    'a capture of an unexpected shape is reported, never thrown in place of the primary failure');
+  // THE PRIMARY ORDER: the requests, the capture, the catalog, missing evidence, then the assertions.
+  const httpThrow = at(pollBody, 'throw new AggregateError(', telemetry);
+  const closeThrow = at(pollBody, 'if (closeFailure !== null) throw closeFailure', httpThrow);
+  const quietThrow = at(pollBody, 'if (quietFailure !== null) throw quietFailure', closeThrow);
+  const missingThrow = at(pollBody, "throw new Error(`${label}: the window's own evidence is incomplete", quietThrow);
+  assert.ok(pollBody.search(/\bassert\./) > missingThrow, 'missing evidence is refused before any assertion reads it');
+  assert.match(pollBody, /if \(kept\.unread\.length > 0\) \{\s*\n\s*throw new Error\(`\$\{label\}: the window's own evidence is incomplete/,
+    'missing evidence is refused whenever any read is missing');
+  // THE CATALOG PROOF IS ASSERTED IN BOTH ARMS: the lightweight arm's only completion proof
+  // without an observer, after missing evidence and at the poll body's own indentation.
+  const responsesAt = at(pollBody, 'const responses = settledResponses', missingThrow);
+  const proof = at(pollBody, 'assert.equal(quiet!.quiet, true,', missingThrow);
+  assert.equal(ownLine(pollBody, proof), ownLine(pollBody, responsesAt), 'the catalog proof is asserted in both arms');
+  // THE ROW COUNTS ARE PRINTED IN BOTH ARMS, from the served rows, before the currency gate.
+  const rowsLine = at(pollBody, 'diagnostic(`fleet ${arm} ${label} rows: ', at(pollBody, 'for (const response of responses) {', proof));
+  assert.match(pollBody.slice(rowsLine),
+    /^diagnostic\(`fleet \$\{arm\} \$\{label\} rows: notCurrent=\$\{notCurrent\} publicationUnavailable=\$\{unavailable\};`\s*\n\s*\+ ` audit \$\{\[\.\.\.auditStatuses\]\.map\(\(\[key, n\]\) => `\$\{key\}=\$\{n\}`\)\.join\(','\)\}`\)\s*\n\s*if \(gateCurrency\) \{/,
+    'the row counts are printed whole, immediately before the currency gate');
+  assert.equal(ownLine(pollBody, rowsLine), ownLine(pollBody, responsesAt), 'and printed in both arms');
+  assert.equal(pollBody.split('notCurrent=${notCurrent}').length - 1, 1, 'once per window');
+  // A lower-ranked failure is still described in the telemetry, redacted, when a higher one is thrown.
+  const telemetryText = pollBody.slice(telemetry, httpThrow);
+  assert.match(pollBody.slice(settledAt, httpThrow), /the close failed: \$\{closeFailure === null \? 'nothing returned'\s*\n\s*: describeHaw70Failure\(closeFailure, secrets\(\)\)\}/);
+  assert.match(telemetryText, /describeHaw70Failure\(quietFailure, secrets\(\)\)/);
+  // THE HTTP LEDGER keeps every field the predecessor printed, in both arms.
+  for (const field of ['; http issued=${concurrent} settled=${outcomes.length} rejected=${rejected.length}',
+    '${response.status} ${response.latencyMs.toFixed(0)}ms', 'body=${response.payloadBytes}B',
+    'clientSocketIn=${response.socketRead}B', 'clientSocketOut=${response.socketWritten}B',
+    "encoding=${response.contentEncoding ?? 'identity'}",
+    "framing=${response.contentLength === null ? `chunked:${response.transferEncoding}` : 'length'}"]) {
+    at(telemetryText, field);
+  }
+  // THE CAPTURE WINDOW'S OWN PAIRS, baseline to sampled peak, as the predecessor printed them, in the
+  // detailed arm. The reading at the rss peak and the parent's /proc measure other points.
+  const captureLedger = pollBody.slice(at(pollBody, '`in-process capture (observer-inclusive', settledAt), telemetry);
+  for (const field of ['rss ${mib(capture.memory.baseline.rss)}->${mib(capture.memory.sampledPeak.rss)}',
+    'heapUsed ${mib(capture.memory.baseline.heapUsed)}->${mib(capture.memory.sampledPeak.heapUsed)}MiB']) {
+    at(captureLedger, field);
+  }
+  // EACH VERDICT SAYS WHAT IT IS: the gate, or a report that includes the observer.
+  assert.match(code.sequel, /const standing = capturing \? 'observer-inclusive, reported, not gated' : 'no observer installed, gated'/);
+  // THE CATALOG CHECK decides from the server's own state_change, not from the instants it read.
+  const quietDefinition = at(code.sequel, 'async function catalogQuiet(');
+  const quietBody = code.sequel.slice(quietDefinition, code.sequel.indexOf('\n}\n', quietDefinition));
+  assert.match(quietBody, /^async function catalogQuiet\(observer: pg\.Client, boundMs = 10_000, quietMs = 150\)/,
+    'a session is settled only after 150 ms of the server\'s own state_change, within a 10 s bound');
+  assert.match(quietBody, /GROUP BY 1, 2, 3 ORDER BY 1, 2, 3`, \[FIXTURE_APPLICATIONS, quietMs\]\)/,
+    'the interval bound to $2 is the quiet interval itself, in milliseconds');
+  assert.match(quietBody, /coalesce\(clock_timestamp\(\) - state_change >= make_interval\(secs => \$2::float8 \/ 1000\), false\) AS settled/);
+  assert.match(quietBody, /if \(row\.state !== 'idle' \|\| row\.open !== false\) busy \+= Number\(row\.n\)\s*\n\s*else if \(row\.settled !== true\) recent \+= Number\(row\.n\)/);
+  assert.match(quietBody, /if \(busy === 0 && recent === 0\) return \{ quiet: true,/);
+  // (5) THE GATE: every lightweight window, asserted after the detailed arm
+  // produced its evidence, with a detailed failure rethrown only after it.
+  const gate = at(code.sequel, 'const notWithin = lightweight.windows.filter((window) => !window.memory.pass)', detailed);
+  const asserted = at(code.sequel, 'assert.equal(notWithin.length, 0,', gate);
+  at(code.sequel, 'if (detailedFailure !== null) throw detailedFailure', asserted);
+  assert.match(code.sequel.slice(gate, asserted),
+    /\n\s*if \(notWithin\.length > 0 && detailedFailure !== null\) \{\s*\n\s*diagnostic\(`fleet detailed arm also failed, after the lightweight verdict it does not replace: \$\{\s*\n\s*describeHaw70Failure\(detailedFailure, armSecrets\.flatMap\(\(read\) => read\(\)\)\)\}`\)\s*\n\s*\}\s*$/,
+    'when both arms fail, the detailed failure is printed beside the gate it does not replace');
+  assert.equal(/rssGrowthMiB,\s*\n?\s*`\$\{label\}: sampled RSS grew/.test(code.sequel), false,
+    'the in-process figure is reported as observer-inclusive, not gated');
+  // (6) CLEANUP BEFORE THE NEXT ARM: connections and processes gone after the stops, then the fixture.
+  const gone = at(code.sequel, '{ label: `${arm} arm connections and processes gone`, run: async () => {');
+  at(code.sequel, '`${arm} arm: every application backend closed after its processes stopped`', gone);
+  assert.ok(gone < at(code.sequel, "{ label: 'fixture end', run: () => f.end() }", gone));
+  // (7) THE REPLAY belongs to the capturing arm, which runs last.
+  const replay = at(code.sequel, 'await replayPlans(f.observer, mergeShapes(windows))');
+  const guard = code.sequel.lastIndexOf('if (capturing) {', replay);
+  assert.ok(guard > at(code.sequel, "await poll('concurrent pair', 2, false)"), 'the replay is guarded by the capturing arm');
+  // (8) ONE CANCELLATION RULE: after the test's own signal aborted nothing new
+  // is issued -- no arm, seed, process, identity, window, request, subset
+  // change or replay. Each check sits after the last await that prepares its
+  // work, so no await separates the check from what it guards; work already
+  // issued is not interrupted, and an arm already started runs its own finally.
+  assert.match(code.sequel,
+    /const cancellation = \(step: string\): Error \| null => \(context\.signal\.aborted\s*\n\s*\? new Error\(`the fleet test was cancelled or timed out; \$\{step\} was not started`\) : null\)\s*\n\s*const stillRunning = \(step: string\) => \{\s*\n\s*const cancelled = cancellation\(step\)\s*\n\s*if \(cancelled !== null\) throw cancelled\s*\n\s*\}/);
+  const armAt = at(code.sequel, "const measureArm = async (mode: 'none' | 'capture') => {");
+  const armCheck = at(code.sequel, 'stillRunning(`the ${arm} arm`)', armAt);
+  const fixture = at(code.sequel, 'const f = await openFixture({ diagnostic })', armAt);
+  assert.ok(armCheck < fixture && !/\bawait\b/.test(code.sequel.slice(armCheck, fixture)),
+    'an arm checks the signal, with nothing awaited, before it opens a fixture');
+  assert.equal(ownLine(code.sequel, armCheck), ownLine(code.sequel, fixture), 'the arm check stands unconditioned');
+  for (const [step, issuance] of [
+    ["the ${arm} arm's seed", "const organizationId = await f.organization('HAW70 fleet')"],
+    ["the ${arm} arm's issuer", 'apps.issuer = await launch('],
+    ["the ${arm} arm's candidate", 'apps.candidate = await launch('],
+    ["the ${arm} arm's identity", "const minted = await apps.issuer.send('mintIdentity',"],
+    ["the ${arm} arm's subset change", 'assert.equal((await f.observer.query('],
+    ["the ${arm} arm's plan replay", 'const plans = await replayPlans(f.observer, mergeShapes(windows))'],
+  ]) {
+    const check = `stillRunning(\`${step}\`)`;
+    const checkAt = at(code.sequel, check, armAt);
+    const issuedAt = at(code.sequel, issuance, checkAt);
+    assert.equal(code.sequel.slice(checkAt + check.length, issuedAt).trim(), '',
+      `${step} is checked immediately before it is issued`);
+    assert.equal(ownLine(code.sequel, checkAt), ownLine(code.sequel, issuedAt),
+      `${step} is checked on its own line, unconditioned, beside what it guards`);
+  }
+  assert.match(code.sequel.slice(at(code.sequel, "stillRunning(`the ${arm} arm's subset change`)", armAt)),
+    /^stillRunning\(`the \$\{arm\} arm's subset change`\)\s*\n\s*assert\.equal\(\(await f\.observer\.query\(\s*\n\s*`UPDATE customer_tenants SET display_name/,
+    'the subset check guards the UPDATE itself');
+  const replayCheck = at(code.sequel, "stillRunning(`the ${arm} arm's plan replay`)", guard);
+  assert.ok(at(code.sequel, 'const beforeReplay = await replayLedger()', guard) < replayCheck && replayCheck < replay,
+    'the replay checks the signal after its ledger is read and before it runs');
+  // (9) EVIDENCE OUTLIVES A CANCELLATION: node:test has already reported a cancelled test and drops
+  // any later context.diagnostic, so every fleet line, the fixture's included, goes through one sink
+  // that also writes to stderr, which the runner relays, once the signal has aborted.
+  const fleetBody = code.sequel.slice(at(code.sequel, "test('HAW-70 the authenticated tenant list at 1,001 authorized tenants"));
+  assert.equal((fleetBody.match(/context\.diagnostic\(/g) ?? []).length, 1, 'only inside the fleet sink');
+  assert.match(fleetBody,
+    /const diagnostic = \(line: string\) => \{\s*\n\s*try \{ context\.diagnostic\(line\) \} catch \{\s*\}\s*\n\s*if \(context\.signal\.aborted\) \{\s*\n\s*try \{\s*\n\s*process\.stderr\.write\(`HAW70 fleet, after cancellation: \$\{line\.replace\(/);
+  assert.equal(fleetBody.split('process.stderr.write(').length - 1, 1, 'one fallback, inside the sink');
+  at(fleetBody, 'apps, primary, diagnostic, secrets: secrets(),');
+  // THE COMPARISON prints its own limits and labels each arm's verdict with that arm's own window.
+  for (const text of ['spread unmeasured, no difference attributed to the observer]',
+    'lightweight (no observer, gated)=${describeHaw70WindowVerdict(window.memory)}`',
+    'detailed (observer-inclusive, not gated)=${detailedText}`']) at(fleetBody, text);
+  assert.match(fleetBody,
+    /const detailedText = paired === undefined \? unpaired : `\$\{describeHaw70WindowVerdict\(paired\.memory\)\}\$\{\s*\n\s*paired\.issued === 0 \? ' \(no request issued, so not comparable\)' : ''\}`/,
+    'a detailed window that issued no request is printed as not comparable');
+  assert.match(fleetBody,
+    /: `; the detailed arm failed \$\{paired === lastDetailed \? 'in or after' : 'after'\} this window`/,
+    'the arm failed after every window but its last, and in or after its last');
+  // THE COMPARISON READS THE DETAILED ARM AFTER IT RAN, and is printed before the gate.
+  const detailedRead = at(fleetBody, 'const detailedWindows = measuredArms.detailed?.windows ?? []');
+  const comparisonLoop = at(fleetBody, 'for (const window of lightweight.windows) {', detailedRead);
+  assert.ok(at(fleetBody, 'detailedFailure = error') < detailedRead, 'read after the detailed arm');
+  assert.ok(comparisonLoop < at(fleetBody, 'const notWithin = lightweight.windows.filter('), 'and printed before the gate');
+  // EACH ARM'S RESULT IS KEPT FROM THE MOMENT IT EXISTS, so a detailed window the arm measured is
+  // compared even when the arm failed later; the comparison reads the kept result, not a return.
+  const resultAt = at(code.sequel, 'const result = { arm, mode, pids: [] as number[]', armAt);
+  const keptAt = at(code.sequel, 'measuredArms[arm] = result', resultAt);
+  assert.match(code.sequel.slice(resultAt, keptAt), /^const result = \{[^\n]*\n[^\n]*\}> \}\s*\n\s*$/,
+    'the result is kept immediately after it is created');
+  assert.equal(ownLine(code.sequel, keptAt), ownLine(code.sequel, resultAt), 'and kept unconditioned');
+  const pairedAt = at(fleetBody, 'const paired = detailedWindows.find((entry) => entry.label === window.label)');
+  assert.ok(at(fleetBody, 'const detailedWindows = measuredArms.detailed?.windows ?? []') < pairedAt);
+  // A LATER FAILURE NAMES ITSELF beside the verdicts measured before it.
+  const restated = at(fleetBody, 'diagnostic(`fleet ${arm} memory verdicts (${standing}) before this failure`');
+  assert.match(fleetBody.slice(restated),
+    /^diagnostic\(`fleet \$\{arm\} memory verdicts \(\$\{standing\}\) before this failure`\s*\n\s*\+ ` \[\$\{describeHaw70Failure\(error, secrets\(\)\)\}\]: \$\{result\.windows\.map\(/);
+  // At the catch's own depth: the depth of `primary = { error }`, the catch's first statement.
+  assert.match(fleetBody, /\} catch \(error\) \{\s*\n\s*primary = \{ error \}\s*\n\s*diagnostic\(`fleet \$\{arm\} memory verdicts/,
+    'an arm that fails records its primary, then restates its verdicts');
+  assert.equal(ownLine(fleetBody, restated), ownLine(fleetBody, at(fleetBody, 'primary = { error }')),
+    'restated by every arm whose scenario fails');
+  // AFTER A CANCELLATION, WHATEVER ENDS THE FLEET IS DESCRIBED: node:test has reported the test and
+  // discards the body's later rejection, so both arms, the comparison and the gate run inside one
+  // wrapper that describes the error through the sink, redacted, and rethrows it unchanged.
+  assert.match(fleetBody, /\n {4}try \{\s*\n {6}const lightweight = await measureArm\('none'\)\n/);
+  assert.match(fleetBody,
+    /\n {6}if \(detailedFailure !== null\) throw detailedFailure\n {4}\} catch \(error\) \{\s*\n\s*if \(context\.signal\.aborted\) \{\s*\n\s*diagnostic\(`fleet failure after cancellation: \$\{describeHaw70Failure\(error, armSecrets\.flatMap\(\(read\) => read\(\)\)\)\}`\)\s*\n\s*\}\s*\n\s*throw error\s*\n {4}\}\s*\n {2}\}\)\s*$/,
+    'the wrapper closes the fleet test, describes after a cancellation, and rethrows');
+  // THE GATE IS NOT VACUOUS AND IS THE ONLY READER OF A VERDICT: every lightweight window was
+  // measured before it is judged, no other code reads a window's verdict fields (so no verdict is
+  // asserted before the detailed arm runs, and the detailed arm's is never gated), and the
+  // detailed failure is thrown once, after the gate.
+  const vacuity = fleetBody.search(/assert\.deepEqual\(lightweight\.windows\.map\(\(window\) => window\.label\),\s*\n\s*\['poll 1, publish', 'poll 2, unchanged', 'poll 3, subset changed', 'concurrent pair'\],/);
+  assert.ok(vacuity > comparisonLoop && vacuity < at(fleetBody, 'const notWithin = lightweight.windows.filter('),
+    'every lightweight window is measured, so the gate is not vacuous');
+  assert.deepEqual([...fleetBody.matchAll(
+    /\.(?:pass|verdict|growthMiB|upperGrowthMiB|observedGrowthMiB|shortfallBytes|instrument|upper|observed)\b|\{\s*(?:pass|verdict)\b|\[\s*['"`](?:pass|verdict)['"`]\s*\]/g)]
+    .map((match) => match[0]), ['.pass'], 'only the gate reads a window verdict');
+  assert.equal(fleetBody.split('throw detailedFailure').length - 1, 1, 'the detailed failure is thrown once, after the gate');
+  // THE REVIEWED FLEET IS FROZEN. Text pins state what must hold but cannot enumerate every
+  // regression, so the fleet test as reviewed, and the module helpers that build its evidence --
+  // the HTTP measurement, the catalog check and the child's edge reads -- are pinned whole: their
+  // code, comments removed and each line trimmed, must hash to the reviewed digest. An edit
+  // re-derives the digest this message prints, and goes back to review with it.
+  const frozen = (text) => createHash('sha256')
+    .update(text.split('\n').map((line) => line.trim()).filter(Boolean).join('\n')).digest('hex');
+  const moduleFunction = (head) => {
+    const start = at(code.sequel, `\n${head}`) + 1;
+    return code.sequel.slice(start, code.sequel.indexOf('\n}\n', start) + 2);
+  };
+  for (const [name, text, digest] of [
+    ['the fleet test', fleetBody, '6ccbcd0cf76fb956f3c802b9f67baacb47d0f6f15b3647f79087463799b6c349'],
+    ['measuredGet', moduleFunction('function measuredGet('), 'e7e0672c67ae17e54f695c82128d1cc2c8f369a0cfe2dc58c446960b6e9229e3'],
+    ['catalogQuiet', moduleFunction('async function catalogQuiet('), '3b32ef6213f8907b4f73c2f56d232ac2bbb5ac58e98cf2ca57edfb1da64c9135'],
+    ['describeChildMemory', moduleFunction('function describeChildMemory('), '8ddad04c1a879ba163bae067e21a4faf8d414399ef3653f84e8a964aa08151a7'],
+  ]) assert.equal(frozen(text), digest, `${name} differs from the reviewed text: re-review it, then pin ${frozen(text)}`);
 });
 
 test('the witness step is bounded inside the unchanged job, and the new tests\' own bounds fit inside the step', () => {

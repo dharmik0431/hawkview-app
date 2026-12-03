@@ -114,6 +114,9 @@ export interface Haw70ClientStartInput {
   role?: 'released' | 'candidate'
   /** Required for the candidate: the client digest derived from the commit. */
   candidateClientDigest?: string
+  /** Candidate only. `none` launches it with neither the pg capture seam nor
+   *  the transaction hold; omitted, the launch is unchanged (capture). */
+  instrumentation?: 'capture' | 'none'
 }
 
 export interface Haw70WitnessCleanup {

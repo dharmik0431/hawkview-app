@@ -1757,3 +1757,30 @@ test('sessions: a key that is not a UUID pair stops the release before anything 
   await assert.rejects(releaseHaw70ConsoleSessions({ owned: 'all', remove: async () => {}, remaining: async () => 0 }),
     TypeError);
 });
+
+test('the candidate\'s instrumentation reaches its argv only when named, and only for the candidate', async () => {
+  const digest = 'a'.repeat(64);
+  const argvOf = async (overrides) => {
+    let seen = null;
+    const child = fakeChild();
+    await startClient(child, { ...overrides, spawn: (_execPath, args) => { seen = [...args]; return child; } });
+    child.finish(0);
+    return seen;
+  };
+  // Every launch that does not name it is exactly as before.
+  const unnamed = await argvOf({ role: 'candidate', candidateClientDigest: digest });
+  assert.deepEqual(unnamed.slice(-4), ['--role', 'candidate', '--candidate-client', digest]);
+  assert.equal(unnamed.includes('--instrumentation'), false);
+  assert.equal((await argvOf({})).includes('--instrumentation'), false);
+  assert.deepEqual((await argvOf({ role: 'candidate', candidateClientDigest: digest, instrumentation: 'none' })).slice(-6),
+    ['--role', 'candidate', '--candidate-client', digest, '--instrumentation', 'none']);
+  assert.deepEqual((await argvOf({ role: 'candidate', candidateClientDigest: digest, instrumentation: 'capture' }))
+    .slice(-2), ['--instrumentation', 'capture']);
+  // Refused before any spawn: for the released role, or as an unknown mode.
+  let spawned = 0;
+  const counting = () => { spawned += 1; return fakeChild(); };
+  await assert.rejects(startClient(fakeChild(), { instrumentation: 'none', spawn: counting }), /only for the candidate/);
+  await assert.rejects(startClient(fakeChild(), { role: 'candidate', candidateClientDigest: digest,
+    instrumentation: 'off', spawn: counting }), /capture or none/);
+  assert.equal(spawned, 0);
+});

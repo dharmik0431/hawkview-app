@@ -38,6 +38,11 @@ import {
   materializeHaw70ReleasedMigrations, realHaw70MigrationTree, runHaw70ReleasedMigrateDeploy,
 } from '../../scripts/haw70-released-migrations.mjs'
 import { classifyHaw70ReplayShape, type Haw70ReplayClass } from '../../scripts/haw70-replay-classifier.mjs'
+import {
+  closeHaw70ProcWindow, describeHaw70ProcMemory, describeHaw70WindowVerdict, HAW70_MIB, openHaw70ProcWindow,
+  readHaw70TransparentHugePages,
+  type Haw70ProcMemory,
+} from '../../scripts/haw70-process-memory.mjs'
 
 /**
  * ROLLOUT AND REVERT, AS PROCESSES. AND THE TENANT LIST AT FLEET SIZE.
@@ -89,11 +94,42 @@ import { classifyHaw70ReplayShape, type Haw70ReplayClass } from '../../scripts/h
  * own settlement and sees its committed write and append from another session
  * while the candidate is still parked, before releasing the candidate.
  *
- * THE FLEET MEASUREMENT has two ledgers that are never mixed: the live
- * workload (HTTP, the candidate's own statements, pool, sampled memory and
- * history, in windows that close only on drained, settled work) and a plan
- * replay that runs afterwards behind a server-enforced read-only boundary,
- * executing only positively read-only shapes and proving it changed nothing.
+ * THE FLEET MEASUREMENT runs in TWO ARMS, each with its own freshly seeded,
+ * identical fixture, its own issuer and candidate process and the same four
+ * windows, the first being that process's first authenticated request and
+ * the fixture's first publication; each arm is torn down -- processes gone,
+ * every application connection gone, fixture released -- before the next
+ * exists. The LIGHTWEIGHT arm launches the candidate with NO instrumentation
+ * of this witness in it: the pg capture seam and the transaction hold are not
+ * installed (the driver reports what it installed and the parent asserts
+ * it), so the process serves exactly as the application does, its logging
+ * included. Its completion rests on what needs no observer: every request
+ * settled with its whole body, the served rows, the committed history and
+ * authority read back from another session, and the server's own catalog
+ * showing every application session idle, outside a transaction, for a
+ * quiet interval by its own state_change timestamps. Its memory is read from
+ * OUTSIDE, by the parent, from /proc, and the existing RSS envelope gates it
+ * in every window: a window passes only on a kernel-reported upper bound
+ * (VmHWM) within the envelope, fails on a bound or any read above it, and is
+ * otherwise UNPROVED, which fails the gate too. The kernel documents these
+ * counters as imprecise, and no figure is claimed as exact physical RSS. The DETAILED arm keeps the full capture (statements,
+ * shapes, pool, drain, in-process sampled memory) and its plan replay, under
+ * the same parent-side instrument, and its memory is reported as
+ * observer-inclusive. In both, each window settles once: its /proc verdict is
+ * retained and printed as soon as the window closes, before any later read,
+ * then each later read is classified on its own and the rest of the telemetry
+ * is printed, all before any assertion of the window. One cancellation rule
+ * holds throughout: after the test's own signal has aborted, no step issues
+ * new work -- no arm, seed, process, identity, window, request, subset change
+ * or replay -- while work already issued completes, an open window settles,
+ * and every started arm cleans up after itself. The live workload and the
+ * plan replay remain two ledgers that are never mixed: the replay runs after
+ * every window of both
+ * arms, behind a server-enforced read-only boundary, executing only
+ * positively read-only shapes and proving it changed nothing. ORDER AND CACHE
+ * ARE LIMITS, NOT CONTROLLED: the order is fixed (lightweight first), each arm
+ * is one process and one sample, and the detailed arm meets a database that
+ * has already served and deleted the lightweight arm's fixture.
  *
  * TIME BOUNDS. The confined CI step that runs this file after the earlier
  * witness is bounded at 16 minutes, inside the backend job's unchanged 25,
@@ -265,6 +301,65 @@ function processAlive(pid: number | null): boolean {
   }
 }
 
+/** A process's own memoryUsage at two instants, with the native residual outside V8's heap and external. */
+function describeChildMemory(before: any, after: any): string {
+  const keys = ['rss', 'heapUsed', 'heapTotal', 'external', 'arrayBuffers']
+  const at = (sample: any, key: string) => (typeof sample?.memory?.[key] === 'number'
+    ? (sample.memory[key] / HAW70_MIB).toFixed(1) : 'n/a')
+  const native = (sample: any) => (typeof sample?.memory?.rss === 'number'
+    ? ((sample.memory.rss - sample.memory.heapTotal - sample.memory.external) / HAW70_MIB).toFixed(1) : 'n/a')
+  return `child (in-process, at the two edges) ${keys.map((key) => `${key} ${at(before, key)}->${at(after, key)}`).join(' ')}`
+    + ` native ${native(before)}->${native(after)}MiB stdoutQueued=${Number(after?.stdoutQueuedBytes)}B`
+}
+
+/** One read of a window's evidence: its value, or why it is missing (bounded, secrets removed). */
+type Evidence<T> = { read: true; value: T } | { read: false; reason: string }
+
+/**
+ * THE SERVER'S OWN VIEW OF THE APPLICATIONS' SESSIONS, for completion without
+ * an observer in the measured process. Bounded: it returns quiet at the first
+ * read in which every application session the catalog lists is idle, outside
+ * any transaction, and has been since at least `quietMs` before that read by
+ * the catalog's own state_change timestamp -- so no listed session ran a
+ * statement or held a transaction during that interval, not merely at the
+ * instants read. At `boundMs` it returns that it never was. Idle pool
+ * connections are expected and reported: they close only when their process
+ * stops, and the arm's teardown then requires that they did. A connection
+ * opened and closed entirely between two reads is not visible to the catalog.
+ * The fixture's own named sessions are excluded, as in applicationBackends.
+ */
+type CatalogQuiet = {
+  quiet: boolean; waitedMs: number; reads: number; idle: number; recent: number; busy: number; states: string
+}
+async function catalogQuiet(observer: pg.Client, boundMs = 10_000, quietMs = 150): Promise<CatalogQuiet> {
+  const started = performance.now()
+  let reads = 0
+  for (;;) {
+    const { rows } = await observer.query(`SELECT coalesce(state, 'unknown') AS state, xact_start IS NOT NULL AS open,
+        coalesce(clock_timestamp() - state_change >= make_interval(secs => $2::float8 / 1000), false) AS settled,
+        count(*)::int AS n
+       FROM pg_stat_activity
+      WHERE datname = current_database() AND backend_type = 'client backend' AND pid <> pg_backend_pid()
+        AND coalesce(application_name, '') <> ALL($1::text[])
+      GROUP BY 1, 2, 3 ORDER BY 1, 2, 3`, [FIXTURE_APPLICATIONS, quietMs])
+    reads += 1
+    let idle = 0
+    let recent = 0
+    let busy = 0
+    for (const row of rows) {
+      if (row.state !== 'idle' || row.open !== false) busy += Number(row.n)
+      else if (row.settled !== true) recent += Number(row.n)
+      else idle += Number(row.n)
+    }
+    const states = rows.map((row: any) => `${String(row.state)}${row.open === true ? '+xact' : ''}`
+      + `${row.settled === true ? '' : '+recent'}=${Number(row.n)}`).join(',') || 'none'
+    const now = performance.now()
+    if (busy === 0 && recent === 0) return { quiet: true, waitedMs: now - started, reads, idle, recent, busy, states }
+    if (now - started >= boundMs) return { quiet: false, waitedMs: now - started, reads, idle, recent, busy, states }
+    await pause(25)
+  }
+}
+
 const migrationTree = RUN ? realHaw70MigrationTree(repositoryRoot) : undefined
 
 /** An admission issued by the target guard in THIS process, from derived inputs only. */
@@ -297,6 +392,7 @@ async function launch(input: {
   schedulerSecret: string
   secrets: readonly string[]
   candidateClientDigest?: string
+  instrumentation?: 'capture' | 'none'
 }): Promise<Haw70ReleasedAppClient> {
   requireHaw70WitnessAdmission(input.admission, { actualCheckout: migrationTree!.checkout() })
   return Haw70ReleasedAppClient.start({
@@ -306,12 +402,14 @@ async function launch(input: {
     secrets: input.secrets,
     role: input.role,
     ...(input.role === 'candidate' ? { candidateClientDigest: input.candidateClientDigest } : {}),
+    ...(input.instrumentation === undefined ? {} : { instrumentation: input.instrumentation }),
   })
 }
 
 /** Truthful ready, the declared port, and the build the process reports for itself. */
 async function readyApp(app: Haw70ReleasedAppClient, role: 'released' | 'candidate', expected: {
   port: number; releasedSchema: string; candidateClient?: string; candidateSource?: string
+  instrumentation?: 'capture' | 'none'
 }) {
   const ready = await app.send('ready')
   assert.equal(ready.listening, true, `${role}: ready claimed without a listening application`)
@@ -325,6 +423,10 @@ async function readyApp(app: Haw70ReleasedAppClient, role: 'released' | 'candida
       'the candidate loaded the client this commit\'s schema generates')
     assert.equal(ready.build.source.digest, expected.candidateSource,
       'the candidate source binding matches the parent\'s')
+    // WHAT THE PROCESS INSTALLED, as it reports it, not what it was asked for.
+    const mode = expected.instrumentation ?? 'capture'
+    assert.deepEqual(ready.instrumentation, { mode, pgCapture: mode === 'capture', transactionHold: mode === 'capture' },
+      `candidate: runs with instrumentation ${mode}`)
   } else {
     assert.equal(ready.build.releasedCommit, RELEASED)
     assert.equal(ready.build.schemaSha256, expected.releasedSchema, 'the released build carries the released schema')
@@ -1475,6 +1577,8 @@ test('HAW-70 the authenticated tenant list at 1,001 authorized tenants, measured
       released: Number(process.env.HAW70_WITNESS_API_PORT),
       candidate: Number(process.env.HAW70_WITNESS_CANDIDATE_API_PORT),
     }
+    // ONE BUILD FOR BOTH ARMS: the same released closure, candidate source
+    // binding, regenerated client and admission, derived once.
     const releasedApp = materializeHaw70ReleasedApp({ repositoryRoot, releasedCommit: RELEASED,
       candidateCommit: CANDIDATE, entryPoints: ENTRY_POINTS, scratchParent: join(SCRATCH, 'fleet-released-app') })
     const receiptPath = join(releasedApp.outputRoot, 'receipt.json')
@@ -1484,298 +1588,642 @@ test('HAW-70 the authenticated tenant list at 1,001 authorized tenants, measured
     const candidateClient = deriveHaw70CandidateClient({ repositoryRoot, commit: CANDIDATE,
       scratchParent: join(SCRATCH, 'fleet-candidate-client'), git: candidateGit })
     const admission = admit(releasedApp.receipt)
-    const schedulerSecret = `haw70-fleet-${randomUUID()}${randomUUID()}`.slice(0, 48)
-    const tokens: string[] = []
-    const f = await openFixture(context)
-    const secrets = () => [schedulerSecret, ...tokens, ...f.identifiers()]
-    const apps: Record<'issuer' | 'candidate', Haw70ReleasedAppClient | undefined> =
-      { issuer: undefined, candidate: undefined }
-    let primary: { error: unknown } | undefined
-    try {
-      await f.connect()
-      const organizationId = await f.organization('HAW70 fleet')
-      const foreignId = await f.organization('HAW70 foreign fleet')
-      const subject = await f.member(organizationId)
-      // THE FLEET, one statement each; the per-row trigger gives every tenant
-      // its own authority. A foreign organization the member cannot see sits
-      // beside it with its own noise.
-      const fleet = async (organization: string, count: number, prefix: string) => (await f.observer.query(
-        `INSERT INTO customer_tenants (id, organization_id, microsoft_tenant_id, display_name, updated_at)
-         SELECT gen_random_uuid(), $1::uuid, gen_random_uuid(), $3 || lpad(n::text, 4, '0'), now()
-           FROM generate_series(1, $2::int) AS n`, [organization, count, prefix])).rowCount
-      assert.equal(await fleet(organizationId, FLEET, 'HAW70 fleet '), FLEET)
-      assert.equal(await fleet(foreignId, 5, 'HAW70 foreign '), 5)
-      // NOISY tenants hold 501 events in the last day -- one past the reader's
-      // 500-per-tenant cap -- QUIET ones hold three, the rest none.
-      const noise = async (organization: string, offset: number, tenants: number, events: number) => (await f.observer.query(
-        `WITH chosen AS (SELECT id FROM customer_tenants WHERE organization_id = $1::uuid
-                          ORDER BY display_name OFFSET $2 LIMIT $3)
-         INSERT INTO directory_audit_logs (id, organization_id, customer_tenant_id, microsoft_audit_id,
-                                           event_date_time, activity_display_name, raw, expires_at)
-         SELECT gen_random_uuid(), $1::uuid, chosen.id, 'haw70-fleet-' || chosen.id::text || '-' || n,
-                now() - make_interval(secs => n * 60), 'HAW-70 fleet noise', '{}'::jsonb, now() + interval '2 days'
-           FROM chosen CROSS JOIN generate_series(1, $4::int) AS n`,
-      [organization, offset, tenants, events])).rowCount
-      assert.equal(await noise(organizationId, 0, NOISY, 501), NOISY * 501)
-      assert.equal(await noise(organizationId, NOISY, QUIET_WITH_EVENTS, 3), QUIET_WITH_EVENTS * 3)
-      assert.equal(await noise(foreignId, 0, 1, 501), 501)
-      const idsOf = async (organization: string) => new Set<string>((await f.observer.query(
-        'SELECT id::text AS id FROM customer_tenants WHERE organization_id = $1::uuid', [organization])).rows
-        .map((row: any) => String(row.id)))
-      const authorized = await idsOf(organizationId)
-      const foreign = await idsOf(foreignId)
-      assert.equal(authorized.size, FLEET)
-      const fleetHistory = async () => (await f.observer.query(
-        `SELECT count(*) FILTER (WHERE source_incarnation IS NOT NULL)::int AS tagged,
-                count(*) FILTER (WHERE source_incarnation IS NULL)::int AS untagged
-           FROM tenant_health_snapshots WHERE organization_id = $1::uuid`, [organizationId])).rows[0]
-      const foreignState = async () => {
-        const { rows } = await f.observer.query(
-          `SELECT state.customer_tenant_id::text AS id, state.source_revision::text AS revision,
-                  state.pending_invalidations::text AS pending, state.current_snapshot_id::text AS pointer,
-                  (SELECT count(*)::int FROM tenant_health_snapshots history
-                    WHERE history.organization_id = state.organization_id
-                      AND history.customer_tenant_id = state.customer_tenant_id) AS history
-             FROM tenant_health_source_authority_state state WHERE state.organization_id = $1::uuid ORDER BY 1`,
-          [foreignId])
-        return { scopes: rows.length, history: rows.reduce((sum: number, row: any) => sum + row.history, 0),
-          digest: sha256(JSON.stringify(rows)) }
-      }
-      const foreignBefore = await foreignState()
-      assert.equal(foreignBefore.scopes, 5)
-      assert.equal(foreignBefore.history, 0)
-
-      // THE ISSUER (released, which owns it) AND THE MEASURED CANDIDATE.
-      const session = f.ownConsoleSession(subject)
-      apps.issuer = await launch({ admission, role: 'released', appRoot: releasedApp.appRoot, receiptPath,
-        schedulerSecret, secrets: secrets() })
-      await readyApp(apps.issuer, 'released', { port: ports.released, releasedSchema })
-      apps.candidate = await launch({ admission, role: 'candidate', appRoot: join(repositoryRoot, 'backend'),
-        receiptPath, schedulerSecret, secrets: secrets(), candidateClientDigest: candidateClient.client.digest })
-      const candidate = await readyApp(apps.candidate, 'candidate', { port: ports.candidate, releasedSchema,
-        candidateClient: candidateClient.client.digest, candidateSource: candidateSource.digest })
-      const minted = await apps.issuer.send('mintIdentity', { subject: session.subject, sessionId: session.sessionId,
-        email: `${session.subject}@example.test` })
-      tokens.push(minted.token)
-      const authorization = `Bearer ${minted.token}`
-      const measured = apps.candidate
-      const mib = (bytes: number) => (bytes / 1048576).toFixed(1)
-
-      /**
-       * ONE MEASURED WINDOW: the candidate's own statements, pool and memory
-       * from captureBegin to captureEnd, around `concurrent` simultaneous
-       * authenticated requests, with history read before and after.
-       *
-       * EVERY ISSUED REQUEST SETTLES before the window closes -- a failure of
-       * one does not leave the others running into the next window -- and the
-       * window closes only on DRAINED work: the driver holds it open until no
-       * captured statement is in flight and no pool checkout is out. A request
-       * failure is the primary error; a close failure is reported only when
-       * every request succeeded.
-       */
-      const poll = async (label: string, concurrent: number, gateCurrency: boolean) => {
-        const historyBefore = await fleetHistory()
-        await measured.send('captureBegin', { label })
-        const outcomes = await Promise.allSettled(Array.from({ length: concurrent },
-          () => measuredGet(ports.candidate, authorization, ceilings.apiTimeoutMs * 4)))
-        let capture: any
-        let closeFailure: unknown = null
+    const mib = (bytes: number) => (bytes / 1048576).toFixed(1)
+    const hugePages = readHaw70TransparentHugePages()
+    /** Every arm's redaction list, so a failure from either arm is scrubbed of both arms' secrets. */
+    const armSecrets: Array<() => readonly string[]> = []
+    /**
+     * A LINE THAT OUTLIVES A CANCELLATION. node:test reports a timed-out test
+     * as soon as it aborts the test's signal, so a context.diagnostic written
+     * after that is never emitted (checked with a scratch timeout test on the
+     * local pinned Node 22.23.2; the registered step's setup-node 22 floats). The runner still relays this file's stderr, so
+     * once the signal has aborted each fleet line -- the same bounded,
+     * redacted text, on one line -- is written there too. Like the fixture's
+     * own sink, neither write may replace the primary failure.
+     */
+    const diagnostic = (line: string) => {
+      try { context.diagnostic(line) } catch { /* evidence never replaces the primary failure */ }
+      if (context.signal.aborted) {
         try {
-          capture = await measured.send('captureEnd', { drainMs: 10_000, quietMs: 50 })
+          process.stderr.write(`HAW70 fleet, after cancellation: ${line.replace(/\s*\n\s*/g, ' ')}\n`)
+        } catch { /* nor does its fallback */ }
+      }
+    }
+    /**
+     * ONE CANCELLATION RULE. A node:test timeout only reports: the timed-out
+     * body keeps running, its finally with it. So every step that issues new
+     * work checks this test's signal after its last preparatory await and
+     * immediately before it issues that work: an arm before its fixture, its
+     * seed, its issuer, its candidate and its identity; a window before it
+     * opens and again before its requests; the subset change before its
+     * UPDATE; the replay after its ledger and before it runs plans. Work
+     * already issued is not interrupted. A window already open is settled --
+     * its verdict kept and printed, through diagnostic's stderr fallback, as
+     * node:test has already reported the test -- before the cancellation is
+     * thrown, and every arm already started stops its own processes and
+     * releases its fixture in its finally.
+     */
+    const cancellation = (step: string): Error | null => (context.signal.aborted
+      ? new Error(`the fleet test was cancelled or timed out; ${step} was not started`) : null)
+    const stillRunning = (step: string) => {
+      const cancelled = cancellation(step)
+      if (cancelled !== null) throw cancelled
+    }
+
+    /**
+     * ONE ARM: its own fixture, issuer and candidate process, the same four
+     * windows, and its own teardown -- both processes stopped, every
+     * application connection gone and the fixture released -- before the
+     * next arm exists. `none` launches the candidate with neither the pg
+     * capture seam nor the transaction hold (the driver reports what it
+     * installed, and readyApp asserts it); `capture` launches it as every
+     * earlier run did and opens a capture in each window. Both arms keep the
+     * application's own logging, the same parent-side /proc instrument and the
+     * same completion proof from the database; only `capture` adds the
+     * in-process statement, pool, drain and memory ledgers and the replay.
+     */
+    const measureArm = async (mode: 'none' | 'capture') => {
+      const capturing = mode === 'capture'
+      const arm = capturing ? 'detailed' : 'lightweight'
+      /** What this arm's memory verdict is: the gate, or a report that includes the observer. */
+      const standing = capturing ? 'observer-inclusive, reported, not gated' : 'no observer installed, gated'
+      stillRunning(`the ${arm} arm`)
+      const armStarted = performance.now()
+      const schedulerSecret = `haw70-fleet-${randomUUID()}${randomUUID()}`.slice(0, 48)
+      const tokens: string[] = []
+      const f = await openFixture({ diagnostic })
+      const secrets = () => [schedulerSecret, ...tokens, ...f.identifiers()]
+      armSecrets.push(secrets)
+      /** A read the window's evidence needs, classified on its own: its value, or why it is missing. */
+      const evidence = async <T,>(read: () => Promise<T>): Promise<Evidence<T>> => {
+        try {
+          return { read: true, value: await read() }
         } catch (error) {
-          closeFailure = error
+          return { read: false, reason: describeHaw70Failure(error, secrets()) }
         }
-        const rejected = outcomes.filter((outcome): outcome is PromiseRejectedResult => outcome.status === 'rejected')
-        if (rejected.length > 0) {
-          // THE CLOSE IS EVIDENCE TOO: whether server work was still out when a
-          // request failed is exactly what this window exists to show. It is
-          // reported, and the request failures stay the primary error.
-          context.diagnostic(`fleet ${label}: ${rejected.length} request(s) failed; close ${closeFailure !== null
-            ? `failed: ${describeHaw70Failure(closeFailure, tokens)}`
-            : `drained=${capture.closure.drained} waited=${capture.closure.waitedMs.toFixed(0)}ms`
-              + ` inFlight=${capture.closure.inFlightAtClose} checkedOut=${capture.closure.checkedOutAtClose}`
-              + ` issued=${capture.closure.statementsIssued} recorded=${capture.closure.statementsRecorded}`}`)
-          throw new AggregateError(rejected.map((outcome) => outcome.reason),
-            `${label}: ${rejected.length} of ${concurrent} issued requests failed; all ${outcomes.length} settled`)
+      }
+      const apps: Record<'issuer' | 'candidate', Haw70ReleasedAppClient | undefined> =
+        { issuer: undefined, candidate: undefined }
+      const result = { arm, mode, pids: [] as number[], windows: [] as Array<{ label: string; memory: Haw70ProcMemory
+        inChildGrowthMiB: number | null; issued: number }> }
+      measuredArms[arm] = result
+      let observing = false
+      let primary: { error: unknown } | undefined
+      try {
+        await f.connect()
+        observing = true
+        stillRunning(`the ${arm} arm's seed`)
+        const organizationId = await f.organization('HAW70 fleet')
+        const foreignId = await f.organization('HAW70 foreign fleet')
+        const subject = await f.member(organizationId)
+        // THE FLEET, one statement each; the per-row trigger gives every tenant
+        // its own authority. A foreign organization the member cannot see sits
+        // beside it with its own noise. Each arm seeds its own, identically.
+        const fleet = async (organization: string, count: number, prefix: string) => (await f.observer.query(
+          `INSERT INTO customer_tenants (id, organization_id, microsoft_tenant_id, display_name, updated_at)
+           SELECT gen_random_uuid(), $1::uuid, gen_random_uuid(), $3 || lpad(n::text, 4, '0'), now()
+             FROM generate_series(1, $2::int) AS n`, [organization, count, prefix])).rowCount
+        assert.equal(await fleet(organizationId, FLEET, 'HAW70 fleet '), FLEET)
+        assert.equal(await fleet(foreignId, 5, 'HAW70 foreign '), 5)
+        // NOISY tenants hold 501 events in the last day -- one past the reader's
+        // 500-per-tenant cap -- QUIET ones hold three, the rest none.
+        const noise = async (organization: string, offset: number, tenants: number, events: number) => (await f.observer.query(
+          `WITH chosen AS (SELECT id FROM customer_tenants WHERE organization_id = $1::uuid
+                            ORDER BY display_name OFFSET $2 LIMIT $3)
+           INSERT INTO directory_audit_logs (id, organization_id, customer_tenant_id, microsoft_audit_id,
+                                             event_date_time, activity_display_name, raw, expires_at)
+           SELECT gen_random_uuid(), $1::uuid, chosen.id, 'haw70-fleet-' || chosen.id::text || '-' || n,
+                  now() - make_interval(secs => n * 60), 'HAW-70 fleet noise', '{}'::jsonb, now() + interval '2 days'
+             FROM chosen CROSS JOIN generate_series(1, $4::int) AS n`,
+        [organization, offset, tenants, events])).rowCount
+        assert.equal(await noise(organizationId, 0, NOISY, 501), NOISY * 501)
+        assert.equal(await noise(organizationId, NOISY, QUIET_WITH_EVENTS, 3), QUIET_WITH_EVENTS * 3)
+        assert.equal(await noise(foreignId, 0, 1, 501), 501)
+        const idsOf = async (organization: string) => new Set<string>((await f.observer.query(
+          'SELECT id::text AS id FROM customer_tenants WHERE organization_id = $1::uuid', [organization])).rows
+          .map((row: any) => String(row.id)))
+        const authorized = await idsOf(organizationId)
+        const foreign = await idsOf(foreignId)
+        assert.equal(authorized.size, FLEET)
+        const fleetHistory = async () => (await f.observer.query(
+          `SELECT count(*) FILTER (WHERE source_incarnation IS NOT NULL)::int AS tagged,
+                  count(*) FILTER (WHERE source_incarnation IS NULL)::int AS untagged
+             FROM tenant_health_snapshots WHERE organization_id = $1::uuid`, [organizationId])).rows[0]
+        /**
+         * THE COMMITTED AUTHORITY, read from another session: every scope whose
+         * effective pointer is set with nothing pending, and names a history
+         * row of that same scope. It is what a completed publication leaves.
+         */
+        const fleetAuthority = async () => (await f.observer.query(
+          `SELECT count(*)::int AS scopes,
+                  count(*) FILTER (WHERE state.pending_invalidations = 0 AND state.current_snapshot_id IS NOT NULL
+                    AND EXISTS (SELECT 1 FROM tenant_health_snapshots history
+                                 WHERE history.id = state.current_snapshot_id
+                                   AND history.organization_id = state.organization_id
+                                   AND history.customer_tenant_id = state.customer_tenant_id))::int AS published,
+                  count(*) FILTER (WHERE state.pending_invalidations > 0)::int AS pending
+             FROM tenant_health_source_authority_state state WHERE state.organization_id = $1::uuid`,
+          [organizationId])).rows[0]
+        const foreignState = async () => {
+          const { rows } = await f.observer.query(
+            `SELECT state.customer_tenant_id::text AS id, state.source_revision::text AS revision,
+                    state.pending_invalidations::text AS pending, state.current_snapshot_id::text AS pointer,
+                    (SELECT count(*)::int FROM tenant_health_snapshots history
+                      WHERE history.organization_id = state.organization_id
+                        AND history.customer_tenant_id = state.customer_tenant_id) AS history
+               FROM tenant_health_source_authority_state state WHERE state.organization_id = $1::uuid ORDER BY 1`,
+            [foreignId])
+          return { scopes: rows.length, history: rows.reduce((sum: number, row: any) => sum + row.history, 0),
+            digest: sha256(JSON.stringify(rows)) }
         }
-        if (closeFailure !== null) throw closeFailure
-        const responses = outcomes.map((outcome) => (outcome as PromiseFulfilledResult<Measured>).value)
-        // The counts first, so a failed close names what was still out.
-        assert.equal(capture.closure.inFlightAtClose, 0, `${label}: no captured statement in flight at the close`)
-        assert.equal(capture.closure.checkedOutAtClose, 0, `${label}: no pool checkout out at the close`)
-        assert.equal(capture.closure.drained, true, `${label}: the window closed on drained work, quiet for`
-          + ` ${capture.closure.quietMs} ms (waited ${capture.closure.waitedMs.toFixed(0)} ms)`)
-        assert.equal(capture.closure.statementsIssued, capture.closure.statementsRecorded,
-          `${label}: every statement issued through the wrapped client completed inside the window`)
-        assert.equal(capture.closure.accounted, true, `${label}: the shape table holds every completed statement`)
-        const historyAfter = await fleetHistory()
-        const delta = { tagged: historyAfter.tagged - historyBefore.tagged,
-          untagged: historyAfter.untagged - historyBefore.untagged }
-        let unavailable = 0
-        let notCurrent = 0
-        const auditStatuses = new Map<string, number>()
-        for (const response of responses) {
-          assert.equal(response.status, 200, `${label}: served`)
-          assert.ok(response.latencyMs < ceilings.apiTimeoutMs,
-            `${label}: ${response.latencyMs.toFixed(0)} ms exceeds the console's own ${ceilings.apiTimeoutMs} ms timeout`)
-          const rows = response.body?.tenants
-          assert.ok(Array.isArray(rows), `${label}: a tenant list`)
-          assert.equal(rows.length, FLEET, `${label}: exactly the authorized fleet`)
-          const ids = new Set(rows.map((row: any) => String(row.id)))
-          assert.equal(ids.size, FLEET, `${label}: each tenant once`)
-          assert.equal([...ids].every((id) => authorized.has(id)), true, `${label}: only authorized tenants`)
-          assert.equal([...ids].some((id) => foreign.has(id)), false, `${label}: no foreign tenant`)
-          assert.equal(new Set(rows.map((row: any) => row.evaluatedAt)).size, 1, `${label}: one assessment time`)
-          for (const row of rows) {
-            const status = String(row.auditEvidence?.status)
-            auditStatuses.set(status, (auditStatuses.get(status) ?? 0) + 1)
-            if (row.sourceAuthority?.current === true) continue
-            notCurrent += 1
-            if (row.sourceAuthority?.reason === 'PUBLICATION_UNAVAILABLE') unavailable += 1
-            assert.notEqual(row.overallStatus, 'HEALTHY', `${label}: a non-current row is never healthy`)
-            assert.ok(row.attention.some((item: any) => item.key === SOURCE_AUTHORITY_LIMITATION_KEY))
+        const foreignBefore = await foreignState()
+        assert.equal(foreignBefore.scopes, 5)
+        assert.equal(foreignBefore.history, 0)
+
+        // THE ISSUER (released, which owns it) AND THE MEASURED CANDIDATE, both
+        // new to this arm, on the declared ports the previous arm released.
+        const session = f.ownConsoleSession(subject)
+        stillRunning(`the ${arm} arm's issuer`)
+        apps.issuer = await launch({ admission, role: 'released', appRoot: releasedApp.appRoot, receiptPath,
+          schedulerSecret, secrets: secrets() })
+        const issuer = await readyApp(apps.issuer, 'released', { port: ports.released, releasedSchema })
+        result.pids.push(issuer.pid)
+        stillRunning(`the ${arm} arm's candidate`)
+        apps.candidate = await launch({ admission, role: 'candidate', appRoot: join(repositoryRoot, 'backend'),
+          receiptPath, schedulerSecret, secrets: secrets(), candidateClientDigest: candidateClient.client.digest,
+          instrumentation: mode })
+        const candidate = await readyApp(apps.candidate, 'candidate', { port: ports.candidate, releasedSchema,
+          candidateClient: candidateClient.client.digest, candidateSource: candidateSource.digest, instrumentation: mode })
+        result.pids.push(candidate.pid)
+        stillRunning(`the ${arm} arm's identity`)
+        const minted = await apps.issuer.send('mintIdentity', { subject: session.subject, sessionId: session.sessionId,
+          email: `${session.subject}@example.test` })
+        tokens.push(minted.token)
+        const authorization = `Bearer ${minted.token}`
+        const measured = apps.candidate
+
+        /**
+         * ONE MEASURED WINDOW, one protocol in both arms, around `concurrent`
+         * simultaneous authenticated requests, SETTLED ONCE:
+         *  1. the cancellation rule holds: the window checks the test's signal
+         *     before it opens and again before its requests, and a window
+         *     already open is settled before a cancellation is thrown;
+         *  2. history, stdout and the child's own memory are read at the edge,
+         *     each classified on its own; the parent resets the peak and starts
+         *     sampling /proc; `capture` alone then opens the in-process capture;
+         *  3. EVERY ISSUED REQUEST SETTLES, each only after its whole body has
+         *     arrived, so a failure of one does not leave the others running.
+         *     Nothing is issued into a window whose capture could not open;
+         *  4. `capture` closes on drained work (nothing in flight, nothing
+         *     checked out); BOTH arms then wait, bounded, until the server
+         *     shows every application session idle outside a transaction for
+         *     the quiet interval, by its own state_change timestamps;
+         *  5. THE /proc WINDOW CLOSES AND ITS VERDICT IS RETAINED, ITS LINE
+         *     QUEUED FOR THE TEST'S REPORT, before any later read is awaited -- also when the capture could
+         *     not open or the child has failed;
+         *  6. the child's metrics, history and authority are read back, each
+         *     classified on its own, and the rest of the telemetry is printed.
+         * ONLY THEN does the window throw or assert, in this order: a request
+         * failure, a capture failure, a catalog failure, any missing evidence
+         * the assertions need, then every successful-path assertion.
+         */
+        const poll = async (label: string, concurrent: number, gateCurrency: boolean) => {
+          const historyBefore = await evidence(() => fleetHistory())
+          const linesBefore = measured.evidence().counts.unparsable
+          const childBefore = await evidence(() => measured.send('metrics'))
+          // From here to the window's settlement nothing throws past the sampler
+          // except a cancellation, after the window is settled: a capture that
+          // cannot open or close, a rejected request and a catalog failure are
+          // each caught and kept.
+          stillRunning(`the ${arm} arm's ${label} window`)
+          const window = openHaw70ProcWindow(candidate.pid)
+          let settled = false
+          /**
+           * Close the /proc window, retain its verdict and queue its line, then
+           * read the rest. Exactly once. `issued` is how many requests the
+           * window sent: none when its capture could not open or it was cancelled.
+           */
+          const settle = async (capture: any, issued: number) => {
+            if (settled) throw new Error(`${label}: a window settles once`)
+            settled = true
+            const memory = closeHaw70ProcWindow(window, ceilings.rssGrowthMiB)
+            // Read without trusting the capture's shape, so nothing here can throw
+            // before the verdict is retained.
+            const peakRss = capture?.memory?.sampledPeak?.rss
+            const baselineRss = capture?.memory?.baseline?.rss
+            const inChildGrowthMiB = typeof peakRss === 'number' && typeof baselineRss === 'number'
+              ? (peakRss - baselineRss) / 1048576 : null
+            result.windows.push({ label, memory, inChildGrowthMiB, issued })
+            diagnostic(`fleet ${arm} ${label} process (${standing}): instrumentation=${mode} pid=${candidate.pid}`
+              + ` requests=${issued}`
+              + ` thp=${hugePages}; ${describeHaw70ProcMemory(memory, ceilings.rssGrowthMiB)}`)
+            const childAfter = await evidence(() => measured.send('metrics'))
+            const stdoutLines = measured.evidence().counts.unparsable - linesBefore
+            const historyAfter = await evidence(() => fleetHistory())
+            const authority = await evidence(() => fleetAuthority())
+            const delta = historyBefore.read && historyAfter.read
+              ? { tagged: historyAfter.value.tagged - historyBefore.value.tagged,
+                untagged: historyAfter.value.untagged - historyBefore.value.untagged }
+              : null
+            const unread = ([['history before', historyBefore], ['history after', historyAfter],
+              ['authority', authority], ['child metrics before', childBefore], ['child metrics after', childAfter]] as
+              Array<[string, Evidence<unknown>]>).flatMap(([name, item]) => (item.read ? [] : [`${name} (${item.reason})`]))
+            const evidenceLine = `${describeChildMemory(childBefore.read ? childBefore.value : undefined,
+              childAfter.read ? childAfter.value : undefined)} stdoutLines=${stdoutLines};`
+              + ` history ${delta === null ? 'unavailable' : `tagged +${delta.tagged} untagged +${delta.untagged}`};`
+              + ` authority ${authority.read ? `scopes=${authority.value.scopes} published=${authority.value.published}`
+                + ` pending=${authority.value.pending}` : 'unavailable'};`
+              + ` evidence unread: ${unread.length === 0 ? 'none' : unread.join('; ')}`
+            return { memory, inChildGrowthMiB, delta, authority: authority.read ? authority.value : null, unread,
+              evidenceLine }
+          }
+          if (capturing) {
+            try {
+              await measured.send('captureBegin', { label })
+            } catch (error) {
+              // The capture never opened, so nothing is issued into this window;
+              // its process verdict and the rest of its evidence are still kept.
+              const kept = await settle(null, 0)
+              diagnostic(`fleet ${arm} ${label} capture: could not open, so no request was issued;`
+                + ` instrumentation=${mode} ${kept.evidenceLine}`)
+              throw error
+            }
+          }
+          // NO REQUEST AFTER CANCELLATION: the window is open, so it is settled --
+          // its verdict kept, its line written through diagnostic's stderr
+          // fallback -- and the cancellation is thrown with nothing issued into
+          // it. An open in-process capture ends with its process.
+          const cancelled = cancellation(`the ${arm} arm's ${label} requests`)
+          if (cancelled !== null) {
+            const kept = await settle(null, 0)
+            diagnostic(`fleet ${arm} ${label} cancelled: no request was issued;`
+              + ` instrumentation=${mode} ${kept.evidenceLine}`)
+            throw cancelled
+          }
+          const outcomes = await Promise.allSettled(Array.from({ length: concurrent },
+            () => measuredGet(ports.candidate, authorization, ceilings.apiTimeoutMs * 4)))
+          let capture: any = null
+          let closeFailure: unknown = null
+          if (capturing) {
+            try {
+              capture = await measured.send('captureEnd', { drainMs: 10_000, quietMs: 50 })
+            } catch (error) {
+              closeFailure = error
+            }
+          }
+          let quiet: CatalogQuiet | null = null
+          let quietFailure: unknown = null
+          try { quiet = await catalogQuiet(f.observer) } catch (error) { quietFailure = error }
+          const kept = await settle(capture, concurrent)
+          const { delta, authority, inChildGrowthMiB } = kept
+          const rejected = outcomes.filter((outcome): outcome is PromiseRejectedResult => outcome.status === 'rejected')
+          const settledResponses = outcomes.filter((outcome): outcome is PromiseFulfilledResult<Measured> =>
+            outcome.status === 'fulfilled').map((outcome) => outcome.value)
+          // THE REST OF THE TELEMETRY, BEFORE ANY ASSERTION: bounded, numbers and
+          // fixed words. The capture's part is built apart, so a capture of an
+          // unexpected shape is reported as such instead of replacing a request
+          // or capture failure with an error of its own.
+          const peakSample = capture?.memory?.peakRssSample
+          const captureText = (): string => {
+            try {
+              return capture === null
+                ? `in-process capture: ${capturing ? `unavailable (the close failed: ${closeFailure === null ? 'nothing returned'
+                  : describeHaw70Failure(closeFailure, secrets())})` : 'not installed in this arm, so no'
+                  + ' statement, shape, pool or drain counter exists; completion rests on the settled bodies, the'
+                  + ' committed readbacks and the catalog'}`
+                : `in-process capture (observer-inclusive, every ${capture.memory.sampleIntervalMs}ms`
+                  + ` x${capture.memory.samples}): rss ${mib(capture.memory.baseline.rss)}->${mib(capture.memory.sampledPeak.rss)}`
+                  + `->${mib(capture.memory.end.rss)}MiB (+${inChildGrowthMiB!.toFixed(1)});`
+                  + ` heapUsed ${mib(capture.memory.baseline.heapUsed)}->${mib(capture.memory.sampledPeak.heapUsed)}MiB;`
+                  + ` at the rss peak`
+                  + ` (${peakSample.source} sample ${peakSample.sample}, +${peakSample.atMs.toFixed(0)}ms) heapUsed=${mib(peakSample.heapUsed)}`
+                  + ` heapTotal=${mib(peakSample.heapTotal)} external=${mib(peakSample.external)}`
+                  + ` arrayBuffers=${mib(peakSample.arrayBuffers)}`
+                  + ` native=${mib(peakSample.rss - peakSample.heapTotal - peakSample.external)}MiB;`
+                  + ` per-field peaks, each its own instant: heapUsed=${mib(capture.memory.sampledPeak.heapUsed)}`
+                  + ` heapTotal=${mib(capture.memory.sampledPeak.heapTotal)} external=${mib(capture.memory.sampledPeak.external)}`
+                  + ` arrayBuffers=${mib(capture.memory.sampledPeak.arrayBuffers)}MiB;`
+                  + ` statements=${capture.database.statementCount} shapes=${capture.database.distinctShapes}`
+                  + ` unshaped=${capture.database.statementsUnshaped} uninstrumented=${capture.database.uninstrumented}`
+                  + ` peakInFlight=${capture.database.peakInFlight}; retained text=${capture.database.retained.textChars}`
+                  + ` values=${capture.database.retained.valueChars} chars, values dropped=${capture.database.retained.valuesDropped};`
+                  + ` pool max=${capture.pool.configuredMax} peakOut=${capture.pool.peakCheckedOut}`
+                  + ` atEnd=${capture.pool.checkedOutAtEnd} connectErrors=${capture.pool.connectErrors};`
+                  + ` close drained=${capture.closure.drained} waited=${capture.closure.waitedMs.toFixed(0)}ms`
+                  + ` inFlight=${capture.closure.inFlightAtClose} checkedOut=${capture.closure.checkedOutAtClose}`
+                  + ` issued=${capture.closure.statementsIssued} recorded=${capture.closure.statementsRecorded}`
+            } catch (error) {
+              return `in-process capture: unreadable (${describeHaw70Failure(error, secrets())})`
+            }
+          }
+          diagnostic(`fleet ${arm} ${label}: instrumentation=${mode} ${kept.evidenceLine}; ${captureText()}`
+            + `; http issued=${concurrent} settled=${outcomes.length} rejected=${rejected.length}`
+            + ` [${settledResponses.map((response) => `${response.status} ${response.latencyMs.toFixed(0)}ms`
+              + ` body=${response.payloadBytes}B clientSocketIn=${response.socketRead}B`
+              + ` clientSocketOut=${response.socketWritten}B encoding=${response.contentEncoding ?? 'identity'}`
+              + ` framing=${response.contentLength === null ? `chunked:${response.transferEncoding}` : 'length'}`).join(' | ')}];`
+            + ` catalog ${quiet === null ? `unread (${quietFailure === null ? 'not read' : describeHaw70Failure(quietFailure, secrets())})`
+              : `quiet=${quiet.quiet} waited=${quiet.waitedMs.toFixed(0)}ms reads=${quiet.reads} idle=${quiet.idle}`
+              + ` recent=${quiet.recent} busy=${quiet.busy} states=${quiet.states}`}`)
+          if (rejected.length > 0) {
+            throw new AggregateError(rejected.map((outcome) => outcome.reason),
+              `${label}: ${rejected.length} of ${concurrent} issued requests failed; all ${outcomes.length} settled`)
+          }
+          if (closeFailure !== null) throw closeFailure
+          if (quietFailure !== null) throw quietFailure
+          if (kept.unread.length > 0) {
+            throw new Error(`${label}: the window's own evidence is incomplete, so its assertions cannot run:`
+              + ` ${kept.unread.length} read(s) unavailable, each printed above`)
+          }
+          const responses = settledResponses
+          if (capturing) {
+            // The counts first, so a failed close names what was still out.
+            assert.equal(capture.closure.inFlightAtClose, 0, `${label}: no captured statement in flight at the close`)
+            assert.equal(capture.closure.checkedOutAtClose, 0, `${label}: no pool checkout out at the close`)
+            assert.equal(capture.closure.drained, true, `${label}: the window closed on drained work, quiet for`
+              + ` ${capture.closure.quietMs} ms (waited ${capture.closure.waitedMs.toFixed(0)} ms)`)
+            assert.equal(capture.closure.statementsIssued, capture.closure.statementsRecorded,
+              `${label}: every statement issued through the wrapped client completed inside the window`)
+            assert.equal(capture.closure.accounted, true, `${label}: the shape table holds every completed statement`)
+          }
+          // IN BOTH ARMS: the server shows no application session still working.
+          assert.equal(quiet!.quiet, true, `${label}: every application session idle outside a transaction for at`
+            + ` least 150 ms by the catalog's state_change, within ${quiet!.waitedMs.toFixed(0)} ms (states ${quiet!.states})`)
+          let unavailable = 0
+          let notCurrent = 0
+          const auditStatuses = new Map<string, number>()
+          for (const response of responses) {
+            assert.equal(response.status, 200, `${label}: served`)
+            assert.ok(response.latencyMs < ceilings.apiTimeoutMs,
+              `${label}: ${response.latencyMs.toFixed(0)} ms exceeds the console's own ${ceilings.apiTimeoutMs} ms timeout`)
+            const rows = response.body?.tenants
+            assert.ok(Array.isArray(rows), `${label}: a tenant list`)
+            assert.equal(rows.length, FLEET, `${label}: exactly the authorized fleet`)
+            const ids = new Set(rows.map((row: any) => String(row.id)))
+            assert.equal(ids.size, FLEET, `${label}: each tenant once`)
+            assert.equal([...ids].every((id) => authorized.has(id)), true, `${label}: only authorized tenants`)
+            assert.equal([...ids].some((id) => foreign.has(id)), false, `${label}: no foreign tenant`)
+            assert.equal(new Set(rows.map((row: any) => row.evaluatedAt)).size, 1, `${label}: one assessment time`)
+            for (const row of rows) {
+              const status = String(row.auditEvidence?.status)
+              auditStatuses.set(status, (auditStatuses.get(status) ?? 0) + 1)
+              if (row.sourceAuthority?.current === true) continue
+              notCurrent += 1
+              if (row.sourceAuthority?.reason === 'PUBLICATION_UNAVAILABLE') unavailable += 1
+              assert.notEqual(row.overallStatus, 'HEALTHY', `${label}: a non-current row is never healthy`)
+              assert.ok(row.attention.some((item: any) => item.key === SOURCE_AUTHORITY_LIMITATION_KEY))
+            }
+          }
+          // IN BOTH ARMS, from the served rows alone and before the currency
+          // gate: how many rows were not current, why, and the audit statuses.
+          diagnostic(`fleet ${arm} ${label} rows: notCurrent=${notCurrent} publicationUnavailable=${unavailable};`
+            + ` audit ${[...auditStatuses].map(([key, n]) => `${key}=${n}`).join(',')}`)
+          if (gateCurrency) {
+            assert.equal(notCurrent, 0, `${label}: every sequential row is current`)
+            // AND THE DATABASE AGREES, from another session: every served-current
+            // scope has a committed pointer to its own history and nothing pending.
+            assert.deepEqual(authority, { scopes: FLEET, published: FLEET, pending: 0 },
+              `${label}: every scope's publication committed`)
+          }
+          if (capturing) {
+            assert.equal(capture.pool.configuredMax, ceilings.poolMax, `${label}: the live pool is the configured one`)
+            // RECORDED, NOT A PRESSURE GATE: pg-pool itself never hands out more
+            // than its maximum. Contention is recorded as the queue ahead of each
+            // checkout and the longest checkout wait, and is not gated.
+            assert.ok(capture.pool.peakCheckedOut <= ceilings.poolMax, `${label}: checkouts bounded by the configured pool`)
+            assert.equal(capture.pool.connectErrors, 0, `${label}: no connection failed`)
+            assert.equal(capture.pool.checkedOutAtEnd, 0, `${label}: every checkout returned`)
+            assert.equal(capture.database.statementsUnshaped, 0, `${label}: every statement was recorded`)
+            assert.equal(capture.database.uninstrumented, 0, `${label}: no statement bypassed the observer`)
+            let historyReads = 0
+            let historyWrites = 0
+            for (const shape of capture.shapes) {
+              if (!/"tenant_health_snapshots"/.test(shape.text)) continue
+              if (/^\s*SELECT/i.test(shape.text)) historyReads += shape.count
+              else if (/^\s*INSERT/i.test(shape.text)) historyWrites += shape.count
+            }
+            // FOUR SEPARATE LEDGERS, never summed into one another: the HTTP
+            // responses, the database traffic the candidate's own client saw,
+            // the pool, and process memory (printed above, before any assertion).
+            diagnostic(`fleet ${arm} ${label} ledger: db dbSocketIn=${capture.database.socketBytesRead}B`
+              + ` dbSocketOut=${capture.database.socketBytesWritten}B accounted=${capture.closure.accounted}`
+              + ` (${capture.closure.statementsShaped}+${capture.closure.statementsUnshaped}/${capture.closure.statementsRecorded});`
+              + ` pool queuedAhead=${capture.pool.peakWaiting} checkoutWait=${capture.pool.peakCheckoutWaitMs.toFixed(1)}ms`
+              + ` peakTotal=${capture.pool.peakTotal} checkouts=${capture.pool.connectRequests}`
+              + ` backends=${capture.pool.backendPids.length}; live history statements read=${historyReads}`
+              + ` write=${historyWrites}`)
+          }
+          return { label, capture, delta: delta!, unavailable, notCurrent }
+        }
+
+        // POLL 1 PUBLISHES EVERY SCOPE: one tagged row each, all current.
+        const first = await poll('poll 1, publish', 1, true)
+        assert.deepEqual(first.delta, { tagged: FLEET, untagged: 0 }, 'one history row per authorized scope')
+        // POLL 2 DEDUPES: nothing moved, so nothing is written and all stay current.
+        const second = await poll('poll 2, unchanged', 1, true)
+        assert.deepEqual(second.delta, { tagged: 0, untagged: 0 }, 'an unchanged fleet writes no history')
+        // A SOURCE CHANGE ON A SUBSET republishes exactly that subset.
+        stillRunning(`the ${arm} arm's subset change`)
+        assert.equal((await f.observer.query(
+          `UPDATE customer_tenants SET display_name = display_name || ' (renamed)'
+            WHERE id IN (SELECT id FROM customer_tenants WHERE organization_id = $1::uuid
+                          ORDER BY display_name OFFSET 100 LIMIT $2)`, [organizationId, RENAMED])).rowCount, RENAMED)
+        const third = await poll('poll 3, subset changed', 1, true)
+        assert.deepEqual(third.delta, { tagged: RENAMED, untagged: 0 }, 'exactly the changed scopes republish')
+        // TWO AT ONCE: bounded by the same pool; non-currency is recorded, not gated.
+        const pair = await poll('concurrent pair', 2, false)
+        // ISOLATION: the foreign organization was neither served nor touched.
+        assert.deepEqual(await foreignState(), foreignBefore, 'the foreign scopes are untouched')
+
+        if (capturing) {
+          // ==============================================================
+          // THE PLAN REPLAY, A SEPARATE PHASE AFTER EVERY MEASURED WINDOW OF
+          // BOTH ARMS (this arm runs last). Its effects are accounted on their
+          // own ledger, read before and after: every public sequence, the
+          // fleet's history and the organization's authority and append state.
+          // Nothing it ran may change any of them.
+          // ==============================================================
+          const replayLedger = async () => ({
+            sequences: (await f.observer.query(
+              `SELECT sequencename::text AS name, last_value::text AS value FROM pg_sequences
+                WHERE schemaname = 'public' ORDER BY 1`)).rows,
+            history: await fleetHistory(),
+            protocol: (await f.observer.query(
+              `SELECT md5(coalesce(string_agg(row_to_json(state)::text, ',' ORDER BY state.customer_tenant_id), '')) AS authority,
+                      (SELECT count(*)::int FROM tenant_health_source_invalidations
+                        WHERE organization_id = $1::uuid) AS appends
+                 FROM tenant_health_source_authority_state AS state WHERE state.organization_id = $1::uuid`,
+              [organizationId])).rows[0],
+          })
+          const beforeReplay = await replayLedger()
+          assert.ok(beforeReplay.sequences.some((sequence: any) => sequence.name === 'tenant_health_observation_sequence'
+            && sequence.value !== null), 'the observation sequence is readable, so its accounting is not vacuous')
+          const windows = [first, second, third, pair].map((window) => ({ label: window.label, shapes: window.capture.shapes }))
+          stillRunning(`the ${arm} arm's plan replay`)
+          const plans = await replayPlans(f.observer, mergeShapes(windows))
+          const afterReplay = await replayLedger()
+          assert.deepEqual(afterReplay.sequences, beforeReplay.sequences, 'the replay allocated no sequence value')
+          assert.deepEqual(afterReplay.history, beforeReplay.history, 'the replay wrote no history')
+          assert.deepEqual(afterReplay.protocol, beforeReplay.protocol, 'the replay changed no authority or append')
+          for (const plan of plans) {
+            diagnostic(`plan ${plan.sqlSha256.slice(0, 12)} ${plan.label} [${plan.mode}: ${plan.reason}${
+              plan.unknownCalls.length === 0 ? '' : ` ${plan.unknownCalls.join(',')}`}] windows=${plan.windows.length}`
+              + ` live x${plan.count} rows=${plan.rows} returned=${plan.returned} ${plan.totalMs.toFixed(1)}ms`
+              + ` max=${plan.maxMs.toFixed(1)}ms dbIn=${plan.bytesRead}B dbOut=${plan.bytesWritten}B; values=${plan.values};`
+              + ` ${plan.plan === null ? `unplanned (${plan.failure ?? 'utility'})` : plan.plan.analyzed
+                ? `analyzed rows=${plan.plan.rows} ms=${plan.plan.ms?.toFixed(2)} hit=${plan.plan.sharedHit}`
+                  + ` read=${plan.plan.sharedRead} memoryKb=${plan.plan.memoryKb === null
+                    ? 'unknown (no node reported memory)' : plan.plan.memoryKb}`
+                  + ` spills=${plan.plan.spills.length === 0 ? 'none' : plan.plan.spills.join('/')}`
+                : `estimated rows=${plan.plan.rows} cost=${plan.plan.totalCost} memoryKb=unknown (not executed)`}`)
+          }
+          const analyzed = plans.filter((plan) => plan.mode === 'analyze')
+          diagnostic(`plan coverage: ${plans.length} shapes, ${analyzed.length} analyzed,`
+            + ` ${plans.filter((plan) => plan.mode === 'estimate').length} estimated,`
+            + ` ${plans.filter((plan) => plan.mode === 'utility').length} utility,`
+            + ` ${plans.filter((plan) => plan.failure !== null).length} refused`)
+          assert.ok(analyzed.length > 0, 'at least one positively read-only shape was executed, so the memory gate is not vacuous')
+          for (const plan of analyzed) {
+            // A refusal here means the classifier called a statement read-only and
+            // the SERVER disagreed: nothing executed, and the classifier is wrong.
+            assert.equal(plan.failure, null, `${plan.label} ${plan.sqlSha256.slice(0, 12)}: a positively read-only shape must execute`)
+            assert.deepEqual(plan.plan?.spills, [], `${plan.label}: no read spilled to disk`)
+            // The publication suite's ceiling over REPORTED plan memory; unreported is unknown.
+            if (plan.plan?.memoryKb !== null && plan.plan?.memoryKb !== undefined) {
+              assert.ok(plan.plan.memoryKb < ceilings.planMemoryMiB * 1024, `${plan.label}: reported plan memory ${plan.plan.memoryKb} kB is not below the publication suite's ${ceilings.planMemoryMiB} MiB`)
+            }
+          }
+          for (const plan of plans.filter((entry) => entry.required)) {
+            assert.equal(plan.failure, null, `${plan.label} ${plan.sqlSha256.slice(0, 12)}: every read the list sent must plan`)
+            assert.ok(plan.plan !== null, `${plan.label}: planned, executed or not`)
           }
         }
-        if (gateCurrency) assert.equal(notCurrent, 0, `${label}: every sequential row is current`)
-        assert.equal(capture.pool.configuredMax, ceilings.poolMax, `${label}: the live pool is the configured one`)
-        // RECORDED, NOT A PRESSURE GATE: pg-pool itself never hands out more
-        // than its maximum. Contention is recorded as the queue ahead of each
-        // checkout and the longest checkout wait, and is not gated.
-        assert.ok(capture.pool.peakCheckedOut <= ceilings.poolMax, `${label}: checkouts bounded by the configured pool`)
-        assert.equal(capture.pool.connectErrors, 0, `${label}: no connection failed`)
-        assert.equal(capture.pool.checkedOutAtEnd, 0, `${label}: every checkout returned`)
-        assert.equal(capture.database.statementsUnshaped, 0, `${label}: every statement was recorded`)
-        assert.equal(capture.database.uninstrumented, 0, `${label}: no statement bypassed the observer`)
-        // A SAMPLED PEAK (every 20 ms): a higher instant between samples is not seen.
-        const growthMiB = (capture.memory.sampledPeak.rss - capture.memory.baseline.rss) / 1048576
-        assert.ok(growthMiB <= ceilings.rssGrowthMiB,
-          `${label}: sampled RSS grew ${growthMiB.toFixed(1)} MiB, above the existing ${ceilings.rssGrowthMiB} MiB envelope`)
-        let historyReads = 0
-        let historyWrites = 0
-        for (const shape of capture.shapes) {
-          if (!/"tenant_health_snapshots"/.test(shape.text)) continue
-          if (/^\s*SELECT/i.test(shape.text)) historyReads += shape.count
-          else if (/^\s*INSERT/i.test(shape.text)) historyWrites += shape.count
+        // AND THE LIST MADE NO PROVIDER CALL AND REACHED NO DENIED DESTINATION.
+        const activity = await measured.send('graphActivity')
+        assert.deepEqual(activity.beforeScenario, [], 'the tenant list made no provider request')
+        assert.deepEqual((await measured.send('outboundAttempts')).denied, [])
+        diagnostic(`fleet ${arm} summary: candidate pid ${candidate.pid} instrumentation=${mode} build ${CANDIDATE};`
+          + ` ceilings latency<${ceilings.apiTimeoutMs}ms pool<=${ceilings.poolMax} rssGrowth<=${ceilings.rssGrowthMiB}MiB`
+          + ` reportedPlanMemory<${ceilings.planMemoryMiB}MiB; concurrent pair notCurrent=${pair.notCurrent}`
+          + ` publicationUnavailable=${pair.unavailable} history +${pair.delta.tagged}; foreign untouched`)
+      } catch (error) {
+        primary = { error }
+        // A LATER FAILURE DOES NOT HIDE AN EARLIER VERDICT: every window this
+        // arm measured is restated beside the primary it ended on, named and
+        // redacted, so the line stands on its own after a cancellation too.
+        diagnostic(`fleet ${arm} memory verdicts (${standing}) before this failure`
+          + ` [${describeHaw70Failure(error, secrets())}]: ${result.windows.map((window) =>
+            `${window.label} ${describeHaw70WindowVerdict(window.memory)}`).join('; ') || 'none measured'}`)
+      } finally {
+        // RECORDED, NOT ASSERTED, as the rollout test records it: the pool closes
+        // idle clients after its own idle timeout, so this count shows how many
+        // application connections were still open when teardown began; the
+        // cleanup below then requires every one gone after the stops.
+        let backendsBeforeStop = 'unread'
+        if (observing) {
+          try {
+            backendsBeforeStop = String((await applicationBackends(f.observer)).length)
+          } catch (error) {
+            backendsBeforeStop = `unread (${describeHaw70Failure(error, secrets())})`
+          }
         }
-        // FOUR SEPARATE LEDGERS, never summed into one another: the HTTP
-        // responses (body and the client socket), the database traffic the
-        // candidate's own client saw, the pool, and SAMPLED process memory.
-        context.diagnostic(`fleet ${label}: http issued=${concurrent} settled=${outcomes.length} [${responses.map(
-          (response) => `${response.status} ${response.latencyMs.toFixed(0)}ms body=${response.payloadBytes}B`
-          + ` clientSocketIn=${response.socketRead}B clientSocketOut=${response.socketWritten}B`
-          + ` encoding=${response.contentEncoding ?? 'identity'}`
-          + ` framing=${response.contentLength === null ? `chunked:${response.transferEncoding}` : 'length'}`).join(' | ')}];`
-          + ` db statements=${capture.database.statementCount} shapes=${capture.database.distinctShapes}`
-          + ` dbSocketIn=${capture.database.socketBytesRead}B dbSocketOut=${capture.database.socketBytesWritten}B`
-          + ` peakInFlight=${capture.database.peakInFlight}; close drained=${capture.closure.drained}`
-          + ` waited=${capture.closure.waitedMs.toFixed(0)}ms inFlight=${capture.closure.inFlightAtClose}`
-          + ` checkedOut=${capture.closure.checkedOutAtClose} issued=${capture.closure.statementsIssued}`
-          + ` accounted=${capture.closure.accounted}`
-          + ` (${capture.closure.statementsShaped}+${capture.closure.statementsUnshaped}/${capture.closure.statementsRecorded});`
-          + ` pool max=${capture.pool.configuredMax} peakOut=${capture.pool.peakCheckedOut}`
-          + ` queuedAhead=${capture.pool.peakWaiting} checkoutWait=${capture.pool.peakCheckoutWaitMs.toFixed(1)}ms`
-          + ` peakTotal=${capture.pool.peakTotal}`
-          + ` checkouts=${capture.pool.connectRequests} backends=${capture.pool.backendPids.length};`
-          + ` memory sampled every ${capture.memory.sampleIntervalMs}ms x${capture.memory.samples}:`
-          + ` rss ${mib(capture.memory.baseline.rss)}->${mib(capture.memory.sampledPeak.rss)}MiB (+${growthMiB.toFixed(1)})`
-          + ` heapUsed ${mib(capture.memory.baseline.heapUsed)}->${mib(capture.memory.sampledPeak.heapUsed)}MiB;`
-          + ` live history rows tagged +${delta.tagged} untagged +${delta.untagged},`
-          + ` live history statements read=${historyReads} write=${historyWrites}; notCurrent=${notCurrent}`
-          + ` publicationUnavailable=${unavailable}; audit ${[...auditStatuses].map(([key, n]) => `${key}=${n}`).join(',')}`)
-        return { label, capture, delta, unavailable, notCurrent }
+        await finishRollout({
+          apps, primary, diagnostic, secrets: secrets(),
+          cleanups: [
+            // CLEANUP BEFORE THE NEXT ARM, observed after both stops: every
+            // application connection gone from the server and both processes
+            // gone, then the arm's fixture released.
+            { label: `${arm} arm connections and processes gone`, run: async () => {
+              if (!observing) return
+              const left = await waitFor(`${arm} arm: every application backend closed after its processes stopped`,
+                () => applicationBackends(f.observer), (pids) => pids.length === 0, 15_000)
+              const alive = result.pids.filter((pid) => processAlive(pid))
+              if (alive.length > 0) throw new Error(`${arm} arm: ${alive.length} stopped process(es) still alive`)
+              diagnostic(`fleet ${arm} cleanup: arm elapsed ${(performance.now() - armStarted).toFixed(0)}ms;`
+                + ` application backends ${backendsBeforeStop} before the stops, ${left.length} after; processes`
+                + ` ${result.pids.length} stopped and gone`)
+            } },
+            { label: 'fixture end', run: () => f.end() },
+          ],
+        })
       }
+      return result
+    }
 
-      // POLL 1 PUBLISHES EVERY SCOPE: one tagged row each, all current.
-      const first = await poll('poll 1, publish', 1, true)
-      assert.deepEqual(first.delta, { tagged: FLEET, untagged: 0 }, 'one history row per authorized scope')
-      // POLL 2 DEDUPES: nothing moved, so nothing is written and all stay current.
-      const second = await poll('poll 2, unchanged', 1, true)
-      assert.deepEqual(second.delta, { tagged: 0, untagged: 0 }, 'an unchanged fleet writes no history')
-      // A SOURCE CHANGE ON A SUBSET republishes exactly that subset.
-      assert.equal((await f.observer.query(
-        `UPDATE customer_tenants SET display_name = display_name || ' (renamed)'
-          WHERE id IN (SELECT id FROM customer_tenants WHERE organization_id = $1::uuid
-                        ORDER BY display_name OFFSET 100 LIMIT $2)`, [organizationId, RENAMED])).rowCount, RENAMED)
-      const third = await poll('poll 3, subset changed', 1, true)
-      assert.deepEqual(third.delta, { tagged: RENAMED, untagged: 0 }, 'exactly the changed scopes republish')
-      // TWO AT ONCE: bounded by the same pool; non-currency is recorded, not gated.
-      const pair = await poll('concurrent pair', 2, false)
-      // ISOLATION: the foreign organization was neither served nor touched.
-      assert.deepEqual(await foreignState(), foreignBefore, 'the foreign scopes are untouched')
+    /** Each arm's result from the moment it exists, so a measured window stays comparable after a later failure. */
+    const measuredArms: Partial<Record<'lightweight' | 'detailed', Awaited<ReturnType<typeof measureArm>>>> = {}
 
-      // ================================================================
-      // THE PLAN REPLAY, A SEPARATE PHASE AFTER EVERY MEASURED WINDOW. Its
-      // effects are accounted on their own ledger, read before and after:
-      // every public sequence, the fleet's history and the organization's
-      // authority and append state. Nothing it ran may change any of them.
-      // ================================================================
-      const replayLedger = async () => ({
-        sequences: (await f.observer.query(
-          `SELECT sequencename::text AS name, last_value::text AS value FROM pg_sequences
-            WHERE schemaname = 'public' ORDER BY 1`)).rows,
-        history: await fleetHistory(),
-        protocol: (await f.observer.query(
-          `SELECT md5(coalesce(string_agg(row_to_json(state)::text, ',' ORDER BY state.customer_tenant_id), '')) AS authority,
-                  (SELECT count(*)::int FROM tenant_health_source_invalidations
-                    WHERE organization_id = $1::uuid) AS appends
-             FROM tenant_health_source_authority_state AS state WHERE state.organization_id = $1::uuid`,
-          [organizationId])).rows[0],
-      })
-      const beforeReplay = await replayLedger()
-      assert.ok(beforeReplay.sequences.some((sequence: any) => sequence.name === 'tenant_health_observation_sequence'
-        && sequence.value !== null), 'the observation sequence is readable, so its accounting is not vacuous')
-      const windows = [first, second, third, pair].map((window) => ({ label: window.label, shapes: window.capture.shapes }))
-      const plans = await replayPlans(f.observer, mergeShapes(windows))
-      const afterReplay = await replayLedger()
-      assert.deepEqual(afterReplay.sequences, beforeReplay.sequences, 'the replay allocated no sequence value')
-      assert.deepEqual(afterReplay.history, beforeReplay.history, 'the replay wrote no history')
-      assert.deepEqual(afterReplay.protocol, beforeReplay.protocol, 'the replay changed no authority or append')
-      for (const plan of plans) {
-        context.diagnostic(`plan ${plan.sqlSha256.slice(0, 12)} ${plan.label} [${plan.mode}: ${plan.reason}${
-          plan.unknownCalls.length === 0 ? '' : ` ${plan.unknownCalls.join(',')}`}] windows=${plan.windows.length}`
-          + ` live x${plan.count} rows=${plan.rows} returned=${plan.returned} ${plan.totalMs.toFixed(1)}ms`
-          + ` max=${plan.maxMs.toFixed(1)}ms dbIn=${plan.bytesRead}B dbOut=${plan.bytesWritten}B; values=${plan.values};`
-          + ` ${plan.plan === null ? `unplanned (${plan.failure ?? 'utility'})` : plan.plan.analyzed
-            ? `analyzed rows=${plan.plan.rows} ms=${plan.plan.ms?.toFixed(2)} hit=${plan.plan.sharedHit}`
-              + ` read=${plan.plan.sharedRead} memoryKb=${plan.plan.memoryKb === null
-                ? 'unknown (no node reported memory)' : plan.plan.memoryKb}`
-              + ` spills=${plan.plan.spills.length === 0 ? 'none' : plan.plan.spills.join('/')}`
-            : `estimated rows=${plan.plan.rows} cost=${plan.plan.totalCost} memoryKb=unknown (not executed)`}`)
+    // ==================================================================
+    // THE ARMS, IN A FIXED ORDER: lightweight first, so the gated arm meets
+    // the colder database, then detailed, whose replay runs after every
+    // window of both. Only a lightweight memory verdict that does not pass
+    // waits: its line is queued at once for the test's report, and it is
+    // asserted after the detailed arm has produced its evidence. Any other
+    // lightweight failure is the primary and
+    // ends the test before the detailed arm starts; a detailed failure is its
+    // own primary, thrown after the gate.
+    // ==================================================================
+    try {
+      const lightweight = await measureArm('none')
+      let detailedFailure: unknown = null
+      try {
+        await measureArm('capture')
+      } catch (error) {
+        detailedFailure = error
       }
-      const analyzed = plans.filter((plan) => plan.mode === 'analyze')
-      context.diagnostic(`plan coverage: ${plans.length} shapes, ${analyzed.length} analyzed,`
-        + ` ${plans.filter((plan) => plan.mode === 'estimate').length} estimated,`
-        + ` ${plans.filter((plan) => plan.mode === 'utility').length} utility,`
-        + ` ${plans.filter((plan) => plan.failure !== null).length} refused`)
-      assert.ok(analyzed.length > 0, 'at least one positively read-only shape was executed, so the memory gate is not vacuous')
-      for (const plan of analyzed) {
-        // A refusal here means the classifier called a statement read-only and
-        // the SERVER disagreed: nothing executed, and the classifier is wrong.
-        assert.equal(plan.failure, null, `${plan.label} ${plan.sqlSha256.slice(0, 12)}: a positively read-only shape must execute`)
-        assert.deepEqual(plan.plan?.spills, [], `${plan.label}: no read spilled to disk`)
-        // The publication suite's ceiling over REPORTED plan memory; unreported is unknown.
-        if (plan.plan?.memoryKb !== null && plan.plan?.memoryKb !== undefined) {
-          assert.ok(plan.plan.memoryKb < ceilings.planMemoryMiB * 1024, `${plan.label}: reported plan memory ${plan.plan.memoryKb} kB is not below the publication suite's ${ceilings.planMemoryMiB} MiB`)
-        }
+      // THE COMPARISON AND ITS LIMITS, printed with it. One process and one
+      // sample per arm, in a fixed order: the detailed arm meets a database that
+      // already served, and then deleted, the lightweight arm's fixture, and
+      // whatever database and file caches that arm warmed. The spread between
+      // comparable processes is not measured, so no difference between the arms
+      // is attributed to the observer. A detailed window the arm measured is
+      // compared even when the arm failed later, and the line says so: the
+      // arm failed after every window but its last, and in or after its last.
+      // A detailed window that issued no request (its capture could not open,
+      // or it was cancelled) is printed as not comparable.
+      const detailedWindows = measuredArms.detailed?.windows ?? []
+      const lastDetailed = detailedWindows.at(-1)
+      const unpaired = detailedFailure === null ? 'not measured' : 'not measured, the detailed arm failed first'
+      for (const window of lightweight.windows) {
+        const paired = detailedWindows.find((entry) => entry.label === window.label)
+        const detailedText = paired === undefined ? unpaired : `${describeHaw70WindowVerdict(paired.memory)}${
+          paired.issued === 0 ? ' (no request issued, so not comparable)' : ''}`
+        const failedText = paired === undefined || detailedFailure === null ? ''
+          : `; the detailed arm failed ${paired === lastDetailed ? 'in or after' : 'after'} this window`
+        const inProcess = paired?.inChildGrowthMiB ?? null
+        diagnostic(`fleet comparison ${window.label} [order lightweight then detailed, one process and one`
+          + ` sample each, fixed order, not repeated; the detailed arm meets a database that served and deleted the`
+          + ` lightweight fixture, and its caches; spread unmeasured, no difference attributed to the observer]:`
+          + ` parent-measured lightweight (no observer, gated)=${describeHaw70WindowVerdict(window.memory)}`
+          + ` detailed (observer-inclusive, not gated)=${detailedText}`
+          + ` detailed-in-process=${inProcess === null ? (paired === undefined ? unpaired : 'n/a')
+            : `+${inProcess.toFixed(1)}MiB (sampled, observer-inclusive)`}${failedText}`)
       }
-      for (const plan of plans.filter((entry) => entry.required)) {
-        assert.equal(plan.failure, null, `${plan.label} ${plan.sqlSha256.slice(0, 12)}: every read the list sent must plan`)
-        assert.ok(plan.plan !== null, `${plan.label}: planned, executed or not`)
+      // THE GATE: the existing envelope over the endpoint's own process, in every
+      // window, measured with no observer inside it. Only a kernel-reported upper
+      // bound within the envelope passes; a window over it fails, and a window
+      // whose bound is indeterminate is unproved, which fails the gate as well.
+      assert.deepEqual(lightweight.windows.map((window) => window.label),
+        ['poll 1, publish', 'poll 2, unchanged', 'poll 3, subset changed', 'concurrent pair'],
+        'every window of the lightweight arm was measured, so the gate is not vacuous')
+      const notWithin = lightweight.windows.filter((window) => !window.memory.pass)
+      if (notWithin.length > 0 && detailedFailure !== null) {
+        diagnostic(`fleet detailed arm also failed, after the lightweight verdict it does not replace: ${
+          describeHaw70Failure(detailedFailure, armSecrets.flatMap((read) => read()))}`)
       }
-      // AND THE LIST MADE NO PROVIDER CALL AND REACHED NO DENIED DESTINATION.
-      const activity = await measured.send('graphActivity')
-      assert.deepEqual(activity.beforeScenario, [], 'the tenant list made no provider request')
-      assert.deepEqual((await measured.send('outboundAttempts')).denied, [])
-      context.diagnostic(`fleet summary: candidate pid ${candidate.pid} build ${CANDIDATE}; ceilings`
-        + ` latency<${ceilings.apiTimeoutMs}ms pool<=${ceilings.poolMax} rssGrowth<=${ceilings.rssGrowthMiB}MiB reportedPlanMemory<${ceilings.planMemoryMiB}MiB;`
-        + ` concurrent pair notCurrent=${pair.notCurrent} publicationUnavailable=${pair.unavailable}`
-        + ` history +${pair.delta.tagged}; foreign untouched`)
+      assert.equal(notWithin.length, 0, `the endpoint process was not shown to stay within the existing`
+        + ` ${ceilings.rssGrowthMiB} MiB RSS growth envelope with no observer installed: ${notWithin.map((window) =>
+          `${window.label} ${describeHaw70WindowVerdict(window.memory)}`).join('; ')}`)
+      if (detailedFailure !== null) throw detailedFailure
     } catch (error) {
-      primary = { error }
-    } finally {
-      await finishRollout({
-        apps, primary, diagnostic: (line) => context.diagnostic(line), secrets: secrets(),
-        cleanups: [{ label: 'fixture end', run: () => f.end() }],
-      })
+      // AFTER A CANCELLATION node:test has already reported this test and
+      // discards the body's later rejection, so whatever ends the fleet -- an
+      // arm's primary, its cleanup failures, the gate or the detailed arm's
+      // failure -- is also described, redacted, through the sink, whose stderr
+      // fallback the runner relays. The same error is still thrown.
+      if (context.signal.aborted) {
+        diagnostic(`fleet failure after cancellation: ${describeHaw70Failure(error, armSecrets.flatMap((read) => read()))}`)
+      }
+      throw error
     }
   })
