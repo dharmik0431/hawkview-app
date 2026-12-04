@@ -5561,9 +5561,10 @@ test('HAW-70 truncation refuses source, parent cascade and multi-table operation
 // migration's committed bytes. Nothing they create survives the transaction,
 // and they assert so. The staged upgrade observes the real commit boundaries.
 //
-// TWO PURE HELPERS ARE ALLOWLISTED, not restricted: the invalidators call them
-// on every write that changes a row, so restricting them refused harmless
-// provider writes. They keep exactly the provider's default EXECUTE, which
+// TWO PURE HELPERS ARE ALLOWLISTED, not restricted: the input invalidators
+// call the column helper on every firing, zero-row statements included, and
+// the projection helper for each updated row, so restricting them refused
+// harmless provider writes. They keep exactly the provider's default EXECUTE, which
 // reaches no row and no private state; their creating transaction checks the
 // exact reviewed body and properties first. Every other private object --
 // every table, view, sequence and mutating function -- is restricted.
@@ -6500,8 +6501,10 @@ test('HAW-70 each creation transaction\'s restriction removes a provider-like de
         // role that cannot read `organizations` applies, because an emptiness
         // check runs before the read -- without those checks it is refused at
         // the read. This replays function bodies against the final relations
-        // and grants; the committed boundaries themselves are observed by the
-        // staged upgrade.
+        // and grants, not at their committed stops. The staged upgrade
+        // observes ACLs and history at the boundaries and runs no DML there;
+        // the upgrade-stop test at the end of this file runs DML after each
+        // committed stop.
         const versionPattern = /^CREATE (?:OR REPLACE )?FUNCTION public\.(tenant_health_\w+)\(\)\nRETURNS trigger\n[\s\S]*?\n\$\$;$/gm
         const statementFunctions = new Set(sourceTriggers.map(row => row.fn))
         const versions = readdirSync(MIGRATIONS_DIRECTORY).filter(name => /^\d{14}_/.test(name)).sort()
@@ -6590,6 +6593,24 @@ test('HAW-70 each creation transaction\'s restriction removes a provider-like de
         await client.query(`GRANT EXECUTE ON FUNCTION public.tenant_health_input_columns(regclass),
           public.tenant_health_input_projection(jsonb, text[]) TO ${id(roles.parentless)}`)
         const privateRefusal = /^permission denied for (table|sequence|view) tenant_health_/
+        // The function a provider refusal came from: the innermost PL/pgSQL
+        // frame of its context. A surviving deletion also cascades to child
+        // rows whose own invalidators refuse the provider, so the code and
+        // message alone cannot show that the version under test refused it.
+        const refusalOrigin = async (sql: string, params: unknown[]) => {
+          await client.query('SAVEPOINT provider_refusal')
+          try {
+            await client.query('SET LOCAL ROLE service_role')
+            await client.query(sql, params)
+            return null
+          } catch (error) {
+            const where = (error as { where?: unknown }).where
+            return /PL\/pgSQL function (?:public\.)?(\w+)\(/.exec(typeof where === 'string' ? where : '')?.[1] ?? null
+          } finally {
+            await client.query('ROLLBACK TO SAVEPOINT provider_refusal')
+            await client.query('RELEASE SAVEPOINT provider_refusal')
+          }
+        }
         const strippedRefusals: Record<string, string[]> = {}
         for (const version of versions) {
           const name = versionLabel(version)
@@ -6606,6 +6627,8 @@ test('HAW-70 each creation transaction\'s restriction removes a provider-like de
               const refused = await asProvider(['service_role'], direct.sql, direct.params)
               assert.equal(refused.code, '42501', `${name}: a DELETE whose organization survives`)
               assert.match(refused.message, privateRefusal, name)
+              assert.equal(await refusalOrigin(direct.sql, direct.params), version.fn,
+                `${name}: refused by the replayed version itself, not by a cascaded family's guard`)
               assert.deepEqual(await asProvider(['service_role'], 'DELETE FROM public.organizations WHERE id = $1',
                 [organizationId]), { code: 'ok', rows: 1, message: '' }, `${name}: the populated organization's cascade`)
               for (const { table } of triggersOf(version.fn).filter(row => row.event === 'DELETE')) {
@@ -6965,6 +6988,22 @@ test('HAW-70 each creation transaction\'s restriction removes a provider-like de
         const directCall = await asServiceRole('SELECT public.tenant_health_discard_on_organization_delete()', [])
         assert.deepEqual([directCall.outcome, directCall.message],
           ['42501', 'permission denied for function tenant_health_discard_on_organization_delete'])
+        // Nor can it attach the discard to a table it owns: CREATE TRIGGER
+        // checks EXECUTE on the function, which the provider does not hold.
+        await client.query('SAVEPOINT discard_attach')
+        try {
+          await client.query('SET LOCAL ROLE service_role')
+          await client.query('CREATE TEMPORARY TABLE haw70_discard_attach (id uuid)')
+          await assert.rejects(client.query(`CREATE TRIGGER haw70_discard_attach
+              AFTER DELETE ON pg_temp.haw70_discard_attach REFERENCING OLD TABLE AS organization_deleted_rows
+              FOR EACH STATEMENT EXECUTE FUNCTION public.tenant_health_discard_on_organization_delete()`),
+          // CREATE TRIGGER names the function as the statement wrote it.
+          (error: { code?: string; message?: string }) => error.code === '42501'
+            && error.message === 'permission denied for function public.tenant_health_discard_on_organization_delete')
+        } finally {
+          await client.query('ROLLBACK TO SAVEPOINT discard_attach')
+          await client.query('RELEASE SAVEPOINT discard_attach')
+        }
         await client.query('SAVEPOINT discard_direct_call')
         try {
           await assert.rejects(client.query('SELECT public.tenant_health_discard_on_organization_delete()'),
@@ -7058,5 +7097,1111 @@ test('HAW-70 each creation transaction\'s restriction removes a provider-like de
       assert.equal((await client.query('SELECT 1 FROM customer_tenants WHERE id = $1', [tenantId])).rowCount, 0)
     } finally {
       await client.end()
+    }
+  })
+
+/* ============ HAW-70 provider-modelled DML at every committed upgrade stop ============ */
+//
+// WHAT THIS ADDS. The provider cases above replay each function body from its
+// committed bytes on the FINAL schema, and the staged upgrade observes ACLs and
+// history at its three deployment stages. Neither drives DML at the committed
+// stops an upgrade actually passes through. This case does, on this registered
+// disposable PostgreSQL 16 service:
+//
+// - A SCRATCH DATABASE whose name it generates, on the same service, so the
+//   registered database every suite above uses is never migrated twice or
+//   modelled. It skips in the reserved local profile, refuses to run anywhere
+//   but the hosted service, and refuses if a provider role name already
+//   exists: nothing found is adopted or dropped. It removes exactly the
+//   database and the roles it created and then, on failure as well as success,
+//   proves the database gone, the cluster's role set as found and the
+//   registered database's history unchanged. The original failure is reported
+//   first, with every cleanup or postcondition failure after it, each with its
+//   cause, in the message CI's TAP log prints. A node:test timeout reports only
+//   the timeout: cleanup and postconditions still run after it, unreported.
+// - THE EXACT BYTES. Released main's migrations, each hashed against the
+//   reviewed source manifest's released-main entry, applied as one deployment;
+//   then the twenty candidate migrations, each hashed against its candidate
+//   entry, applied one at a time in the order an upgrade applies them, each
+//   committed before anything is observed. Each file's bytes run as one SQL
+//   script; the `_prisma_migrations` row around it is MODELLED. This is not the
+//   Prisma CLI: the staged upgrade remains the only proof of Prisma itself
+//   through the upgrade stops.
+// - THE PROVIDER, MODELLED BEFORE THE FIRST MIGRATION: anon, authenticated and a
+//   NOINHERIT, BYPASSRLS service_role, with the default privileges that hand
+//   them every object the applying role creates in `public`. Every guarded
+//   block in every migration therefore takes its provider branch here.
+// - AN INDEPENDENT SESSION: a separate connection, as the CI service user, that
+//   takes a NOINHERIT authenticator's identity by SET SESSION AUTHORIZATION and
+//   then SETs ROLE service_role. The authenticator is NOLOGIN, so this SIMULATES
+//   the provider's authenticator login; none of the four modelled roles logs
+//   in. It sees only what each stop committed.
+//
+// At released main and after every committed stop it records, and compares with
+// an expectation derived from where each family's DELETE guard is installed:
+// zero-row DELETEs succeed; deleting the populated organization (every
+// source family populated), a never-tenanted one, a historical one, a retired
+// one, two at once, and one beside its own tenant succeeds; a direct DELETE of a
+// surviving organization's row is refused once its family's guard is installed
+// and applied before; the same row deleted beside the populated organization's
+// deletion refuses the statement whole; and an RLS-subject writer that may not
+// see the parent is refused by the parent read. The installed DELETE guards and
+// their versions must match, and an owner-side digest of every source and
+// protocol row and sequence must be unchanged around every probe. At each stop
+// that installs a tombstone version, two clients show the cascade waiting on its
+// own scope's authority, and a direct delete waiting on an uncommitted deletion
+// of its parent and still refused when that deletion rolls back. After the last
+// stop the provider session deletes the populated organization and commits, and
+// every source family's rows, its authority and its pending appends are gone
+// while nothing else moved.
+
+const UPGRADE_SOURCE_MANIFEST = fileURLToPath(
+  new globalThis.URL('../../scripts/haw70-upgrade-source-manifest.json', import.meta.url))
+const RELEASED_MAIN_COMMIT = '8acedbf42fffa9e9933d454280a7567589c33507'
+
+/** The candidate migrations an upgrade from released main applies, in the order it applies them. */
+const UPGRADE_STOPS = [
+  '20261109150000_tenant_health_source_authority_foundation',
+  '20261109150100_tenant_health_exact_source_index',
+  '20261109150200_tenant_health_attach_source_key',
+  '20261109150300_tenant_health_source_authority_table',
+  '20261109150400_tenant_health_source_authority_backfill',
+  '20261109150500_tenant_health_snapshot_constraint_validation',
+  '20261113021500_tenant_health_tenant_deletion_tombstone',
+  '20261113031300_tenant_health_audit_source_revision',
+  '20261113144000_tenant_health_authority_on_tenant_insert',
+  '20261113170000_tenant_health_reconciliation_marker',
+  '20261114191500_tenant_health_sync_state_source_revision',
+  '20261114233000_tenant_health_writer_row_security_guard',
+  '20261115003500_tenant_health_truncate_refusal',
+  '20261116024500_tenant_health_input_snapshot_source_revision',
+  '20261130190000_tenant_health_source_invalidation_log',
+  '20261130190100_tenant_health_lifecycle_discards_pending',
+  '20261130190200_tenant_health_remaining_input_writers',
+  '20261130190300_tenant_health_fold_coherence_and_retrofit',
+  '20261130190400_tenant_health_fold_headroom_reserve',
+  '20261203120000_tenant_health_fold_headroom_floor',
+] as const
+type UpgradeStop = typeof UPGRADE_STOPS[number]
+/** Released main, then every candidate stop. */
+type StopLabel = 'released main' | UpgradeStop
+
+/** The source tables an organization's deletion cascades into, each with a statement-level DELETE guard. */
+const STOP_TABLES = ['customer_tenants', 'directory_audit_logs', 'sync_states', 'tenant_entra_snapshots',
+  'tenant_connections', 'tenant_licenses', 'tenant_collection_field_states', 'm365_activity_subscriptions'] as const
+type StopTable = typeof STOP_TABLES[number]
+
+/** Each family's DELETE guard: its trigger function and the stop that first installs it. */
+const DELETE_GUARDS: Readonly<Record<StopTable, { fn: string; from: UpgradeStop }>> = {
+  customer_tenants: { fn: 'tenant_health_tombstone_on_tenant_delete',
+    from: '20261113021500_tenant_health_tenant_deletion_tombstone' },
+  directory_audit_logs: { fn: 'tenant_health_invalidate_on_audit_change',
+    from: '20261113031300_tenant_health_audit_source_revision' },
+  sync_states: { fn: 'tenant_health_invalidate_on_sync_state_change',
+    from: '20261114191500_tenant_health_sync_state_source_revision' },
+  tenant_entra_snapshots: { fn: 'tenant_health_invalidate_on_input_snapshot_change',
+    from: '20261116024500_tenant_health_input_snapshot_source_revision' },
+  tenant_connections: { fn: 'tenant_health_invalidate_on_tenant_input_change',
+    from: '20261130190200_tenant_health_remaining_input_writers' },
+  tenant_licenses: { fn: 'tenant_health_invalidate_on_tenant_input_change',
+    from: '20261130190200_tenant_health_remaining_input_writers' },
+  tenant_collection_field_states: { fn: 'tenant_health_invalidate_on_tenant_input_change',
+    from: '20261130190200_tenant_health_remaining_input_writers' },
+  m365_activity_subscriptions: { fn: 'tenant_health_invalidate_on_tenant_input_change',
+    from: '20261130190200_tenant_health_remaining_input_writers' },
+}
+const ORGANIZATION_DISCARD = { fn: 'tenant_health_discard_on_organization_delete',
+  from: '20261130190000_tenant_health_source_invalidation_log' } as const
+
+/** The stops at which each guard function's body or settings change: the versions a stop exercises. */
+const GUARD_VERSIONS: Readonly<Record<string, readonly UpgradeStop[]>> = {
+  tenant_health_tombstone_on_tenant_delete: ['20261113021500_tenant_health_tenant_deletion_tombstone',
+    '20261130190100_tenant_health_lifecycle_discards_pending', '20261203120000_tenant_health_fold_headroom_floor'],
+  tenant_health_invalidate_on_audit_change: ['20261113031300_tenant_health_audit_source_revision',
+    '20261130190300_tenant_health_fold_coherence_and_retrofit'],
+  tenant_health_invalidate_on_sync_state_change: ['20261114191500_tenant_health_sync_state_source_revision',
+    '20261130190300_tenant_health_fold_coherence_and_retrofit'],
+  tenant_health_invalidate_on_input_snapshot_change: ['20261116024500_tenant_health_input_snapshot_source_revision',
+    '20261130190300_tenant_health_fold_coherence_and_retrofit'],
+  tenant_health_invalidate_on_tenant_input_change: ['20261130190200_tenant_health_remaining_input_writers'],
+  tenant_health_discard_on_organization_delete: ['20261130190000_tenant_health_source_invalidation_log'],
+}
+
+const STOP_INDEX = (stop: StopLabel): number => stop === 'released main' ? -1 : UPGRADE_STOPS.indexOf(stop)
+const guardInstalled = (table: StopTable, stop: StopLabel): boolean =>
+  STOP_INDEX(stop) >= UPGRADE_STOPS.indexOf(DELETE_GUARDS[table].from)
+
+/** The fixture, seeded on released main before the upgrade, as production data would be. */
+const STOP_FIXTURE = {
+  // Every source family populated: the cascade under test.
+  populated: { organization: 'a0000000-0000-4000-8000-00000000000a', tenant: 'a0000000-0000-4000-8000-0000000000a1' },
+  // Every source family populated, never deleted: the direct and mixed targets.
+  surviving: { organization: 'b0000000-0000-4000-8000-00000000000b', tenant: 'b0000000-0000-4000-8000-0000000000b1' },
+  // Its only tenant was deleted on released main, before any authority existed.
+  historical: { organization: 'c0000000-0000-4000-8000-00000000000c', tenant: 'c0000000-0000-4000-8000-0000000000c1' },
+  // Its only tenant is deleted by the owner once the tombstone is installed: a dead authority.
+  retired: { organization: 'd0000000-0000-4000-8000-00000000000d', tenant: 'd0000000-0000-4000-8000-0000000000d1' },
+  // Never had a tenant.
+  empty: { organization: 'e0000000-0000-4000-8000-00000000000e' },
+  // Matches no row: the zero-row statements.
+  absent: 'f0000000-0000-4000-8000-00000000000f',
+} as const
+
+type StopQueryable = { query: (text: string, params?: unknown[]) => Promise<{ rows: any[]; rowCount: number | null }> }
+/** A refusal names the private object it hit and the innermost PL/pgSQL function that raised it. */
+type StopOutcome = { code: 'ok'; rows: number } | { code: string; message: string; origin: string | null }
+
+function stopOutcome(error: unknown): StopOutcome {
+  const value = error as { code?: unknown; message?: unknown; where?: unknown }
+  if (typeof value?.code !== 'string' || typeof value.message !== 'string') throw error
+  const origin = /PL\/pgSQL function (?:public\.)?(\w+)\(/.exec(typeof value.where === 'string' ? value.where : '')
+  return { code: value.code, message: value.message, origin: origin ? origin[1] : null }
+}
+
+/** One deterministic source row per family for a tenant, written as the applying role. */
+async function seedStopSources(owner: StopQueryable, organization: string, tenant: string, tag: string): Promise<void> {
+  const row = (family: number) => `${tenant.slice(0, 33)}${family.toString(16).padStart(3, '0')}`
+  await owner.query(`INSERT INTO public.directory_audit_logs (id, organization_id, customer_tenant_id,
+      microsoft_audit_id, event_date_time, activity_display_name, raw, expires_at)
+    VALUES ($1, $2, $3, $4, '2026-12-01T00:00:00Z', 'HAW-70 stop fixture', '{}'::jsonb, '2027-12-01T00:00:00Z')`,
+  [row(1), organization, tenant, `haw70-stop-${tag}`])
+  await owner.query(`INSERT INTO public.sync_states (id, organization_id, customer_tenant_id, resource_type, updated_at)
+    VALUES ($1, $2, $3, 'USERS', '2026-12-01T00:00:00Z')`, [row(2), organization, tenant])
+  await owner.query(`INSERT INTO public.tenant_entra_snapshots (id, organization_id, customer_tenant_id, resource_type,
+      updated_at) VALUES ($1, $2, $3, 'AUTH_REGISTRATIONS', '2026-12-01T00:00:00Z')`, [row(3), organization, tenant])
+  await owner.query(`INSERT INTO public.tenant_connections (id, organization_id, customer_tenant_id, updated_at)
+    VALUES ($1, $2, $3, '2026-12-01T00:00:00Z')`, [row(4), organization, tenant])
+  await owner.query(`INSERT INTO public.tenant_licenses (id, organization_id, customer_tenant_id, microsoft_sku_id,
+      sku_part_number, updated_at) VALUES ($1, $2, $3, $4, 'HAW70_STOP_SKU', '2026-12-01T00:00:00Z')`,
+  [row(5), organization, tenant, row(0x5f)])
+  await owner.query(`INSERT INTO public.tenant_collection_field_states (id, organization_id, customer_tenant_id,
+      field_key, state, updated_at) VALUES ($1, $2, $3, 'haw70.stop', 'COLLECTED', '2026-12-01T00:00:00Z')`,
+  [row(6), organization, tenant])
+  await owner.query(`INSERT INTO public.m365_activity_subscriptions (id, organization_id, customer_tenant_id,
+      content_type, updated_at) VALUES ($1, $2, $3, 'Audit.AzureActiveDirectory', '2026-12-01T00:00:00Z')`,
+  [row(7), organization, tenant])
+}
+
+async function seedStopFixture(owner: StopQueryable): Promise<void> {
+  const organizations = [STOP_FIXTURE.populated, STOP_FIXTURE.surviving, STOP_FIXTURE.historical,
+    STOP_FIXTURE.retired, STOP_FIXTURE.empty]
+  for (const [index, { organization }] of organizations.entries()) {
+    await owner.query(`INSERT INTO public.organizations (id, name, slug, updated_at)
+      VALUES ($1, 'HAW-70 upgrade stop fixture', $2, '2026-12-01T00:00:00Z')`, [organization, `haw70-stop-${index}`])
+  }
+  for (const [index, { organization, tenant }] of [STOP_FIXTURE.populated, STOP_FIXTURE.surviving,
+    STOP_FIXTURE.historical, STOP_FIXTURE.retired].entries()) {
+    await owner.query(`INSERT INTO public.customer_tenants (id, organization_id, microsoft_tenant_id, updated_at)
+      VALUES ($1, $2, $3, '2026-12-01T00:00:00Z')`, [tenant, organization, `${tenant.slice(0, 9)}1111-4111-8111-11111111111${index}`])
+  }
+  await seedStopSources(owner, STOP_FIXTURE.populated.organization, STOP_FIXTURE.populated.tenant, 'populated')
+  await seedStopSources(owner, STOP_FIXTURE.surviving.organization, STOP_FIXTURE.surviving.tenant, 'surviving')
+  assert.equal((await owner.query('DELETE FROM public.customer_tenants WHERE id = $1',
+    [STOP_FIXTURE.historical.tenant])).rowCount, 1)
+}
+
+/**
+ * The owner's digest of everything a probe could move: every source table and
+ * every protocol table (each row as JSON), and every protocol sequence.
+ */
+async function stopDigest(owner: StopQueryable): Promise<Record<string, string>> {
+  const relations = (await owner.query(`SELECT c.relname::text AS name FROM pg_catalog.pg_class AS c
+     WHERE c.relnamespace = 'public'::regnamespace AND c.relkind = 'r'
+       AND (c.relname = ANY($1::text[]) OR starts_with(c.relname, 'tenant_health_'))
+     ORDER BY 1`, [['organizations', ...STOP_TABLES]])).rows.map(row => row.name as string)
+  const digest: Record<string, string> = {}
+  if (relations.length > 0) {
+    const rows = (await owner.query(relations.map(name => `SELECT '${name}' AS relation, count(*)::text AS n,
+        COALESCE(md5(string_agg(to_jsonb(r)::text, '|' ORDER BY to_jsonb(r)::text)), '') AS h FROM public.${name} AS r`)
+      .join(' UNION ALL '))).rows
+    for (const row of rows) digest[row.relation] = `${row.n}:${row.h}`
+  }
+  for (const row of (await owner.query(`SELECT sequencename::text AS name, COALESCE(last_value::text, 'unset') AS v
+      FROM pg_catalog.pg_sequences WHERE schemaname = 'public' AND starts_with(sequencename, 'tenant_health_')
+     ORDER BY 1`)).rows) digest[`sequence:${row.name}`] = row.v
+  return digest
+}
+
+/**
+ * The owner's digest of every row stopDigest covers that does NOT belong to
+ * `organization`: organizations other than it, and each source or protocol
+ * table's rows of other organizations (a table without `organization_id`
+ * whole). Used around the final committed cascade, which may remove only that
+ * organization's rows.
+ */
+async function stopDigestOutside(owner: StopQueryable, organization: string): Promise<Record<string, string>> {
+  const relations = (await owner.query(`SELECT c.relname::text AS name,
+       EXISTS (SELECT 1 FROM pg_catalog.pg_attribute AS a WHERE a.attrelid = c.oid
+                AND a.attname = 'organization_id' AND NOT a.attisdropped) AS scoped
+       FROM pg_catalog.pg_class AS c
+     WHERE c.relnamespace = 'public'::regnamespace AND c.relkind = 'r'
+       AND (c.relname = ANY($1::text[]) OR starts_with(c.relname, 'tenant_health_'))
+     ORDER BY 1`, [['organizations', ...STOP_TABLES]])).rows as { name: string; scoped: boolean }[]
+  const digest: Record<string, string> = {}
+  for (const { name, scoped } of relations) {
+    const outside = name === 'organizations' ? 'r.id::text <> $1::text'
+      : scoped ? 'r.organization_id::text IS DISTINCT FROM $1::text' : '$1::text IS NOT NULL'
+    const row = (await owner.query(`SELECT count(*)::text AS n, COALESCE(md5(string_agg(to_jsonb(r)::text, '|'
+        ORDER BY to_jsonb(r)::text)), '') AS h FROM public.${name} AS r WHERE ${outside}`, [organization])).rows[0]
+    digest[name] = `${row.n}:${row.h}`
+  }
+  return digest
+}
+
+/** Rows each fixture organization holds per source table, as any reader with SELECT sees them. */
+async function stopFootprint(session: StopQueryable): Promise<Record<string, string>> {
+  const rows = (await session.query(['organizations', ...STOP_TABLES].map(table => `SELECT '${table}' AS relation,
+      ${table === 'organizations' ? 'id' : 'organization_id'}::text AS organization, count(*)::int AS n
+      FROM public.${table} GROUP BY 2`).join(' UNION ALL ') + ' ORDER BY 1, 2')).rows
+  const names = new Map<string, string>(Object.entries(STOP_FIXTURE).flatMap(([name, value]) =>
+    typeof value === 'string' ? [] : [[value.organization, name] as [string, string]]))
+  return Object.fromEntries(rows.map(row => [`${row.relation}:${names.get(row.organization) ?? 'other'}`, String(row.n)]))
+}
+
+/** The rows a direct DELETE of the populated organization's source takes, per family. */
+const POPULATED_ROW: Readonly<Record<StopTable, string>> = Object.fromEntries(STOP_TABLES.map(table =>
+  [table, table === 'customer_tenants' ? `id = '${STOP_FIXTURE.populated.tenant}'`
+    : `customer_tenant_id = '${STOP_FIXTURE.populated.tenant}'`])) as Record<StopTable, string>
+
+/** The rows a direct DELETE of the surviving organization's source takes, per family. */
+const SURVIVING_ROW: Readonly<Record<StopTable, string>> = Object.fromEntries(STOP_TABLES.map(table =>
+  [table, table === 'customer_tenants' ? `id = '${STOP_FIXTURE.surviving.tenant}'`
+    : `customer_tenant_id = '${STOP_FIXTURE.surviving.tenant}'`])) as Record<StopTable, string>
+
+/** What each probe of one stop observed, in the shape the expectation is written in. */
+interface StopObservation {
+  guards: string[]
+  zeroRow: Record<'organizations' | StopTable, StopOutcome>
+  /** Relation locks the provider session holds on any `tenant_health_` object after each zero-row statement. */
+  zeroRowLocks: Record<'organizations' | StopTable, Record<string, string>>
+  organizationDeletes: Record<string, StopOutcome>
+  cascadeFootprint: Record<string, string>
+  direct: Record<StopTable, StopOutcome>
+  mixed: Record<StopTable, StopOutcome>
+  /** One DELETE whose transition table holds the dying and the surviving organization's row. */
+  combined: Record<StopTable, StopOutcome>
+  /** The surviving row deleted in a CTE, the populated organization in the main statement. */
+  reverse: Record<StopTable, StopOutcome>
+  rlsHiddenParent: Record<StopTable, StopOutcome>
+  parentlessZeroRow: Record<StopTable, StopOutcome>
+  ownerMixedParent: Record<StopTable, OwnerMixedOutcome>
+  ownerMixedTombstoneDraw: number | null
+}
+
+/** One owner statement deleting a dying and a surviving organization's row of one family. */
+interface OwnerMixedOutcome {
+  outcome: StopOutcome
+  /** Every write but a deletion that named the dying organization's authority or log. */
+  deadParentWrites: string[]
+  /** Whether any write but a deletion named the surviving organization's authority or log. */
+  survivingWritten: boolean
+}
+
+/**
+ * How far the owner's mixed tenant statement draws the invalidation sequence.
+ * Null before the log exists. Then zero, for a reason that depends on the stop:
+ * at `20261130190000` nothing installed appends (the tombstone is still its
+ * first version, and no source guard appends yet); from `20261130190100` the
+ * second tombstone version retires and drains without drawing; from
+ * `20261130190200`, when source guards append, the ones on the cascaded child
+ * rows append nothing, because PostgreSQL fires the AFTER triggers a foreign
+ * key action's query queues at the end of the outer statement, after the
+ * tombstone has retired the surviving scope, and an append names only a live
+ * authority. From the headroom floor on: one, the surviving scope's lifecycle
+ * unit. The dying scope is never charged.
+ */
+const OWNER_MIXED_TOMBSTONE_DRAW = (stop: StopLabel): number | null =>
+  STOP_INDEX(stop) < UPGRADE_STOPS.indexOf('20261130190000_tenant_health_source_invalidation_log') ? null
+    : STOP_INDEX(stop) >= UPGRADE_STOPS.indexOf('20261203120000_tenant_health_fold_headroom_floor') ? 1 : 0
+
+const RLS_HIDDEN_PARENT = 'query would be affected by row-level security policy for table "organizations"'
+
+/**
+ * The expectation for one stop, derived only from where each guard is installed
+ * and from what a private-object refusal names.
+ */
+function expectedStop(stop: StopLabel, privateRefusal: (table: StopTable, stop: StopLabel) => string,
+  footprint: Record<string, string>): StopObservation {
+  const guards = STOP_TABLES.filter(table => guardInstalled(table, stop))
+    .map(table => `${table}:${DELETE_GUARDS[table].fn}`)
+  if (STOP_INDEX(stop) >= UPGRADE_STOPS.indexOf(ORGANIZATION_DISCARD.from)) {
+    guards.push(`organizations:${ORGANIZATION_DISCARD.fn}`)
+  }
+  const each = <T>(value: (table: StopTable) => T) =>
+    Object.fromEntries(STOP_TABLES.map(table => [table, value(table)])) as Record<StopTable, T>
+  const surviving = (table: StopTable) => Number(footprint[`${table}:surviving`])
+  const populated = (table: StopTable) => Number(footprint[`${table}:populated`])
+  // Every refusal comes from the family's own DELETE path, never from another
+  // family's guard reached through a cascade.
+  const refused = (table: StopTable, message: string): StopOutcome =>
+    ({ code: '42501', message, origin: DELETE_GUARDS[table].fn })
+  const refusedOr = (table: StopTable, rows: number): StopOutcome => guardInstalled(table, stop)
+    ? refused(table, privateRefusal(table, stop)) : { code: 'ok', rows }
+  return {
+    guards: guards.sort(),
+    zeroRow: { organizations: { code: 'ok', rows: 0 }, ...each(() => ({ code: 'ok', rows: 0 }) as StopOutcome) },
+    // A statement that deleted nothing returns before any protocol object is named.
+    zeroRowLocks: { organizations: {}, ...each(() => ({})) },
+    organizationDeletes: {
+      populated: { code: 'ok', rows: 1 },
+      'two at once': { code: 'ok', rows: 2 },
+      'never tenanted': { code: 'ok', rows: 1 },
+      historical: { code: 'ok', rows: 1 },
+      retired: { code: 'ok', rows: 1 },
+      'beside its own tenant': { code: 'ok', rows: 1 },
+    },
+    // Inside the provider's own transaction: the populated organization's rows
+    // are gone from every source family and nothing of the surviving one moved.
+    cascadeFootprint: Object.fromEntries(Object.entries(footprint)
+      .filter(([key]) => !key.endsWith(':populated'))),
+    direct: each(table => refusedOr(table, surviving(table))),
+    mixed: each(table => refusedOr(table, surviving(table))),
+    combined: each(table => refusedOr(table, populated(table) + surviving(table))),
+    reverse: each(table => refusedOr(table, 1)),
+    rlsHiddenParent: each(table => guardInstalled(table, stop)
+      ? refused(table, RLS_HIDDEN_PARENT) : { code: 'ok', rows: surviving(table) }),
+    parentlessZeroRow: each(() => ({ code: 'ok', rows: 0 }) as StopOutcome),
+    ownerMixedParent: each(table => ({
+      outcome: { code: 'ok', rows: populated(table) + surviving(table) },
+      deadParentWrites: [],
+      survivingWritten: guardInstalled(table, stop),
+    })),
+    ownerMixedTombstoneDraw: OWNER_MIXED_TOMBSTONE_DRAW(stop),
+  }
+}
+
+interface StopSessions {
+  /** The applying role's deployment session for released main; closed before the upgrade. */
+  readonly mainDeploy: StopQueryable
+  /** The applying role's deployment session for the candidate, as one `migrate deploy` holds. */
+  readonly upgradeDeploy: StopQueryable
+  /** The applying role, as the API: seeds and retires fixture rows and takes every digest. */
+  readonly owner: StopQueryable
+  /** The independent provider session: authenticator session authorization (simulated; NOLOGIN), SET ROLE service_role. */
+  readonly provider: StopQueryable
+}
+
+interface StopHooks {
+  /** Closes the released-main deployment session, as that deployment's process ends. */
+  readonly afterMainDeploy: () => Promise<void>
+  /** Two-client controls, run at each stop that installs a tombstone version. */
+  readonly atTombstoneStop: (stop: UpgradeStop) => Promise<void>
+}
+
+/** The exact migration bytes, checked against the reviewed source manifest. */
+function upgradeMigrationBytes(migrationsDirectory: string): { main: [string, Buffer][]; upgrade: [UpgradeStop, Buffer][] } {
+  const manifest = JSON.parse(readFileSync(UPGRADE_SOURCE_MANIFEST, 'utf8')) as {
+    baselineCommit: string
+    baselineFiles: { path: string; sha256: string }[]
+    candidateFiles: { path: string; sha256: string }[]
+  }
+  assert.equal(manifest.baselineCommit, RELEASED_MAIN_COMMIT, 'the manifest pins released main')
+  const migrationOf = (files: { path: string; sha256: string }[]) => new Map(files
+    .filter(file => /^backend\/prisma\/migrations\/\d{14}_[a-z0-9_]+\/migration\.sql$/.test(file.path))
+    .map(file => [file.path.split('/')[3], file.sha256]))
+  const released = migrationOf(manifest.baselineFiles)
+  const candidate = migrationOf(manifest.candidateFiles)
+  const present = readdirSync(migrationsDirectory).filter(name => /^\d{14}_/.test(name)).sort()
+  assert.deepEqual(present, [...candidate.keys()].sort(), 'the checkout holds exactly the candidate migrations')
+  for (const [name, sha256] of released) {
+    assert.equal(candidate.get(name), sha256, `${name}: released main's bytes are unchanged in the candidate`)
+  }
+  assert.deepEqual(present.filter(name => !released.has(name)), [...UPGRADE_STOPS],
+    'an upgrade from released main applies exactly these, in this order')
+  const read = (name: string) => {
+    const bytes = readFileSync(`${migrationsDirectory}${name}/migration.sql`)
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), candidate.get(name), `${name}: exact reviewed bytes`)
+    return bytes
+  }
+  return {
+    main: present.filter(name => released.has(name)).map(name => [name, read(name)]),
+    upgrade: UPGRADE_STOPS.map(name => [name, read(name)]),
+  }
+}
+
+/** One migration: a modelled history row, the file's exact bytes as one script, finish. Not the Prisma CLI. */
+async function applyStopMigration(session: StopQueryable, name: string, bytes: Buffer): Promise<void> {
+  const id = randomUUID()
+  await session.query(`INSERT INTO public._prisma_migrations (id, checksum, migration_name, started_at)
+    VALUES ($1, $2, $3, now())`, [id, createHash('sha256').update(bytes).digest('hex'), name])
+  await session.query(bytes.toString('utf8'))
+  await session.query(`UPDATE public._prisma_migrations SET finished_at = now(), applied_steps_count = 1
+    WHERE id = $1`, [id])
+}
+
+/** The provider model a hosted project starts with, installed before the first migration. */
+async function installStopProvider(owner: StopQueryable): Promise<void> {
+  await owner.query(`CREATE TABLE public._prisma_migrations (id VARCHAR(36) PRIMARY KEY NOT NULL,
+    checksum VARCHAR(64) NOT NULL, finished_at TIMESTAMPTZ, migration_name VARCHAR(255) NOT NULL, logs TEXT,
+    rolled_back_at TIMESTAMPTZ, started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    applied_steps_count INTEGER NOT NULL DEFAULT 0)`)
+  await owner.query('GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role')
+  for (const kind of ['TABLES', 'SEQUENCES', 'FUNCTIONS']) {
+    await owner.query(`ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON ${kind} TO anon, authenticated, service_role`)
+  }
+}
+
+/**
+ * Deploys released main, seeds the fixture, then applies every candidate stop
+ * and probes released main and each committed stop from the provider session.
+ * Returns what each stop observed and the final committed cascade's footprint.
+ */
+async function driveUpgradeStops(sessions: StopSessions, hooks: StopHooks, migrationsDirectory: string,
+  privateRefusal: (table: StopTable, stop: StopLabel) => string, restrictedRole: string) {
+  assert.match(restrictedRole, /^haw70_stop_restricted_[0-9a-f]{12}$/)
+  const { mainDeploy, upgradeDeploy, owner, provider } = sessions
+  const bytes = upgradeMigrationBytes(migrationsDirectory)
+  await installStopProvider(owner)
+  for (const [name, file] of bytes.main) await applyStopMigration(mainDeploy, name, file)
+  await hooks.afterMainDeploy()
+  await seedStopFixture(owner)
+  const seeded = await stopFootprint(owner)
+  // A footprint row exists for every family of both populated organizations.
+  for (const table of STOP_TABLES) {
+    for (const name of ['populated', 'surviving']) assert.equal(seeded[`${table}:${name}`], '1', `${table}:${name}`)
+  }
+
+  /** Runs one provider statement in its own transaction, always rolled back; the digest must not move. */
+  const probe = async (sql: string, inspect?: () => Promise<Record<string, string>>) => {
+    const before = await stopDigest(owner)
+    let outcome: StopOutcome
+    let inspected: Record<string, string> | undefined
+    await provider.query('BEGIN')
+    try {
+      try {
+        const result = await provider.query(sql)
+        outcome = { code: 'ok', rows: result.rowCount ?? 0 }
+        if (inspect) inspected = await inspect()
+      } catch (error) {
+        outcome = stopOutcome(error)
+      }
+    } finally {
+      await provider.query('ROLLBACK')
+    }
+    assert.deepEqual(await stopDigest(owner), before, `rolled back whole: ${sql}`)
+    return { outcome, inspected }
+  }
+
+  /** Relation locks the provider session holds on `tenant_health_` objects, read inside its own transaction. */
+  const privateLocks = async (): Promise<Record<string, string>> => Object.fromEntries((await provider.query(`
+      SELECT c.relname::text AS relation, string_agg(l.mode, ',' ORDER BY l.mode) AS modes
+        FROM pg_catalog.pg_locks AS l JOIN pg_catalog.pg_class AS c ON c.oid = l.relation
+       WHERE l.locktype = 'relation' AND l.pid = pg_catalog.pg_backend_pid()
+         AND starts_with(c.relname, 'tenant_health_')
+       GROUP BY 1 ORDER BY 1`)).rows.map(row => [row.relation as string, row.modes as string]))
+
+  /** Exactly what the provider keeps on the two allowlisted pure helpers, once they exist. */
+  const grantHelpers = async (role: string) => {
+    if ((await owner.query(`SELECT 1 FROM pg_catalog.pg_proc
+        WHERE oid = to_regprocedure('public.tenant_health_input_columns(regclass)')`)).rowCount === 1) {
+      await owner.query(`GRANT EXECUTE ON FUNCTION public.tenant_health_input_columns(regclass),
+        public.tenant_health_input_projection(jsonb, text[]) TO ${role}`)
+    }
+  }
+
+  /**
+   * A writer exempt from row level security that may DELETE and read every
+   * source table but may NOT read `organizations`: its zero-row statements
+   * must still succeed, because each guard's bare emptiness check returns
+   * before the parent is read.
+   */
+  const parentlessZeroRow = async (): Promise<Record<StopTable, StopOutcome>> => {
+    const before = await stopDigest(owner)
+    const outcomes = {} as Record<StopTable, StopOutcome>
+    await owner.query('BEGIN')
+    try {
+      await owner.query(`CREATE ROLE ${restrictedRole} NOLOGIN NOSUPERUSER NOINHERIT BYPASSRLS`)
+      await owner.query(`GRANT USAGE ON SCHEMA public TO ${restrictedRole}`)
+      for (const table of STOP_TABLES) await owner.query(`GRANT SELECT, DELETE ON public.${table} TO ${restrictedRole}`)
+      await grantHelpers(restrictedRole)
+      await owner.query(`SET LOCAL ROLE ${restrictedRole}`)
+      for (const table of STOP_TABLES) {
+        await owner.query('SAVEPOINT parentless')
+        try {
+          const result = await owner.query(`DELETE FROM public.${table} WHERE id = '${STOP_FIXTURE.absent}'`)
+          outcomes[table] = { code: 'ok', rows: result.rowCount ?? 0 }
+          await owner.query('RELEASE SAVEPOINT parentless')
+        } catch (error) {
+          outcomes[table] = stopOutcome(error)
+          await owner.query('ROLLBACK TO SAVEPOINT parentless')
+        }
+      }
+    } finally {
+      await owner.query('ROLLBACK')
+      assert.deepEqual(await stopDigest(owner), before, 'rolled back whole: the parentless writer')
+      assert.equal((await owner.query('SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = $1',
+        [restrictedRole])).rowCount, 0, 'the parentless writer never outlives its transaction')
+    }
+    return outcomes
+  }
+
+  /** How far the invalidation sequence has been drawn, or null before the sequence exists. */
+  const invalidationDraw = async (): Promise<number | null> => {
+    const result = await owner.query(`SELECT COALESCE(last_value, start_value - increment_by)::text AS drawn
+        FROM pg_catalog.pg_sequences
+       WHERE schemaname = 'public' AND sequencename = 'tenant_health_source_invalidations_id_seq'`)
+    return result.rowCount === 1 ? Number(result.rows[0].drawn) : null
+  }
+
+  /**
+   * The owner's own multi-action statements: for each family, ONE DELETE whose
+   * transition table holds the populated organization's row, whose
+   * organization the same statement's CTE deletes, and the surviving
+   * organization's row. A test-local witness, created and rolled back inside
+   * that transaction, records every row written to the authorities and the
+   * invalidation log: no write but a deletion may name the dying
+   * organization, and an installed guard must still write for the surviving
+   * one. For the tenant family, how far the invalidation sequence moved shows
+   * that only the surviving scope was charged. A sequence draw is not
+   * transactional, so every other digest entry must roll back whole.
+   */
+  const ownerMixedParent = async (): Promise<Pick<StopObservation, 'ownerMixedParent' | 'ownerMixedTombstoneDraw'>> => {
+    const { populated, surviving } = STOP_FIXTURE
+    const withoutSequences = (digest: Record<string, string>) =>
+      Object.fromEntries(Object.entries(digest).filter(([key]) => !key.startsWith('sequence:')))
+    const outcomes = {} as Record<StopTable, OwnerMixedOutcome>
+    let tombstoneDraw: number | null = null
+    for (const table of STOP_TABLES) {
+      const before = await stopDigest(owner)
+      const drawBefore = await invalidationDraw()
+      let outcome: StopOutcome
+      let witnessed: { relation: string; op: string; organization: string | null }[] = []
+      await owner.query('BEGIN')
+      try {
+        await owner.query(`CREATE TEMPORARY TABLE haw70_stop_witnessed
+          (relation text NOT NULL, op text NOT NULL, organization uuid) ON COMMIT DROP`)
+        await owner.query(`CREATE FUNCTION public.haw70_stop_witness() RETURNS trigger
+            LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $witness$
+          BEGIN
+            IF TG_OP = 'DELETE' THEN
+              INSERT INTO pg_temp.haw70_stop_witnessed VALUES (TG_TABLE_NAME, TG_OP, OLD.organization_id);
+            ELSE
+              INSERT INTO pg_temp.haw70_stop_witnessed VALUES (TG_TABLE_NAME, TG_OP, NEW.organization_id);
+            END IF;
+            RETURN NULL;
+          END
+          $witness$`)
+        for (const relation of ['tenant_health_source_authorities', 'tenant_health_source_invalidations']) {
+          if ((await owner.query('SELECT to_regclass($1) IS NOT NULL AS present', [`public.${relation}`])).rows[0].present) {
+            await owner.query(`CREATE TRIGGER haw70_stop_witness AFTER INSERT OR UPDATE OR DELETE
+              ON public.${relation} FOR EACH ROW EXECUTE FUNCTION public.haw70_stop_witness()`)
+          }
+        }
+        await owner.query('SAVEPOINT statement')
+        try {
+          const result = await owner.query(`WITH organization AS (DELETE FROM public.organizations
+              WHERE id = '${populated.organization}' RETURNING id)
+            DELETE FROM public.${table} WHERE ${POPULATED_ROW[table]} OR ${SURVIVING_ROW[table]}`)
+          outcome = { code: 'ok', rows: result.rowCount ?? 0 }
+          witnessed = (await owner.query(`SELECT relation, op, organization::text AS organization
+              FROM pg_temp.haw70_stop_witnessed`)).rows
+          if (table === 'customer_tenants') {
+            const drawAfter = await invalidationDraw()
+            if (drawBefore !== null && drawAfter !== null) tombstoneDraw = drawAfter - drawBefore
+          }
+        } catch (error) {
+          outcome = stopOutcome(error)
+          await owner.query('ROLLBACK TO SAVEPOINT statement')
+        }
+      } finally {
+        await owner.query('ROLLBACK')
+      }
+      assert.deepEqual(withoutSequences(await stopDigest(owner)), withoutSequences(before),
+        `rolled back whole: the owner's mixed-parent ${table} statement`)
+      assert.equal((await owner.query(`SELECT 1 FROM pg_catalog.pg_proc
+          WHERE proname = 'haw70_stop_witness' UNION ALL SELECT 1 FROM pg_catalog.pg_trigger
+          WHERE tgname = 'haw70_stop_witness'`)).rowCount, 0, 'the witness never outlives its transaction')
+      outcomes[table] = {
+        outcome,
+        deadParentWrites: witnessed.filter(row => row.organization === populated.organization && row.op !== 'DELETE')
+          .map(row => `${row.relation}:${row.op}`).sort(),
+        survivingWritten: witnessed.some(row => row.organization === surviving.organization && row.op !== 'DELETE'),
+      }
+    }
+    return { ownerMixedParent: outcomes, ownerMixedTombstoneDraw: tombstoneDraw }
+  }
+
+  /** The RLS-hidden parent: a writer subject to row level security that may see the row but not its parent. */
+  const rlsHiddenParent = async (table: StopTable): Promise<StopOutcome> => {
+    const before = await stopDigest(owner)
+    await owner.query('BEGIN')
+    try {
+      await owner.query(`CREATE ROLE ${restrictedRole} NOLOGIN NOSUPERUSER NOINHERIT NOBYPASSRLS`)
+      await owner.query(`GRANT USAGE ON SCHEMA public TO ${restrictedRole}`)
+      await owner.query(`GRANT SELECT ON public.organizations TO ${restrictedRole}`)
+      await owner.query(`GRANT SELECT, DELETE ON public.${table} TO ${restrictedRole}`)
+      // Without the helpers the tenant-input guard refuses this writer earlier,
+      // at the helper, and the parent read is never reached.
+      await grantHelpers(restrictedRole)
+      await owner.query(`CREATE POLICY haw70_stop_visible ON public.${table} FOR ALL TO ${restrictedRole}
+        USING (true)`)
+      await owner.query(`SET LOCAL ROLE ${restrictedRole}`)
+      try {
+        const result = await owner.query(`DELETE FROM public.${table} WHERE ${SURVIVING_ROW[table]}`)
+        return { code: 'ok', rows: result.rowCount ?? 0 }
+      } catch (error) {
+        return stopOutcome(error)
+      }
+    } finally {
+      await owner.query('ROLLBACK')
+      assert.deepEqual(await stopDigest(owner), before, `rolled back whole: the restricted ${table} writer`)
+      assert.equal((await owner.query('SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = $1',
+        [restrictedRole])).rowCount, 0, 'the restricted writer never outlives its transaction')
+    }
+  }
+
+  const installedGuards = async () => (await owner.query(`SELECT c.relname::text || ':' || p.proname::text AS guard
+      FROM pg_catalog.pg_trigger AS tg
+      JOIN pg_catalog.pg_class AS c ON c.oid = tg.tgrelid
+      JOIN pg_catalog.pg_proc AS p ON p.oid = tg.tgfoid
+     WHERE NOT tg.tgisinternal AND c.relnamespace = 'public'::regnamespace
+       AND (tg.tgtype & 8) <> 0 AND (tg.tgtype & 67) = 0
+       AND starts_with(p.proname, 'tenant_health_')
+     ORDER BY 1`)).rows.map(row => row.guard as string)
+  const guardVersions = async () => Object.fromEntries((await owner.query(`SELECT p.proname::text AS name,
+        md5(p.prosrc) || ':' || COALESCE(array_to_string(p.proconfig, ','), '') || ':' || p.prosecdef::text AS version
+      FROM pg_catalog.pg_proc AS p
+     WHERE p.pronamespace = 'public'::regnamespace AND p.proname = ANY($1::text[])`,
+  [Object.keys(GUARD_VERSIONS)])).rows.map(row => [row.name as string, row.version as string]))
+
+  const observe = async (stop: StopLabel): Promise<StopObservation> => {
+    const { populated, historical, retired, empty, absent } = STOP_FIXTURE
+    const zeroRow = {} as StopObservation['zeroRow']
+    const zeroRowLocks = {} as StopObservation['zeroRowLocks']
+    for (const target of ['organizations', ...STOP_TABLES] as const) {
+      const { outcome, inspected } = await probe(`DELETE FROM public.${target} WHERE id = '${absent}'`, privateLocks)
+      zeroRow[target] = outcome
+      zeroRowLocks[target] = inspected ?? { unobserved: 'the statement failed' }
+    }
+    const cascade = await probe(`DELETE FROM public.organizations WHERE id = '${populated.organization}'`,
+      () => stopFootprint(provider))
+    const organizationDeletes: Record<string, StopOutcome> = { populated: cascade.outcome }
+    for (const [label, sql] of [
+      ['two at once', `DELETE FROM public.organizations WHERE id IN ('${populated.organization}', '${empty.organization}')`],
+      ['never tenanted', `DELETE FROM public.organizations WHERE id = '${empty.organization}'`],
+      ['historical', `DELETE FROM public.organizations WHERE id = '${historical.organization}'`],
+      ['retired', `DELETE FROM public.organizations WHERE id = '${retired.organization}'`],
+      ['beside its own tenant', `WITH organization AS (DELETE FROM public.organizations
+          WHERE id = '${populated.organization}' RETURNING id)
+        DELETE FROM public.customer_tenants WHERE id = '${populated.tenant}'`],
+    ] as const) organizationDeletes[label] = (await probe(sql)).outcome
+    const direct = {} as Record<StopTable, StopOutcome>
+    const mixed = {} as Record<StopTable, StopOutcome>
+    const combined = {} as Record<StopTable, StopOutcome>
+    const reverse = {} as Record<StopTable, StopOutcome>
+    const hidden = {} as Record<StopTable, StopOutcome>
+    for (const table of STOP_TABLES) {
+      direct[table] = (await probe(`DELETE FROM public.${table} WHERE ${SURVIVING_ROW[table]}`)).outcome
+      mixed[table] = (await probe(`WITH organization AS (DELETE FROM public.organizations
+          WHERE id = '${populated.organization}' RETURNING id)
+        DELETE FROM public.${table} WHERE ${SURVIVING_ROW[table]}`)).outcome
+      // The populated organization's row and the surviving one, deleted by ONE
+      // ModifyTable whose CTE deletes the populated organization: one firing
+      // holds a scope whose organization is gone and one whose organization
+      // survives. Only the surviving scope may decide the outcome.
+      combined[table] = (await probe(`WITH organization AS (DELETE FROM public.organizations
+          WHERE id = '${populated.organization}' RETURNING id)
+        DELETE FROM public.${table} WHERE ${POPULATED_ROW[table]} OR ${SURVIVING_ROW[table]}`)).outcome
+      reverse[table] = (await probe(`WITH source AS (DELETE FROM public.${table}
+          WHERE ${SURVIVING_ROW[table]} RETURNING 1)
+        DELETE FROM public.organizations WHERE id = '${populated.organization}'`)).outcome
+      hidden[table] = await rlsHiddenParent(table)
+    }
+    return { guards: await installedGuards(), zeroRow, zeroRowLocks, organizationDeletes,
+      cascadeFootprint: cascade.inspected ?? {}, direct, mixed, combined, reverse, rlsHiddenParent: hidden,
+      parentlessZeroRow: await parentlessZeroRow(), ...await ownerMixedParent() }
+  }
+
+  const observations: { stop: StopLabel; observed: StopObservation; expected: StopObservation }[] = []
+  const versions: Record<string, StopLabel[]> = Object.fromEntries(Object.keys(GUARD_VERSIONS).map(name => [name, []]))
+  let previous = await guardVersions()
+  const record = async (stop: StopLabel) => {
+    const footprint = await stopFootprint(owner)
+    const observed = await observe(stop)
+    const expected = expectedStop(stop, privateRefusal, footprint)
+    assert.deepEqual(observed, expected, `${stop}: the provider session's DML matches the installed guards`)
+    observations.push({ stop, observed, expected })
+  }
+  await record('released main')
+  for (const [stop, file] of bytes.upgrade) {
+    await applyStopMigration(upgradeDeploy, stop, file)
+    const current = await guardVersions()
+    for (const name of Object.keys(GUARD_VERSIONS)) {
+      if (current[name] !== previous[name]) versions[name].push(stop)
+    }
+    previous = current
+    await record(stop)
+    if (GUARD_VERSIONS.tenant_health_tombstone_on_tenant_delete.includes(stop)) await hooks.atTombstoneStop(stop)
+    if (stop === DELETE_GUARDS.tenant_licenses.from) {
+      // The owner writes a second license for the populated and the surviving
+      // tenant through the newly installed input guard: a pending append for
+      // each live scope. The final committed cascade below must discard the
+      // populated organization's alone. The per-stop probes roll back; their
+      // owner witness records the discard's deletes from the log, but only
+      // its writes are asserted, so the discard is asserted at the final
+      // cascade alone.
+      for (const { organization, tenant } of [STOP_FIXTURE.populated, STOP_FIXTURE.surviving]) {
+        await owner.query(`INSERT INTO public.tenant_licenses (id, organization_id, customer_tenant_id,
+            microsoft_sku_id, sku_part_number, updated_at)
+          VALUES ($1, $2, $3, $4, 'HAW70_STOP_SKU_2', '2026-12-02T00:00:00Z')`,
+        [`${tenant.slice(0, 33)}0a5`, organization, tenant, `${tenant.slice(0, 33)}5a5`])
+      }
+      assert.deepEqual((await owner.query(`SELECT organization_id::text AS organization, count(*)::int AS n
+          FROM public.tenant_health_source_invalidations
+         WHERE organization_id = ANY($1::uuid[]) GROUP BY 1 ORDER BY 1`,
+      [[STOP_FIXTURE.populated.organization, STOP_FIXTURE.surviving.organization]])).rows,
+      [{ organization: STOP_FIXTURE.populated.organization, n: 1 },
+        { organization: STOP_FIXTURE.surviving.organization, n: 1 }], 'one pending append per live scope')
+    }
+    if (stop === DELETE_GUARDS.customer_tenants.from) {
+      // The owner retires the retired organization's only tenant through the
+      // newly installed tombstone: a dead authority every later stop deletes.
+      assert.equal((await owner.query('DELETE FROM public.customer_tenants WHERE id = $1',
+        [STOP_FIXTURE.retired.tenant])).rowCount, 1)
+      assert.deepEqual((await owner.query(`SELECT live FROM public.tenant_health_source_authorities
+         WHERE organization_id = $1 AND customer_tenant_id = $2`,
+      [STOP_FIXTURE.retired.organization, STOP_FIXTURE.retired.tenant])).rows, [{ live: false }])
+    }
+  }
+  assert.deepEqual(versions, GUARD_VERSIONS, 'each guard version is installed at exactly its own stop')
+
+  // ---- THE FINAL FIXTURE: the populated cascade, committed by the provider --
+  const committedBefore = await stopFootprint(owner)
+  const digestBefore = await stopDigest(owner)
+  const outsideBefore = await stopDigestOutside(owner, STOP_FIXTURE.populated.organization)
+  const pendingBefore = (await owner.query(`SELECT organization_id::text AS organization, count(*)::int AS n
+      FROM public.tenant_health_source_invalidations GROUP BY 1 ORDER BY 1`)).rows
+  assert.ok(pendingBefore.some(row => row.organization === STOP_FIXTURE.populated.organization)
+    && pendingBefore.some(row => row.organization === STOP_FIXTURE.surviving.organization),
+  'the populated and the surviving organization each hold a pending append before the cascade')
+  const authoritiesBefore = (await owner.query(`SELECT organization_id::text AS organization,
+      customer_tenant_id::text AS tenant, live FROM public.tenant_health_source_authorities ORDER BY 1, 2`)).rows
+  const committed = await provider.query('DELETE FROM public.organizations WHERE id = $1',
+    [STOP_FIXTURE.populated.organization])
+  assert.equal(committed.rowCount, 1, 'the provider session deletes the populated organization and commits')
+  const committedAfter = await stopFootprint(owner)
+  assert.deepEqual(committedAfter, Object.fromEntries(Object.entries(committedBefore)
+    .filter(([key]) => !key.endsWith(':populated'))), 'every source family of that organization, and nothing else')
+  assert.deepEqual((await owner.query(`SELECT organization_id::text AS organization,
+      customer_tenant_id::text AS tenant, live FROM public.tenant_health_source_authorities ORDER BY 1, 2`)).rows,
+  authoritiesBefore.filter(row => row.organization !== STOP_FIXTURE.populated.organization),
+  'its authority went with it by the validated foreign key, and no other authority moved')
+  assert.deepEqual((await owner.query(`SELECT organization_id::text AS organization, count(*)::int AS n
+      FROM public.tenant_health_source_invalidations GROUP BY 1 ORDER BY 1`)).rows,
+  pendingBefore.filter(row => row.organization !== STOP_FIXTURE.populated.organization),
+  'its pending appends were discarded, and no other organization\'s')
+  const digestAfter = await stopDigest(owner)
+  for (const [key, value] of Object.entries(digestBefore)) {
+    if (key.startsWith('sequence:')) assert.equal(digestAfter[key], value, `${key}: no append or observation drawn`)
+  }
+  assert.deepEqual(await stopDigestOutside(owner, STOP_FIXTURE.populated.organization), outsideBefore,
+    'nothing outside the populated organization moved: every other row of every source and protocol table')
+  return { observations, versions, committedBefore, committedAfter, pendingBefore, authoritiesBefore }
+}
+
+/**
+ * The private object a surviving scope's DELETE is refused at, from the
+ * guard's own body at that stop: the tombstone retires the authority in every
+ * version; the audit, sync-state and snapshot guards update the authority until
+ * the retrofit makes them append to the invalidation log; the tenant-input
+ * guard appends from its first version.
+ */
+function stopPrivateRefusal(table: StopTable, stop: StopLabel): string {
+  assert.ok(guardInstalled(table, stop), `${table} has no guard at ${stop}`)
+  const appends = table !== 'customer_tenants' && (DELETE_GUARDS[table].fn === 'tenant_health_invalidate_on_tenant_input_change'
+    || STOP_INDEX(stop) >= UPGRADE_STOPS.indexOf('20261130190300_tenant_health_fold_coherence_and_retrofit'))
+  return `permission denied for table ${appends ? 'tenant_health_source_invalidations' : 'tenant_health_source_authorities'}`
+}
+
+/**
+ * The two-client cases at a stop that installs a tombstone version, as data:
+ * what the owner holds, what the provider runs, and the provider's outcome once
+ * the owner rolls back. That outcome is the one the provider gets with no hold
+ * at all, which is how the offline harness replays these exact expectations.
+ *
+ * 1. The provider's cascade of the populated organization WAITS on the owner's
+ *    FOR UPDATE lock on that scope's authority, which the validated foreign key
+ *    deletes (ON DELETE CASCADE) inside the provider's statement, and applies
+ *    once the lock is released. The wait is the foreign key's, not the
+ *    tombstone version's.
+ * 2. The provider's direct delete of the surviving tenant WAITS on the row lock
+ *    the owner's uncommitted deletion of its organization cascaded onto that
+ *    tenant, and, after the owner rolls back, is refused by that stop's
+ *    tombstone, raised by the tombstone function itself. The statement-level
+ *    trigger and its parent read run only after the wait, so this control shows
+ *    the wait and the refusal, not what a parent read sees mid-transaction.
+ */
+function stopTwoClientCases(stop: UpgradeStop) {
+  return [
+    { label: 'cascade waits on its own authority',
+      hold: [`SELECT 1 FROM public.tenant_health_source_authorities
+          WHERE organization_id = $1 AND customer_tenant_id = $2 FOR UPDATE`,
+      [STOP_FIXTURE.populated.organization, STOP_FIXTURE.populated.tenant]] as const,
+      statement: 'DELETE FROM public.organizations WHERE id = $1',
+      params: [STOP_FIXTURE.populated.organization] as string[],
+      expected: { code: 'ok', rows: 1 } as StopOutcome },
+    { label: 'direct delete waits on an uncommitted parent deletion, then is refused',
+      hold: ['DELETE FROM public.organizations WHERE id = $1', [STOP_FIXTURE.surviving.organization]] as const,
+      statement: 'DELETE FROM public.customer_tenants WHERE id = $1',
+      params: [STOP_FIXTURE.surviving.tenant] as string[],
+      expected: { code: '42501', message: stopPrivateRefusal('customer_tenants', stop),
+        origin: DELETE_GUARDS.customer_tenants.fn } as StopOutcome },
+  ]
+}
+
+/**
+ * One failure as text. CI's TAP reporter prints a thrown error's own message
+ * (and an assertion's actual and expected) but drops an error's `cause` and an
+ * aggregate's members, so a report carries them in its message. An aggregate
+ * contributes its first line and then each member once.
+ */
+function stopFailureText(error: unknown, depth = 0): string {
+  const show = (value: unknown) => {
+    try { return JSON.stringify(value) ?? String(value) } catch { return String(value) }
+  }
+  if (!(error instanceof Error)) return show(error)
+  const lines = [`${error.name}: ${error instanceof AggregateError ? error.message.split('\n')[0] : error.message}`]
+  const { code, actual, expected } = error as { code?: unknown; actual?: unknown; expected?: unknown }
+  if (code === 'ERR_ASSERTION') lines.push(`actual: ${show(actual)}`, `expected: ${show(expected)}`)
+  else if (typeof code === 'string') lines.push(`code: ${code}`)
+  const nested = (inner: unknown) => stopFailureText(inner, depth + 1).replaceAll('\n', '\n  ')
+  if (depth < 4) {
+    if (error instanceof AggregateError) {
+      for (const [index, member] of error.errors.entries()) lines.push(`[${index + 1}] ${nested(member)}`)
+    }
+    if (error.cause !== undefined) lines.push(`cause: ${nested(error.cause)}`)
+  }
+  return lines.join('\n  ')
+}
+
+/**
+ * What a case throws for its collected failures: a lone failure with nothing
+ * behind it as itself, so TAP prints it whole; otherwise an aggregate whose
+ * message is the heading and then every failure, causes included.
+ */
+function stopFailureReport(failures: readonly unknown[], heading: string): unknown {
+  const [only] = failures
+  if (failures.length === 1 && only instanceof Error && only.cause === undefined && !(only instanceof AggregateError)) {
+    return only
+  }
+  return new AggregateError(failures,
+    [heading, ...failures.map((failure, index) => `[${index + 1}] ${stopFailureText(failure)}`)].join('\n'))
+}
+
+/** Runs the two-client cases with real lock waits, on two sessions and a watcher. */
+async function stopTwoClientControls(stop: UpgradeStop, owner: pg.Client, provider: pg.Client,
+  watcher: pg.Client): Promise<void> {
+  const ownerPid = (await owner.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0].pid
+  const providerPid = (await provider.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0].pid
+  const waitsOnOwner = async (label: string) => {
+    for (let attempt = 0; attempt < 400; attempt += 1) {
+      const blockers = (await watcher.query<{ pids: number[] }>('SELECT pg_blocking_pids($1) AS pids',
+        [providerPid])).rows[0].pids
+      if (blockers.includes(ownerPid)) return
+      await delay(25)
+    }
+    assert.fail(`${stop}: ${label}: the provider statement never waited on the owner`)
+  }
+  const before = await stopDigest(watcher)
+  for (const control of stopTwoClientCases(stop)) {
+    const label = `${stop}: ${control.label}`
+    // FAILURES, in order: the control's own failure first, if it failed; every
+    // release step after it is still attempted, and each failure appended.
+    const failures: unknown[] = []
+    let controlFailed = false
+    // Only a transaction whose BEGIN succeeded is rolled back, and only once.
+    let ownerOpen = false
+    let providerOpen = false
+    // The provider's statement is OBSERVED the moment it is issued: its outcome
+    // or any rejection, PostgreSQL or not, is captured, so nothing is ever left
+    // as an unobserved rejection, and it is drained whatever happens.
+    type Settled = { outcome: StopOutcome } | { error: unknown }
+    let pending: Promise<Settled> | null = null
+    const rollback = async (session: pg.Client, which: string) => {
+      try { await session.query('ROLLBACK') } catch (error) {
+        failures.push(new Error(`${label}: the ${which} rollback failed`, { cause: error }))
+      }
+    }
+    try {
+      await owner.query('BEGIN')
+      ownerOpen = true
+      await provider.query('BEGIN')
+      providerOpen = true
+      await provider.query(`SET LOCAL lock_timeout = '30s'`)
+      assert.equal((await owner.query(control.hold[0], [...control.hold[1]])).rowCount, 1, label)
+      pending = provider.query(control.statement, [...control.params]).then(
+        (result): Settled => ({ outcome: { code: 'ok', rows: result.rowCount ?? 0 } }),
+        (error: unknown): Settled => {
+          try { return { outcome: stopOutcome(error) } } catch (other) { return { error: other } }
+        })
+      await waitsOnOwner(control.label)
+      // Release the owner's lock BEFORE draining the provider's statement.
+      ownerOpen = false
+      try { await owner.query('ROLLBACK') } catch (error) {
+        throw new Error(`${label}: the owner rollback failed`, { cause: error })
+      }
+      const settled = await pending
+      pending = null
+      if ('error' in settled) throw settled.error
+      assert.deepEqual(settled.outcome, control.expected, label)
+    } catch (error) {
+      controlFailed = true
+      failures.push(error)
+    }
+    // RELEASE, each step independent of the others: the owner's lock first, so
+    // a provider statement still waiting on it can finish; then that statement
+    // is drained; then the provider's transaction ends.
+    if (ownerOpen) {
+      ownerOpen = false
+      await rollback(owner, 'owner')
+    }
+    if (pending !== null) {
+      const settled = await pending
+      pending = null
+      if ('error' in settled) failures.push(new Error(`${label}: the provider statement failed`, { cause: settled.error }))
+    }
+    if (providerOpen) {
+      providerOpen = false
+      await rollback(provider, 'provider')
+    }
+    if (failures.length > 0) {
+      throw stopFailureReport(failures, controlFailed
+        ? `${label}: ${failures.length} failure(s); the first is the original, any after it a release step`
+        : `${label}: ${failures.length} release failure(s); the control itself passed`)
+    }
+  }
+  assert.deepEqual(await stopDigest(watcher), before, `${stop}: both two-client controls rolled back whole`)
+}
+
+// The shared boundary above admits the registered hosted service and the
+// reserved local profile (port 55432). This case SKIPS in that local profile
+// only; every other admitted connection reaches the exact hosted guard below,
+// which fails closed. The shared boundary itself is unchanged.
+const STOP_LOCAL_PROFILE = RUN && new globalThis.URL(URL!).port === '55432'
+
+test('HAW-70 provider-modelled DML at every committed upgrade stop, from an independent session on a guarded scratch database',
+  { skip: !RUN || STOP_LOCAL_PROFILE, timeout: 600_000 }, async t => {
+    // ONLY the registered hosted service: the shared boundary's hosted branch
+    // (its CI markers, re-checked here) and then its exact service.
+    assert.equal(assertDisposableTestDatabase().port, '5432', 'the registered hosted service only')
+    const service = new globalThis.URL(URL!)
+    // A boolean, so a mismatch prints no supplied host, port, database or user.
+    assert.ok(service.hostname === '127.0.0.1' && service.port === '5432' && service.pathname === '/hawkview_ci'
+      && decodeURIComponent(service.username) === 'hawkview_ci', 'the registered hosted service only')
+    const suffix = randomUUID().replaceAll('-', '').slice(0, 12)
+    const database = `hawkview_ci_haw70_stops_${suffix}`
+    const authenticator = `haw70_stop_authenticator_${suffix}`
+    const restricted = `haw70_stop_restricted_${suffix}`
+    const PROVIDER_ROLES = ['anon', 'authenticated', 'service_role'] as const
+    // FAILURES, in order: the original (setup or body) first, if there is one;
+    // every cleanup step and postcondition after it is still attempted, and
+    // each failure appended.
+    const failures: unknown[] = []
+    let originalFailed = false
+    const attempt = async (label: string, step: () => Promise<unknown>) => {
+      try { await step() } catch (error) { failures.push(new Error(label, { cause: error })) }
+    }
+    const admin = new pg.Client({ connectionString: URL!, statement_timeout: 60_000 })
+    try {
+      await admin.connect()
+      const id = (name: string) => admin.escapeIdentifier(name)
+      const roleNames = async () => (await admin.query<{ name: string }>(
+        'SELECT rolname::text AS name FROM pg_catalog.pg_roles ORDER BY 1')).rows.map(row => row.name)
+      const registeredHistory = async () => (await admin.query<{ digest: string }>(`SELECT md5(COALESCE(string_agg(
+          id || ':' || migration_name || ':' || checksum || ':' || COALESCE(finished_at::text, '') || ':'
+            || applied_steps_count::text, '|' ORDER BY id), '')) AS digest FROM public._prisma_migrations`)).rows[0].digest
+      // Snapshots BEFORE anything is created. If either fails, nothing has been
+      // created, so nothing is dropped; the admin still closes below.
+      const rolesBefore = await roleNames()
+      const historyBefore = await registeredHistory()
+      // Only what THIS case created is ever dropped: each entry is recorded right
+      // after its own CREATE succeeds, and a name found beforehand is refused,
+      // never adopted.
+      const created = { database: false, roles: [] as string[] }
+      const opened: pg.Client[] = []
+      try {
+        const applier = (await admin.query<{ name: string; superuser: boolean }>(`SELECT current_user::text AS name,
+            rolsuper AS superuser FROM pg_catalog.pg_roles WHERE rolname = current_user`)).rows[0]
+        assert.equal(applier.superuser, true, 'only the service superuser can model the provider')
+        for (const name of [...PROVIDER_ROLES, authenticator, restricted]) {
+          assert.ok(!rolesBefore.includes(name), `${name} must not already exist: nothing is adopted`)
+        }
+        assert.equal((await admin.query('SELECT 1 FROM pg_catalog.pg_database WHERE datname = $1', [database])).rowCount, 0)
+        // The provider's roles, as a hosted project has them before any migration.
+        for (const [name, options] of [['anon', 'NOLOGIN NOINHERIT'], ['authenticated', 'NOLOGIN NOINHERIT'],
+          ['service_role', 'NOLOGIN NOSUPERUSER NOINHERIT BYPASSRLS'],
+          [authenticator, 'NOLOGIN NOSUPERUSER NOINHERIT NOCREATEDB NOCREATEROLE NOBYPASSRLS']] as const) {
+          await admin.query(`CREATE ROLE ${id(name)} ${options}`)
+          created.roles.push(name)
+        }
+        await admin.query(`GRANT anon, authenticated, service_role TO ${id(authenticator)}`)
+        await admin.query(`CREATE DATABASE ${id(database)} TEMPLATE template0 ENCODING 'UTF8'`)
+        created.database = true
+        const connect = async () => {
+          const client = new pg.Client({ host: service.hostname, port: Number(service.port), database,
+            user: decodeURIComponent(service.username), password: decodeURIComponent(service.password),
+            statement_timeout: 60_000 })
+          opened.push(client)
+          await client.connect()
+          return client
+        }
+        const [mainDeploy, upgradeDeploy, owner, watcher, provider] =
+          [await connect(), await connect(), await connect(), await connect(), await connect()]
+        // The independent provider session: its own connection, the NOLOGIN
+        // authenticator's identity by session authorization (a simulated
+        // login), then service_role, as the provider's API.
+        await provider.query(`SET SESSION AUTHORIZATION ${id(authenticator)}`)
+        await provider.query('SET ROLE service_role')
+        assert.deepEqual((await provider.query(`SELECT current_user::text AS current, session_user::text AS session,
+            (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user) AS superuser,
+            (SELECT rolbypassrls FROM pg_catalog.pg_roles WHERE rolname = current_user) AS bypass,
+            current_database()::text AS database`)).rows,
+        [{ current: 'service_role', session: authenticator, superuser: false, bypass: true, database }])
+        let mainOpen = true
+        const result = await driveUpgradeStops({ mainDeploy, upgradeDeploy, owner, provider }, {
+          afterMainDeploy: async () => { await mainDeploy.end(); mainOpen = false },
+          atTombstoneStop: stop => stopTwoClientControls(stop, owner, provider, watcher),
+        }, MIGRATIONS_DIRECTORY, stopPrivateRefusal, restricted)
+        assert.equal(mainOpen, false, 'released main deployed in its own session')
+        assert.equal(result.observations.length, UPGRADE_STOPS.length + 1)
+        for (const { stop, observed } of result.observations) {
+          const refused = STOP_TABLES.filter(table => observed.direct[table].code !== 'ok')
+          t.diagnostic(`${stop}: guards ${observed.guards.length}, direct refused [${refused.join(' ')}]`)
+        }
+        t.diagnostic(`committed cascade: ${JSON.stringify(result.committedBefore)} -> ${JSON.stringify(result.committedAfter)}`)
+      } catch (error) {
+        originalFailed = true
+        failures.push(error)
+      }
+      // CLEANUP, whatever happened: every session, then exactly what was created,
+      // each step attempted even when an earlier one failed.
+      for (const client of opened) await attempt('a scratch session did not close', () => client.end())
+      if (created.database) {
+        await attempt('the scratch database was not dropped',
+          () => admin.query(`DROP DATABASE IF EXISTS ${id(database)} WITH (FORCE)`))
+      }
+      for (const name of [...created.roles].reverse()) {
+        await attempt(`role ${name} was not dropped`, () => admin.query(`DROP ROLE IF EXISTS ${id(name)}`))
+      }
+      // POSTCONDITIONS, on success AND on failure: the scratch database is gone,
+      // the cluster's role set is exactly as found, and the registered
+      // database's own migration history never moved.
+      await attempt('the scratch database still exists', async () => assert.equal(
+        (await admin.query('SELECT 1 FROM pg_catalog.pg_database WHERE datname = $1', [database])).rowCount, 0))
+      await attempt('the service role set changed',
+        async () => assert.deepEqual(await roleNames(), rolesBefore, 'the service role set is exactly as found'))
+      await attempt('the registered history changed', async () => assert.equal(
+        await registeredHistory(), historyBefore, 'the registered database was never migrated here'))
+    } catch (error) {
+      // A setup failure: the connection or a snapshot, before anything was created.
+      originalFailed = true
+      failures.push(error)
+    } finally {
+      await attempt('the admin session did not close', () => admin.end())
+    }
+    if (failures.length > 0) {
+      throw stopFailureReport(failures, originalFailed
+        ? `${failures.length} failure(s); the first is the original, any after it cleanup or postconditions`
+        : `${failures.length} cleanup or postcondition failure(s); setup and body passed`)
     }
   })

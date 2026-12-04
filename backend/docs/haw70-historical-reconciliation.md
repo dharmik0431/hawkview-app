@@ -55,6 +55,8 @@ The aggregate headroom floor (`20261203120000_tenant_health_fold_headroom_floor`
 
 That is a protocol change. The derived fingerprint changes with it (v1 at e40c826: `37d9b979…1d1b91`), so the runner is now generation `experimental-haw70-lifecycle-audit-v2`. It does not redefine v1 under the old name; under the old name every v1 receipt would have become a same-generation mismatch.
 
+The unreleased v2 fingerprint is re-derived per candidate. It hashes the exact applied checksums of its prerequisite migrations, so a candidate that re-pins one of them changes it under the same v2 name: `4305677` did, and so does `f861851`, which re-pins three. A v2 receipt written at an earlier candidate is therefore refused at a later one, before any write: normally as `MIGRATIONS_UNVERIFIED`, because that database's history still carries the earlier checksums, and as `GENERATION_MISMATCH` only if its history matches the later pins. No released revision ships the runner, and it has no caller. If a v2 receipt may exist anywhere, a new generation is required instead.
+
 The receipt decision table, read under the source locks before any write or charge, is:
 
 | Receipts present | Result |

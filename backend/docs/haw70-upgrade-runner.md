@@ -501,6 +501,17 @@ which also drops the trigger) and proves it gone, and only then judges:
 The final catalog check then repeats the containment and preservation on the
 end state, and the repeat deployment's no-op comparison covers it.
 
+**What the observer does not show.** It records ACLs and history. It executes
+no DML at any boundary, so it says nothing about what a write does there. A
+separate test in the authority database suite runs provider-modelled DML after
+each committed stop. It executes the exact bytes of released main's 81
+migrations and then the 20 HAW-70 migrations, from the source manifest, as SQL
+scripts with a modelled history, on a guarded scratch database of the
+registered disposable service. It does not run Prisma. That test is prepared
+and has not run on this revision (see `haw70-writer-permission-boundary.md`,
+"Which evidence layer showed each statement"). It is not the staged upgrade
+and does not substitute for it.
+
 The nonconnecting suite pins all of this against fake rows derived from the
 staged candidate bytes, including a final-only revoke (every earlier commit
 exposed, only the end clean) and an aborted final migration whose start state
@@ -543,17 +554,23 @@ counts as one. It requires:
   so such a name is never planned for a statement that changed no row. The
   function list is the trigger inventory's own;
 - the parent-read rule over the ten of those versions with a DELETE path. In
-  each, every read of the transition table is either its one emptiness check,
-  which comes first, or is aliased `deleted` and filtered by the exact
-  organization-survival predicate before any protocol name. The version must
-  also set `row_security = off`.
+  each, the exact organization-survival predicate must occur as often as the
+  version reads the transition table under the alias `deleted`, the bare
+  emptiness check must come before the first predicate, and the first
+  predicate before the first protocol name. The version must also set
+  `row_security = off`. These are counts and first occurrences, not a check of
+  each read: a read through a join, a quoted private name or a predicate
+  followed by `OR true` can pass. The database suite's upgrade-stop test
+  checks per-read filtering by behaviour, so far offline only, except the two
+  lock-step reads, which no single-session behaviour distinguishes.
 
 The reader has limits. It recognises the object kinds listed above and their
 `DROP`s, and no others: no type, domain, schema, aggregate, foreign table or
 large object, and no `ALTER ... RENAME`. A text scan of the candidate
 migrations finds no create or alter of those kinds and no rename. It does not
 parse statements built inside `EXECUTE` strings. Every such string in the
-candidate's migrations and in main's two interleaved ones, nineteen sites, is
+candidate's migrations and in main's three interleaved ones (two of which
+hold such a string), nineteen sites, is
 a `REVOKE`, read for this revision. So the reader misses nothing here, but it
 would not see a later object created that way.
 
