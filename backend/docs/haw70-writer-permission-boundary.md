@@ -726,18 +726,22 @@ Both waits are the foreign keys' row locks, not a tombstone behaviour; the
 refusal after the rollback is the tombstone's, raised by its own function.
 Each control rolls back only a transaction whose `BEGIN` succeeded, releases
 the owner's lock before draining the provider's statement, and keeps every
-failure. Whatever happens, the test closes every
+failure, including, after a failed control, a drained statement's outcome
+that is not the expected one. Whatever happens, the test closes every
 session it opened and drops the scratch database and exactly the roles it
 created, attempting each step even when an earlier one fails. Then, on
 failure as on success, it checks that the scratch database is gone, that the
 cluster's role set is exactly as found, and that the registered database's
 own migration history is unchanged. It reports the original failure first,
-if there is one, then every cleanup or postcondition failure, then any
-session's lost connection, which every client records instead of raising it
-as an uncaught exception. Each comes with its cause and a database error's
-code, detail, hint and context, in the message that CI's TAP log prints. A
-node:test timeout reports only the timeout: cleanup and postconditions still
-run after it, but what they find is not reported. A setup failure, before
+if there is one, then every cleanup or postcondition failure, then each
+session's connection errors together, which every client records instead of
+raising them as an uncaught exception. Each comes with its cause, a database
+error's fields and, for the innermost failure, the lines of the test file on
+its stack. A failure that names no boundary is labelled with the one it came
+from: released main, a stop or the final committed cascade. All of it is in
+the message that CI's TAP log prints. A node:test timeout reports only the
+timeout: cleanup and postconditions still run after it, but what they find
+is not reported. A setup failure, before
 anything is created, still closes its connection.
 
 Its offline controls (layer 1 only), each mutant confirmed applied:

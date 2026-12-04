@@ -7116,11 +7116,12 @@ test('HAW-70 each creation transaction\'s restriction removes a provider-like de
 //   database and the roles it created and then, on failure as well as success,
 //   proves the database gone, the cluster's role set as found and the
 //   registered database's history unchanged. The original failure is reported
-//   first, then every cleanup or postcondition failure, then any session's
-//   lost connection, each with its cause and a database error's code, detail,
-//   hint and context, in the message CI's TAP log prints. A node:test timeout
-//   reports only the timeout: cleanup and postconditions still run after it,
-//   unreported.
+//   first, then every cleanup or postcondition failure, then each session's
+//   connection errors, in the message CI's TAP log prints: each with its
+//   cause, a database error's fields and, for the innermost failure, the
+//   lines of this file on its stack. A failure that names no boundary is
+//   labelled with the one it came from. A node:test timeout reports only the
+//   timeout: cleanup and postconditions still run after it, unreported.
 // - THE EXACT BYTES. Released main's migrations, each hashed against the
 //   reviewed source manifest's released-main entry, applied as one deployment;
 //   then the twenty candidate migrations, each hashed against its candidate
@@ -7554,16 +7555,28 @@ async function driveUpgradeStops(sessions: StopSessions, hooks: StopHooks, migra
   privateRefusal: (table: StopTable, stop: StopLabel) => string, restrictedRole: string) {
   assert.match(restrictedRole, /^haw70_stop_restricted_[0-9a-f]{12}$/)
   const { mainDeploy, upgradeDeploy, owner, provider } = sessions
-  const bytes = upgradeMigrationBytes(migrationsDirectory)
-  await installStopProvider(owner)
-  for (const [name, file] of bytes.main) await applyStopMigration(mainDeploy, name, file)
-  await hooks.afterMainDeploy()
-  await seedStopFixture(owner)
-  const seeded = await stopFootprint(owner)
-  // A footprint row exists for every family of both populated organizations.
-  for (const table of STOP_TABLES) {
-    for (const name of ['populated', 'surviving']) assert.equal(seeded[`${table}:${name}`], '1', `${table}:${name}`)
+  // WHERE A FAILURE HAPPENED. A failure whose message does not already begin
+  // with its boundary (a database error from one of these queries, any other
+  // raw error, or an assertion that names no stop) is wrapped with the boundary
+  // it came from, so CI's log names it; nothing is caught and kept.
+  const at = async <T>(where: string, step: () => Promise<T>): Promise<T> => {
+    try { return await step() } catch (error) {
+      if (error instanceof Error && error.message.startsWith(`${where}: `)) throw error
+      throw new Error(`${where}: failed here`, { cause: error })
+    }
   }
+  const bytes = upgradeMigrationBytes(migrationsDirectory)
+  await at('released main', async () => {
+    await installStopProvider(owner)
+    for (const [name, file] of bytes.main) await applyStopMigration(mainDeploy, name, file)
+    await hooks.afterMainDeploy()
+    await seedStopFixture(owner)
+    const seeded = await stopFootprint(owner)
+    // A footprint row exists for every family of both populated organizations.
+    for (const table of STOP_TABLES) {
+      for (const name of ['populated', 'surviving']) assert.equal(seeded[`${table}:${name}`], '1', `${table}:${name}`)
+    }
+  })
 
   /** Runs one provider statement in its own transaction, always rolled back; the digest must not move. */
   const probe = async (sql: string, inspect?: () => Promise<Record<string, string>>) => {
@@ -7818,7 +7831,7 @@ async function driveUpgradeStops(sessions: StopSessions, hooks: StopHooks, migra
 
   const observations: { stop: StopLabel; observed: StopObservation; expected: StopObservation }[] = []
   const versions: Record<string, StopLabel[]> = Object.fromEntries(Object.keys(GUARD_VERSIONS).map(name => [name, []]))
-  let previous = await guardVersions()
+  let previous = await at('released main', guardVersions)
   const record = async (stop: StopLabel) => {
     const footprint = await stopFootprint(owner)
     const observed = await observe(stop)
@@ -7826,8 +7839,8 @@ async function driveUpgradeStops(sessions: StopSessions, hooks: StopHooks, migra
     assert.deepEqual(observed, expected, `${stop}: the provider session's DML matches the installed guards`)
     observations.push({ stop, observed, expected })
   }
-  await record('released main')
-  for (const [stop, file] of bytes.upgrade) {
+  await at('released main', () => record('released main'))
+  for (const [stop, file] of bytes.upgrade) await at(stop, async () => {
     await applyStopMigration(upgradeDeploy, stop, file)
     const current = await guardVersions()
     for (const name of Object.keys(GUARD_VERSIONS)) {
@@ -7843,8 +7856,9 @@ async function driveUpgradeStops(sessions: StopSessions, hooks: StopHooks, migra
       // populated organization's alone. The per-stop probes roll back; their
       // owner witness records the discard's deletes from the log but asserts
       // only non-deletion writes, so the discard's clearing of pending entries
-      // is asserted at the final cascade alone. Its installation, version and
-      // owner's rights are asserted at every stop from the one that installs it.
+      // is asserted at the final cascade alone. Its installation and its
+      // owner's-rights outcome are asserted at every stop from the one that
+      // installs it; its version once, over all stops, after the last.
       for (const { organization, tenant } of [STOP_FIXTURE.populated, STOP_FIXTURE.surviving]) {
         await owner.query(`INSERT INTO public.tenant_licenses (id, organization_id, customer_tenant_id,
             microsoft_sku_id, sku_part_number, updated_at)
@@ -7867,41 +7881,43 @@ async function driveUpgradeStops(sessions: StopSessions, hooks: StopHooks, migra
          WHERE organization_id = $1 AND customer_tenant_id = $2`,
       [STOP_FIXTURE.retired.organization, STOP_FIXTURE.retired.tenant])).rows, [{ live: false }])
     }
-  }
+  })
   assert.deepEqual(versions, GUARD_VERSIONS, 'each guard version is installed at exactly its own stop')
 
   // ---- THE FINAL FIXTURE: the populated cascade, committed by the provider --
-  const committedBefore = await stopFootprint(owner)
-  const digestBefore = await stopDigest(owner)
-  const outsideBefore = await stopDigestOutside(owner, STOP_FIXTURE.populated.organization)
-  const pendingBefore = (await owner.query(`SELECT organization_id::text AS organization, count(*)::int AS n
-      FROM public.tenant_health_source_invalidations GROUP BY 1 ORDER BY 1`)).rows
-  assert.ok(pendingBefore.some(row => row.organization === STOP_FIXTURE.populated.organization)
-    && pendingBefore.some(row => row.organization === STOP_FIXTURE.surviving.organization),
-  'the populated and the surviving organization each hold a pending append before the cascade')
-  const authoritiesBefore = (await owner.query(`SELECT organization_id::text AS organization,
-      customer_tenant_id::text AS tenant, live FROM public.tenant_health_source_authorities ORDER BY 1, 2`)).rows
-  const committed = await provider.query('DELETE FROM public.organizations WHERE id = $1',
-    [STOP_FIXTURE.populated.organization])
-  assert.equal(committed.rowCount, 1, 'the provider session deletes the populated organization and commits')
-  const committedAfter = await stopFootprint(owner)
-  assert.deepEqual(committedAfter, Object.fromEntries(Object.entries(committedBefore)
-    .filter(([key]) => !key.endsWith(':populated'))), 'every source family of that organization, and nothing else')
-  assert.deepEqual((await owner.query(`SELECT organization_id::text AS organization,
-      customer_tenant_id::text AS tenant, live FROM public.tenant_health_source_authorities ORDER BY 1, 2`)).rows,
-  authoritiesBefore.filter(row => row.organization !== STOP_FIXTURE.populated.organization),
-  'its authority went with it by the validated foreign key, and no other authority moved')
-  assert.deepEqual((await owner.query(`SELECT organization_id::text AS organization, count(*)::int AS n
-      FROM public.tenant_health_source_invalidations GROUP BY 1 ORDER BY 1`)).rows,
-  pendingBefore.filter(row => row.organization !== STOP_FIXTURE.populated.organization),
-  'its pending appends were discarded, and no other organization\'s')
-  const digestAfter = await stopDigest(owner)
-  for (const [key, value] of Object.entries(digestBefore)) {
-    if (key.startsWith('sequence:')) assert.equal(digestAfter[key], value, `${key}: no append or observation drawn`)
-  }
-  assert.deepEqual(await stopDigestOutside(owner, STOP_FIXTURE.populated.organization), outsideBefore,
-    'nothing outside the populated organization moved: every other row of every source and protocol table')
-  return { observations, versions, committedBefore, committedAfter, pendingBefore, authoritiesBefore }
+  return at('the final committed cascade', async () => {
+    const committedBefore = await stopFootprint(owner)
+    const digestBefore = await stopDigest(owner)
+    const outsideBefore = await stopDigestOutside(owner, STOP_FIXTURE.populated.organization)
+    const pendingBefore = (await owner.query(`SELECT organization_id::text AS organization, count(*)::int AS n
+        FROM public.tenant_health_source_invalidations GROUP BY 1 ORDER BY 1`)).rows
+    assert.ok(pendingBefore.some(row => row.organization === STOP_FIXTURE.populated.organization)
+      && pendingBefore.some(row => row.organization === STOP_FIXTURE.surviving.organization),
+    'the populated and the surviving organization each hold a pending append before the cascade')
+    const authoritiesBefore = (await owner.query(`SELECT organization_id::text AS organization,
+        customer_tenant_id::text AS tenant, live FROM public.tenant_health_source_authorities ORDER BY 1, 2`)).rows
+    const committed = await provider.query('DELETE FROM public.organizations WHERE id = $1',
+      [STOP_FIXTURE.populated.organization])
+    assert.equal(committed.rowCount, 1, 'the provider session deletes the populated organization and commits')
+    const committedAfter = await stopFootprint(owner)
+    assert.deepEqual(committedAfter, Object.fromEntries(Object.entries(committedBefore)
+      .filter(([key]) => !key.endsWith(':populated'))), 'every source family of that organization, and nothing else')
+    assert.deepEqual((await owner.query(`SELECT organization_id::text AS organization,
+        customer_tenant_id::text AS tenant, live FROM public.tenant_health_source_authorities ORDER BY 1, 2`)).rows,
+    authoritiesBefore.filter(row => row.organization !== STOP_FIXTURE.populated.organization),
+    'its authority went with it by the validated foreign key, and no other authority moved')
+    assert.deepEqual((await owner.query(`SELECT organization_id::text AS organization, count(*)::int AS n
+        FROM public.tenant_health_source_invalidations GROUP BY 1 ORDER BY 1`)).rows,
+    pendingBefore.filter(row => row.organization !== STOP_FIXTURE.populated.organization),
+    'its pending appends were discarded, and no other organization\'s')
+    const digestAfter = await stopDigest(owner)
+    for (const [key, value] of Object.entries(digestBefore)) {
+      if (key.startsWith('sequence:')) assert.equal(digestAfter[key], value, `${key}: no append or observation drawn`)
+    }
+    assert.deepEqual(await stopDigestOutside(owner, STOP_FIXTURE.populated.organization), outsideBefore,
+      'nothing outside the populated organization moved: every other row of every source and protocol table')
+    return { observations, versions, committedBefore, committedAfter, pendingBefore, authoritiesBefore }
+  })
 }
 
 /**
@@ -7957,9 +7973,13 @@ function stopTwoClientCases(stop: UpgradeStop) {
 /**
  * One failure as text. CI's TAP reporter prints a thrown error's own message
  * and code (and an assertion's actual and expected) but drops an error's
- * `cause`, an aggregate's members and a database error's detail, hint and
- * where, so a report carries them in its message. An aggregate contributes its
- * first line and then each member once.
+ * `cause`, an aggregate's members, a database error's other fields and, once
+ * the error is inside a report, its stack. So a report carries them in its
+ * message: an assertion's actual and expected (not for `assert.fail`, which
+ * has neither), a database error's fields, and, for the innermost failure of
+ * each chain, the frames of this file on its stack, which name the line it
+ * came from (pg points a query's error at the line that awaited it). An
+ * aggregate contributes its first line and then each member once.
  */
 function stopFailureText(error: unknown, depth = 0): string {
   const show = (value: unknown) => {
@@ -7967,13 +7987,15 @@ function stopFailureText(error: unknown, depth = 0): string {
   }
   if (!(error instanceof Error)) return show(error)
   const lines = [`${error.name}: ${error instanceof AggregateError ? error.message.split('\n')[0] : error.message}`]
-  const { code, actual, expected, detail, hint, where } = error as { code?: unknown; actual?: unknown;
-    expected?: unknown; detail?: unknown; hint?: unknown; where?: unknown }
-  if (code === 'ERR_ASSERTION') lines.push(`actual: ${show(actual)}`, `expected: ${show(expected)}`)
-  else if (typeof code === 'string') lines.push(`code: ${code}`)
-  for (const [key, value] of [['detail', detail], ['hint', hint], ['where', where]] as const) {
+  const fields = error as unknown as Record<string, unknown>
+  if (fields.code === 'ERR_ASSERTION') {
+    if (fields.operator !== 'fail') lines.push(`actual: ${show(fields.actual)}`, `expected: ${show(fields.expected)}`)
+  } else if (typeof fields.code === 'string') lines.push(`code: ${fields.code}`)
+  for (const key of STOP_DATABASE_ERROR_FIELDS) {
+    const value = fields[key]
     if (typeof value === 'string' && value !== '') lines.push(`${key}: ${value.replaceAll('\n', '\n  ')}`)
   }
+  if (error.cause === undefined && !(error instanceof AggregateError)) lines.push(...stopOwnFrames(error))
   const nested = (inner: unknown) => stopFailureText(inner, depth + 1).replaceAll('\n', '\n  ')
   if (depth < 4) {
     if (error instanceof AggregateError) {
@@ -7982,6 +8004,17 @@ function stopFailureText(error: unknown, depth = 0): string {
     if (error.cause !== undefined) lines.push(`cause: ${nested(error.cause)}`)
   }
   return lines.join('\n  ')
+}
+
+/** The fields of a database error a report prints when present, by pg 8.22's names. */
+const STOP_DATABASE_ERROR_FIELDS = ['detail', 'hint', 'where', 'position', 'internalPosition', 'internalQuery',
+  'schema', 'table', 'column', 'dataType', 'constraint'] as const
+
+/** This file's frames on an error's stack, innermost first, at most three. */
+function stopOwnFrames(error: Error): string[] {
+  const own = [fileURLToPath(import.meta.url), import.meta.url]
+  return (error.stack ?? '').split('\n').map(line => line.trim())
+    .filter(line => line.startsWith('at ') && own.some(path => line.includes(path))).slice(0, 3)
 }
 
 /**
@@ -8072,6 +8105,14 @@ async function stopTwoClientControls(stop: UpgradeStop, owner: pg.Client, provid
       const settled = await pending
       pending = null
       if ('error' in settled) failures.push(new Error(`${label}: the provider statement failed`, { cause: settled.error }))
+      else {
+        // The control failed before this statement settled, and its outcome
+        // may be the only sign of why (it never waited because it had already
+        // returned, or been refused), so it is kept unless it is the expected one.
+        try {
+          assert.deepEqual(settled.outcome, control.expected, `${label}: the provider statement, drained after the failure`)
+        } catch (error) { failures.push(error) }
+      }
     }
     if (providerOpen) {
       providerOpen = false
@@ -8114,16 +8155,16 @@ test('HAW-70 provider-modelled DML at every committed upgrade stop, from an inde
     const attempt = async (label: string, step: () => Promise<unknown>) => {
       try { await step() } catch (error) { failures.push(new Error(label, { cause: error })) }
     }
-    // LOST CONNECTIONS. pg emits 'error' on a client whose connection is lost,
-    // and with no listener that is an uncaught exception that ends the case
-    // before anything is reported. Every client records it instead, before it
-    // connects: its pending and later queries still reject, through the paths
-    // above, and each record is reported after the cleanup and postconditions.
-    const connectionErrors: unknown[] = []
+    // CONNECTION ERRORS. pg emits 'error' on a client whose connection fails
+    // or is lost, often more than once for one loss, and with no listener that
+    // is an uncaught exception that ends the case before anything is reported.
+    // Every client records them instead, before it connects. Its pending and
+    // later queries still reject as any other failure does: through the case's
+    // catch, a cleanup step or a two-client release step. Each session's errors
+    // are reported together, once, after the cleanup and postconditions.
+    const connectionErrors = new Map<string, unknown[]>()
     const recordConnectionErrors = (client: pg.Client, which: string) => {
-      client.on('error', error => {
-        connectionErrors.push(new Error(`the ${which} session lost its connection`, { cause: error }))
-      })
+      client.on('error', error => { connectionErrors.set(which, [...(connectionErrors.get(which) ?? []), error]) })
       return client
     }
     const admin = recordConnectionErrors(new pg.Client({ connectionString: URL!, statement_timeout: 60_000 }), 'admin')
@@ -8225,10 +8266,14 @@ test('HAW-70 provider-modelled DML at every committed upgrade stop, from an inde
     } finally {
       await attempt('the admin session did not close', () => admin.end())
     }
-    failures.push(...connectionErrors)
+    for (const [which, errors] of connectionErrors) {
+      failures.push(errors.length === 1
+        ? new Error(`the ${which} session raised a connection error`, { cause: errors[0] })
+        : new AggregateError(errors, `the ${which} session raised ${errors.length} connection errors`))
+    }
     if (failures.length > 0) {
       throw stopFailureReport(failures, originalFailed
-        ? `${failures.length} failure(s); the first is the original, any after it cleanup, postconditions or lost connections`
-        : `${failures.length} cleanup, postcondition or lost-connection failure(s); setup and body passed`)
+        ? `${failures.length} failure(s); the first is the original, any after it cleanup, postconditions or connection errors`
+        : `${failures.length} cleanup, postcondition or connection failure(s); setup and body passed`)
     }
   })
