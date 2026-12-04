@@ -134,10 +134,11 @@ organization foreign key on the log. That resolves the design question. It is
 not source approval, and not a dispatch or release decision. Measured offline
 only: re-owned to a least-privilege role holding `DELETE` on the log, the
 discard is refused for every caller, the owner included: at the log's row
-level security without `BYPASSRLS`, and at the log's privilege check without
-`SELECT` on its `organization_id`, which the DELETE's condition reads. It runs
-only with both, and `BYPASSRLS` is itself a boundary. Every other HAW-70
-function runs with its invoker's rights.
+level security without `BYPASSRLS`, whatever its grants, and, once it has
+`BYPASSRLS`, at the log's privilege check without `SELECT` on its
+`organization_id`, which the DELETE's condition reads. It runs only with both,
+and `BYPASSRLS` is itself a boundary. Every other HAW-70 function runs with
+its invoker's rights.
 
 ## Operations that bypass ordinary invalidation
 
@@ -548,10 +549,11 @@ executed the DELETE outcomes at each stop: zero-row DELETEs, organization
 deletions and surviving-row refusals. A zero-row UPDATE or INSERT at an
 intermediate commit rests on the static early-return rule and layer 4. The
 discard's clearing of pending entries is asserted only at the final stop, for
-its single version: the per-stop owner witness records those deletes but
-asserts only writes. Which paths are installed rests on the migration
-bytes. The table's install stops and versions are read from `pg_trigger` and
-`pg_proc` at each stop by the same test, not taken from this document.
+its single version: the per-stop owner witness records those deletes once
+pending entries exist, but asserts only non-deletion writes. Which paths are
+installed rests on the migration bytes. The table's install stops and versions
+are read from `pg_trigger` and `pg_proc` at each stop by the same test, not
+taken from this document.
 
 **What the registered suites check, source and disposable CI only.** The
 database suite replays each block and the guard from their migrations'
@@ -730,11 +732,13 @@ created, attempting each step even when an earlier one fails. Then, on
 failure as on success, it checks that the scratch database is gone, that the
 cluster's role set is exactly as found, and that the registered database's
 own migration history is unchanged. It reports the original failure first,
-if there is one, with every cleanup or postcondition failure after it, each
-with its cause, in the message that CI's TAP log prints. A node:test timeout
-reports only the timeout: cleanup and postconditions still run after it, but
-what they find is not reported. A setup failure, before anything is created,
-still closes its connection.
+if there is one, then every cleanup or postcondition failure, then any
+session's lost connection, which every client records instead of raising it
+as an uncaught exception. Each comes with its cause and a database error's
+code, detail, hint and context, in the message that CI's TAP log prints. A
+node:test timeout reports only the timeout: cleanup and postconditions still
+run after it, but what they find is not reported. A setup failure, before
+anything is created, still closes its connection.
 
 Its offline controls (layer 1 only), each mutant confirmed applied:
 

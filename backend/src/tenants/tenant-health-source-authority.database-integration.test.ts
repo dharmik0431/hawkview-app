@@ -7116,16 +7116,18 @@ test('HAW-70 each creation transaction\'s restriction removes a provider-like de
 //   database and the roles it created and then, on failure as well as success,
 //   proves the database gone, the cluster's role set as found and the
 //   registered database's history unchanged. The original failure is reported
-//   first, with every cleanup or postcondition failure after it, each with its
-//   cause, in the message CI's TAP log prints. A node:test timeout reports only
-//   the timeout: cleanup and postconditions still run after it, unreported.
+//   first, then every cleanup or postcondition failure, then any session's
+//   lost connection, each with its cause and a database error's code, detail,
+//   hint and context, in the message CI's TAP log prints. A node:test timeout
+//   reports only the timeout: cleanup and postconditions still run after it,
+//   unreported.
 // - THE EXACT BYTES. Released main's migrations, each hashed against the
 //   reviewed source manifest's released-main entry, applied as one deployment;
 //   then the twenty candidate migrations, each hashed against its candidate
 //   entry, applied one at a time in the order an upgrade applies them, each
 //   committed before anything is observed. Each file's bytes run as one SQL
 //   script; the `_prisma_migrations` row around it is MODELLED. This is not the
-//   Prisma CLI: the staged upgrade remains the only proof of Prisma itself
+//   Prisma CLI: the staged upgrade is the only layer that runs Prisma itself
 //   through the upgrade stops.
 // - THE PROVIDER, MODELLED BEFORE THE FIRST MIGRATION: anon, authenticated and a
 //   NOINHERIT, BYPASSRLS service_role, with the default privileges that hand
@@ -7524,7 +7526,9 @@ async function applyStopMigration(session: StopQueryable, name: string, bytes: B
   const id = randomUUID()
   await session.query(`INSERT INTO public._prisma_migrations (id, checksum, migration_name, started_at)
     VALUES ($1, $2, $3, now())`, [id, createHash('sha256').update(bytes).digest('hex'), name])
-  await session.query(bytes.toString('utf8'))
+  try { await session.query(bytes.toString('utf8')) } catch (error) {
+    throw new Error(`${name}: the migration script failed`, { cause: error })
+  }
   await session.query(`UPDATE public._prisma_migrations SET finished_at = now(), applied_steps_count = 1
     WHERE id = $1`, [id])
 }
@@ -7837,9 +7841,10 @@ async function driveUpgradeStops(sessions: StopSessions, hooks: StopHooks, migra
       // tenant through the newly installed input guard: a pending append for
       // each live scope. The final committed cascade below must discard the
       // populated organization's alone. The per-stop probes roll back; their
-      // owner witness records the discard's deletes from the log, but only
-      // its writes are asserted, so the discard is asserted at the final
-      // cascade alone.
+      // owner witness records the discard's deletes from the log but asserts
+      // only non-deletion writes, so the discard's clearing of pending entries
+      // is asserted at the final cascade alone. Its installation, version and
+      // owner's rights are asserted at every stop from the one that installs it.
       for (const { organization, tenant } of [STOP_FIXTURE.populated, STOP_FIXTURE.surviving]) {
         await owner.query(`INSERT INTO public.tenant_licenses (id, organization_id, customer_tenant_id,
             microsoft_sku_id, sku_part_number, updated_at)
@@ -7951,9 +7956,10 @@ function stopTwoClientCases(stop: UpgradeStop) {
 
 /**
  * One failure as text. CI's TAP reporter prints a thrown error's own message
- * (and an assertion's actual and expected) but drops an error's `cause` and an
- * aggregate's members, so a report carries them in its message. An aggregate
- * contributes its first line and then each member once.
+ * and code (and an assertion's actual and expected) but drops an error's
+ * `cause`, an aggregate's members and a database error's detail, hint and
+ * where, so a report carries them in its message. An aggregate contributes its
+ * first line and then each member once.
  */
 function stopFailureText(error: unknown, depth = 0): string {
   const show = (value: unknown) => {
@@ -7961,9 +7967,13 @@ function stopFailureText(error: unknown, depth = 0): string {
   }
   if (!(error instanceof Error)) return show(error)
   const lines = [`${error.name}: ${error instanceof AggregateError ? error.message.split('\n')[0] : error.message}`]
-  const { code, actual, expected } = error as { code?: unknown; actual?: unknown; expected?: unknown }
+  const { code, actual, expected, detail, hint, where } = error as { code?: unknown; actual?: unknown;
+    expected?: unknown; detail?: unknown; hint?: unknown; where?: unknown }
   if (code === 'ERR_ASSERTION') lines.push(`actual: ${show(actual)}`, `expected: ${show(expected)}`)
   else if (typeof code === 'string') lines.push(`code: ${code}`)
+  for (const [key, value] of [['detail', detail], ['hint', hint], ['where', where]] as const) {
+    if (typeof value === 'string' && value !== '') lines.push(`${key}: ${value.replaceAll('\n', '\n  ')}`)
+  }
   const nested = (inner: unknown) => stopFailureText(inner, depth + 1).replaceAll('\n', '\n  ')
   if (depth < 4) {
     if (error instanceof AggregateError) {
@@ -7975,15 +7985,14 @@ function stopFailureText(error: unknown, depth = 0): string {
 }
 
 /**
- * What a case throws for its collected failures: a lone failure with nothing
- * behind it as itself, so TAP prints it whole; otherwise an aggregate whose
- * message is the heading and then every failure, causes included.
+ * What a case throws for its collected failures: a lone assertion with nothing
+ * behind it as itself, so TAP prints its message, actual and expected;
+ * otherwise an aggregate whose message is the heading and then every failure
+ * as stopFailureText writes it.
  */
 function stopFailureReport(failures: readonly unknown[], heading: string): unknown {
   const [only] = failures
-  if (failures.length === 1 && only instanceof Error && only.cause === undefined && !(only instanceof AggregateError)) {
-    return only
-  }
+  if (failures.length === 1 && only instanceof assert.AssertionError && only.cause === undefined) return only
   return new AggregateError(failures,
     [heading, ...failures.map((failure, index) => `[${index + 1}] ${stopFailureText(failure)}`)].join('\n'))
 }
@@ -8042,11 +8051,15 @@ async function stopTwoClientControls(stop: UpgradeStop, owner: pg.Client, provid
       }
       const settled = await pending
       pending = null
-      if ('error' in settled) throw settled.error
+      if ('error' in settled) throw new Error(`${label}: the provider statement failed`, { cause: settled.error })
       assert.deepEqual(settled.outcome, control.expected, label)
     } catch (error) {
       controlFailed = true
-      failures.push(error)
+      // Every failure names its stop and control: an assertion's message and a
+      // failure labelled above already do; anything raw is wrapped.
+      failures.push(error instanceof assert.AssertionError
+        || (error instanceof Error && error.message.startsWith(`${label}: `))
+        ? error : new Error(`${label}: the control failed`, { cause: error }))
     }
     // RELEASE, each step independent of the others: the owner's lock first, so
     // a provider statement still waiting on it can finish; then that statement
@@ -8101,7 +8114,19 @@ test('HAW-70 provider-modelled DML at every committed upgrade stop, from an inde
     const attempt = async (label: string, step: () => Promise<unknown>) => {
       try { await step() } catch (error) { failures.push(new Error(label, { cause: error })) }
     }
-    const admin = new pg.Client({ connectionString: URL!, statement_timeout: 60_000 })
+    // LOST CONNECTIONS. pg emits 'error' on a client whose connection is lost,
+    // and with no listener that is an uncaught exception that ends the case
+    // before anything is reported. Every client records it instead, before it
+    // connects: its pending and later queries still reject, through the paths
+    // above, and each record is reported after the cleanup and postconditions.
+    const connectionErrors: unknown[] = []
+    const recordConnectionErrors = (client: pg.Client, which: string) => {
+      client.on('error', error => {
+        connectionErrors.push(new Error(`the ${which} session lost its connection`, { cause: error }))
+      })
+      return client
+    }
+    const admin = recordConnectionErrors(new pg.Client({ connectionString: URL!, statement_timeout: 60_000 }), 'admin')
     try {
       await admin.connect()
       const id = (name: string) => admin.escapeIdentifier(name)
@@ -8137,16 +8162,17 @@ test('HAW-70 provider-modelled DML at every committed upgrade stop, from an inde
         await admin.query(`GRANT anon, authenticated, service_role TO ${id(authenticator)}`)
         await admin.query(`CREATE DATABASE ${id(database)} TEMPLATE template0 ENCODING 'UTF8'`)
         created.database = true
-        const connect = async () => {
-          const client = new pg.Client({ host: service.hostname, port: Number(service.port), database,
-            user: decodeURIComponent(service.username), password: decodeURIComponent(service.password),
-            statement_timeout: 60_000 })
+        const connect = async (which: string) => {
+          const client = recordConnectionErrors(new pg.Client({ host: service.hostname, port: Number(service.port),
+            database, user: decodeURIComponent(service.username), password: decodeURIComponent(service.password),
+            statement_timeout: 60_000 }), which)
           opened.push(client)
           await client.connect()
           return client
         }
         const [mainDeploy, upgradeDeploy, owner, watcher, provider] =
-          [await connect(), await connect(), await connect(), await connect(), await connect()]
+          [await connect('main deployment'), await connect('upgrade deployment'), await connect('owner'),
+            await connect('watcher'), await connect('provider')]
         // The independent provider session: its own connection, the NOLOGIN
         // authenticator's identity by session authorization (a simulated
         // login), then service_role, as the provider's API.
@@ -8199,9 +8225,10 @@ test('HAW-70 provider-modelled DML at every committed upgrade stop, from an inde
     } finally {
       await attempt('the admin session did not close', () => admin.end())
     }
+    failures.push(...connectionErrors)
     if (failures.length > 0) {
       throw stopFailureReport(failures, originalFailed
-        ? `${failures.length} failure(s); the first is the original, any after it cleanup or postconditions`
-        : `${failures.length} cleanup or postcondition failure(s); setup and body passed`)
+        ? `${failures.length} failure(s); the first is the original, any after it cleanup, postconditions or lost connections`
+        : `${failures.length} cleanup, postcondition or lost-connection failure(s); setup and body passed`)
     }
   })
