@@ -736,13 +736,26 @@ own migration history is unchanged. It reports the original failure first,
 if there is one, then every cleanup or postcondition failure, then each
 session's connection errors together, which every client records instead of
 raising them as an uncaught exception. Each comes with its cause, a database
-error's fields and, for the innermost failure, the lines of the test file on
-its stack. A failure that names no boundary is labelled with the one it came
-from: released main, a stop or the final committed cascade. All of it is in
-the message that CI's TAP log prints. A node:test timeout reports only the
-timeout: cleanup and postconditions still run after it, but what they find
-is not reported. A setup failure, before
-anything is created, still closes its connection.
+error's fields and, for the innermost failure of each chain, up to three
+`location:` lines naming the test file's frames on its stack. A location is
+labelled text, not a frame, and any other line of the message (as TAP splits
+lines, at `\n` or `\r\n`) that begins with four spaces and "at " gets one
+more space, so the stack block of CI's TAP log shows only the stack of the
+error the case throws. A lone assertion with nothing behind it and no such
+line in its message is thrown as itself: TAP prints its message (with its
+actual and expected, when it has them), and its own stack locates it. Every
+step of the stop driver runs inside one boundary: the preflight (the
+restricted role's generated name, then the migration manifest and the exact
+bytes), released main, each stop, the cross-stop validation of guard
+versions, and the final committed cascade. A failure there that does not
+begin with its boundary is wrapped with it. A cleanup, postcondition or
+connection failure is labelled with its step or session; any other failure
+of the case (its setup, the provider session's identity or a check after the
+driver returns) is reported as raised, with no label. Everything a report
+carries is in the message that CI's TAP log prints. A node:test timeout
+reports only the timeout: cleanup and postconditions still run after it, but
+what they find is not reported. A setup failure, before anything is created,
+still closes its connection.
 
 Its offline controls (layer 1 only), each mutant confirmed applied:
 

@@ -7118,10 +7118,22 @@ test('HAW-70 each creation transaction\'s restriction removes a provider-like de
 //   registered database's history unchanged. The original failure is reported
 //   first, then every cleanup or postcondition failure, then each session's
 //   connection errors, in the message CI's TAP log prints: each with its
-//   cause, a database error's fields and, for the innermost failure, the
-//   lines of this file on its stack. A failure that names no boundary is
-//   labelled with the one it came from. A node:test timeout reports only the
-//   timeout: cleanup and postconditions still run after it, unreported.
+//   cause, a database error's fields and, for the innermost failure of each
+//   chain, up to three labelled `location:` lines naming this file's frames
+//   on its stack. A location is text, not a frame, and any other line of the
+//   message (as TAP splits lines, at \n or \r\n) that begins with four spaces
+//   and "at " gets one more space, so TAP's stack block shows only the stack
+//   of the error the case throws. A lone assertion with nothing behind it and
+//   no such line in its message is thrown as itself, located by its own stack.
+//   Every step of the stop driver runs inside one boundary (the preflight,
+//   released main, each stop, the cross-stop validation and the final
+//   committed cascade); a failure there that does not begin with its boundary
+//   is wrapped with it. A cleanup, postcondition or connection failure is
+//   labelled with its step or session; any other failure of the case (its
+//   setup, the provider session's identity or a check after the driver
+//   returns) is reported as raised, with no label. A node:test timeout reports
+//   only the timeout: cleanup and postconditions still run after it,
+//   unreported.
 // - THE EXACT BYTES. Released main's migrations, each hashed against the
 //   reviewed source manifest's released-main entry, applied as one deployment;
 //   then the twenty candidate migrations, each hashed against its candidate
@@ -7553,19 +7565,24 @@ async function installStopProvider(owner: StopQueryable): Promise<void> {
  */
 async function driveUpgradeStops(sessions: StopSessions, hooks: StopHooks, migrationsDirectory: string,
   privateRefusal: (table: StopTable, stop: StopLabel) => string, restrictedRole: string) {
-  assert.match(restrictedRole, /^haw70_stop_restricted_[0-9a-f]{12}$/)
   const { mainDeploy, upgradeDeploy, owner, provider } = sessions
-  // WHERE A FAILURE HAPPENED. A failure whose message does not already begin
+  // WHERE A FAILURE HAPPENED. Every step below runs inside one boundary: the
+  // preflight, released main, each stop, the cross-stop validation and the
+  // final committed cascade. A failure whose message does not already begin
   // with its boundary (a database error from one of these queries, any other
-  // raw error, or an assertion that names no stop) is wrapped with the boundary
-  // it came from, so CI's log names it; nothing is caught and kept.
+  // raw error, or an assertion that names no boundary) is wrapped with the
+  // boundary it came from, so CI's log names it; nothing is caught and kept.
   const at = async <T>(where: string, step: () => Promise<T>): Promise<T> => {
     try { return await step() } catch (error) {
       if (error instanceof Error && error.message.startsWith(`${where}: `)) throw error
       throw new Error(`${where}: failed here`, { cause: error })
     }
   }
-  const bytes = upgradeMigrationBytes(migrationsDirectory)
+  // The restricted role's generated name, then the manifest and the exact bytes.
+  const bytes = await at('preflight', async () => {
+    assert.match(restrictedRole, /^haw70_stop_restricted_[0-9a-f]{12}$/)
+    return upgradeMigrationBytes(migrationsDirectory)
+  })
   await at('released main', async () => {
     await installStopProvider(owner)
     for (const [name, file] of bytes.main) await applyStopMigration(mainDeploy, name, file)
@@ -7882,7 +7899,8 @@ async function driveUpgradeStops(sessions: StopSessions, hooks: StopHooks, migra
       [STOP_FIXTURE.retired.organization, STOP_FIXTURE.retired.tenant])).rows, [{ live: false }])
     }
   })
-  assert.deepEqual(versions, GUARD_VERSIONS, 'each guard version is installed at exactly its own stop')
+  await at('cross-stop validation', async () =>
+    assert.deepEqual(versions, GUARD_VERSIONS, 'each guard version is installed at exactly its own stop'))
 
   // ---- THE FINAL FIXTURE: the populated cascade, committed by the provider --
   return at('the final committed cascade', async () => {
@@ -7971,18 +7989,23 @@ function stopTwoClientCases(stop: UpgradeStop) {
 }
 
 /**
- * One failure as text. CI's TAP reporter prints a thrown error's own message
- * and code (and an assertion's actual and expected) but drops an error's
- * `cause`, an aggregate's members, a database error's other fields and, once
- * the error is inside a report, its stack. So a report carries them in its
+ * One failure as text. CI's TAP reporter prints a thrown error's message,
+ * name, code (the runner's ERR_TEST_FAILURE when it has none) and stack (and
+ * an assertion's actual and expected) but not an error's
+ * `cause`, an aggregate's members, a database error's other fields or the
+ * stack of any error inside a report. So a report carries them in its
  * message: an assertion's actual and expected (not for `assert.fail`, which
- * has neither), a database error's fields, and, for the innermost failure of
- * each chain, the frames of this file on its stack, which name the line it
- * came from (pg points a query's error at the line that awaited it). An
- * aggregate contributes its first line and then each member once.
+ * has neither; a pattern as its own text), a database error's fields, and,
+ * for the innermost failure of each chain, up to three `location:` lines,
+ * this file's frames on its stack, which name the line it came from (pg
+ * points a query's error at the line that awaited it). A location is
+ * labelled text, never a line that begins with "at ", so the reporter cannot
+ * take it for a frame of the thrown error. An aggregate contributes its
+ * first line and then each member once.
  */
 function stopFailureText(error: unknown, depth = 0): string {
   const show = (value: unknown) => {
+    if (value instanceof RegExp) return String(value)
     try { return JSON.stringify(value) ?? String(value) } catch { return String(value) }
   }
   if (!(error instanceof Error)) return show(error)
@@ -7995,7 +8018,9 @@ function stopFailureText(error: unknown, depth = 0): string {
     const value = fields[key]
     if (typeof value === 'string' && value !== '') lines.push(`${key}: ${value.replaceAll('\n', '\n  ')}`)
   }
-  if (error.cause === undefined && !(error instanceof AggregateError)) lines.push(...stopOwnFrames(error))
+  if (error.cause === undefined && !(error instanceof AggregateError)) {
+    lines.push(...stopOwnFrames(error).map(frame => `location: ${frame}`))
+  }
   const nested = (inner: unknown) => stopFailureText(inner, depth + 1).replaceAll('\n', '\n  ')
   if (depth < 4) {
     if (error instanceof AggregateError) {
@@ -8010,24 +8035,35 @@ function stopFailureText(error: unknown, depth = 0): string {
 const STOP_DATABASE_ERROR_FIELDS = ['detail', 'hint', 'where', 'position', 'internalPosition', 'internalQuery',
   'schema', 'table', 'column', 'dataType', 'constraint'] as const
 
-/** This file's frames on an error's stack, innermost first, at most three. */
+/** This file's frames on an error's stack, innermost first, at most three, each without V8's leading "at ". */
 function stopOwnFrames(error: Error): string[] {
   const own = [fileURLToPath(import.meta.url), import.meta.url]
   return (error.stack ?? '').split('\n').map(line => line.trim())
     .filter(line => line.startsWith('at ') && own.some(path => line.includes(path))).slice(0, 3)
+    .map(line => line.slice('at '.length))
 }
 
 /**
  * What a case throws for its collected failures: a lone assertion with nothing
- * behind it as itself, so TAP prints its message, actual and expected;
+ * behind it as itself, so TAP prints its message and any actual and expected;
  * otherwise an aggregate whose message is the heading and then every failure
- * as stopFailureText writes it.
+ * as stopFailureText writes it. TAP's reporter splits the thrown error's stack
+ * at each \n or \r\n (not at a bare CR) and takes every line that begins with
+ * exactly four spaces and "at " and has text after it for a frame, and that
+ * stack begins with the error's name and message. So no line of a thrown
+ * message may begin that way: in a report, such a line (a database field's or
+ * another error's text) gets one more space, and a lone assertion whose
+ * message has one is reported instead. No assertion here compares Error
+ * values: TAP would print an Error-valued actual or expected with a stack of
+ * its own.
  */
 function stopFailureReport(failures: readonly unknown[], heading: string): unknown {
   const [only] = failures
-  if (failures.length === 1 && only instanceof assert.AssertionError && only.cause === undefined) return only
+  if (failures.length === 1 && only instanceof assert.AssertionError && only.cause === undefined
+    && !only.message.includes('\n    at ')) return only
   return new AggregateError(failures,
-    [heading, ...failures.map((failure, index) => `[${index + 1}] ${stopFailureText(failure)}`)].join('\n'))
+    [heading, ...failures.map((failure, index) => `[${index + 1}] ${stopFailureText(failure)}`)].join('\n')
+      .replaceAll('\n    at ', '\n     at '))
 }
 
 /** Runs the two-client cases with real lock waits, on two sessions and a watcher. */
@@ -8155,13 +8191,16 @@ test('HAW-70 provider-modelled DML at every committed upgrade stop, from an inde
     const attempt = async (label: string, step: () => Promise<unknown>) => {
       try { await step() } catch (error) { failures.push(new Error(label, { cause: error })) }
     }
-    // CONNECTION ERRORS. pg emits 'error' on a client whose connection fails
-    // or is lost, often more than once for one loss, and with no listener that
-    // is an uncaught exception that ends the case before anything is reported.
-    // Every client records them instead, before it connects. Its pending and
-    // later queries still reject as any other failure does: through the case's
-    // catch, a cleanup step or a two-client release step. Each session's errors
-    // are reported together, once, after the cleanup and postconditions.
+    // CONNECTION ERRORS. pg emits 'error' on a connected client whose
+    // connection fails or is lost, often more than once for one loss, and with
+    // no listener that is an uncaught exception that ends the case before
+    // anything is reported; a failed connect() rejects instead. Every client
+    // records them, before it connects. Its queries still reject: a rejection
+    // with a string code (PostgreSQL's, or a socket error's) may be recorded
+    // as a statement's outcome; any other failure reaches a boundary of the
+    // stop driver, a two-client control or release step, the case's catches,
+    // or a cleanup or postcondition step. Each session's errors are reported
+    // together, once, after the cleanup and postconditions.
     const connectionErrors = new Map<string, unknown[]>()
     const recordConnectionErrors = (client: pg.Client, which: string) => {
       client.on('error', error => { connectionErrors.set(which, [...(connectionErrors.get(which) ?? []), error]) })
