@@ -617,6 +617,8 @@ model Organization {
   identityRiskFindings IdentityRiskFinding[]
   identityRiskOperationalControls IdentityRiskOperationalControl[]
   healthSnapshots      TenantHealthSnapshot[]
+  healthSourceAuthorities TenantHealthSourceAuthority[]
+  healthSourceInvalidations TenantHealthSourceInvalidation[]
   notifications      Notification[]
   microsoftConsentAttempts MicrosoftConsentAttempt[]
   notificationPreferences NotificationPreference[]
@@ -915,11 +917,86 @@ model TenantHealthSnapshot {
   payload            Json           @db.JsonB
   evaluatedAt        DateTime       @map("evaluated_at") @db.Timestamptz(6)
   createdAt          DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
-  organization       Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  customerTenant     CustomerTenant @relation(fields: [customerTenantId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  // Legacy rows remain untagged and cannot become a current authority pointer.
+  sourceIncarnation  String?        @map("source_incarnation") @db.Uuid
+  sourceRevision     BigInt?        @map("source_revision")
+  observationSequence BigInt?       @map("observation_sequence")
+  organization       Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+  // An organization move must not rewrite the scope of immutable history.
+  customerTenant     CustomerTenant @relation(fields: [customerTenantId, organizationId], references: [id, organizationId], onDelete: Cascade, onUpdate: Restrict)
+  currentFor         TenantHealthSourceAuthority? @relation("CurrentTenantHealthSnapshot")
 
   @@index([organizationId, customerTenantId, evaluatedAt(sort: Desc)])
+  @@unique([id, organizationId, customerTenantId, sourceIncarnation, sourceRevision, observationSequence], map: "tenant_health_snapshots_exact_source_key")
   @@map("tenant_health_snapshots")
+}
+
+// Inactive current-health foundation. Migration triggers write limited source
+// revisions, but no runtime reader uses this authority until all sources are
+// fenced and live tenant rows are reconciled before activation.
+// The pair survives tenant deletion so delete/recreate cannot reuse an old
+// health incarnation. It is removed only with its owning organization.
+model TenantHealthSourceAuthority {
+  organizationId            String   @map("organization_id") @db.Uuid
+  customerTenantId          String   @map("customer_tenant_id") @db.Uuid
+  incarnation               String   @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  sourceRevision            BigInt   @default(1) @map("source_revision")
+  live                      Boolean  @default(true)
+  currentSnapshotId         String?  @map("current_snapshot_id") @db.Uuid
+  currentObservationSequence BigInt  @default(0) @map("current_observation_sequence")
+  // Aggregate overflow headroom window (20261203120000). Set ONLY by the
+  // BEFORE INSERT trigger and the migration backfill; no protocol path and no
+  // application code writes them. Modelled so a generated migration never
+  // drops them.
+  headroomRevisionFloor     BigInt   @map("headroom_revision_floor")
+  headroomIdFloor           BigInt   @map("headroom_id_floor")
+  organization              Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+  currentSnapshot           TenantHealthSnapshot? @relation("CurrentTenantHealthSnapshot", fields: [currentSnapshotId, organizationId, customerTenantId, incarnation, sourceRevision, currentObservationSequence], references: [id, organizationId, customerTenantId, sourceIncarnation, sourceRevision, observationSequence], onDelete: NoAction, onUpdate: NoAction, map: "tenant_health_source_authorities_exact_pointer_fkey")
+
+  @@id([organizationId, customerTenantId])
+  @@unique([currentSnapshotId, organizationId, customerTenantId, incarnation, sourceRevision, currentObservationSequence], map: "tenant_health_source_authorities_exact_pointer_key")
+  @@map("tenant_health_source_authorities")
+}
+
+// Append-only pending-invalidation log for the five saved-health input sources
+// added by 20261130190200 (tenant row, connection, licenses, collection field
+// states, activity subscriptions). An appending source takes NO authority row
+// lock, which is what keeps those five out of the multi-row direct-writer lock
+// cycle the modeled license placement demonstrates.
+//
+// There is deliberately no customerTenant relation, for the same reason the
+// authority has none: a deleted tenant must not drag its scope out of the
+// record before the tombstone is read. The tombstone and the tenant-insert
+// re-incarnation each discard the scope's pending rows in their own statement.
+//
+// Effective authority state is the SQL view `tenant_health_source_authority_state`,
+// which folds these rows into the authority row. It is read through raw SQL
+// rather than modelled here, because a Prisma view would make an inactive
+// protocol look like part of the generated read surface.
+model TenantHealthSourceInvalidation {
+  id               BigInt   @id @default(autoincrement())
+  organizationId   String   @map("organization_id") @db.Uuid
+  customerTenantId String   @map("customer_tenant_id") @db.Uuid
+  // Diagnosis only. The fold never reads it.
+  sourceTable      String   @map("source_table") @db.Text
+  // Deliberately clock_timestamp(): an append records that a source statement
+  // ran, not a transaction boundary, and nothing orders on it.
+  recordedAt       DateTime @default(dbgenerated("clock_timestamp()")) @map("recorded_at") @db.Timestamptz(6)
+  organization     Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+
+  @@index([organizationId, customerTenantId, id], map: "tenant_health_source_invalidations_scope_idx")
+  @@map("tenant_health_source_invalidations")
+}
+
+// Inactive completion-only receipts. The future reconciliation transaction must
+// insert only after all repair invariants succeed; no reader trusts these yet.
+// SQL rejects UPDATE/DELETE/TRUNCATE. completedAt is not a commit/freshness clock.
+model TenantHealthReconciliationGeneration {
+  generation          String   @id @db.VarChar(120)
+  protocolFingerprint String   @map("protocol_fingerprint") @db.Char(64)
+  completedAt         DateTime @default(now()) @map("completed_at") @db.Timestamptz(6)
+
+  @@map("tenant_health_reconciliation_generations")
 }
 
 // A sync resource can contain multiple independently collected values.  Keep

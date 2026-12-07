@@ -4,6 +4,22 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      migration_profile:
+        description: >-
+          Database provisioning for the backend job. 'fresh' is today's path:
+          apply every committed migration to an empty disposable database.
+          'haw70-upgrade' instead runs the HAW-70 staged baseline-to-candidate
+          upgrade driver and SKIPS the fresh migration and the database
+          application suite, because that driver requires an empty target and
+          deliberately retains authority tombstones after its scoped cleanup.
+          The two are mutually exclusive and remain separate proofs.
+        required: false
+        default: fresh
+        type: choice
+        options:
+          - fresh
+          - haw70-upgrade
 
 permissions:
   contents: read
@@ -45,15 +61,126 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run build
+
+  # ---------------------------------------------------------------------------
+  # HAW-70 source suites. Separated from `backend-quality` on measured grounds,
+  # not for tidiness: see the pointer comment in that job. The work MOVES, it
+  # is not duplicated, so the total hosted minutes are unchanged and no
+  # capacity is added -- this is the same standard hosted runner class, running
+  # concurrently with the other two jobs.
+  #
+  # There is deliberately no `services:` block and no DATABASE_URL. These
+  # suites verify Git objects, materialize staged trees and check a launch
+  # plan; "nonconnecting" is now a property of the runner they execute on
+  # rather than a claim about where the step sits in a longer job.
+  # ---------------------------------------------------------------------------
+  haw70-source-suites:
+    name: HAW-70 source suites
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      TZ: UTC
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The HAW-70 suites verify genuine Git objects: they walk raw ancestry
+          # to pinned commits, read the selected tree at those commits and hash
+          # the blobs. A shallow clone cannot satisfy any of that.
+          fetch-depth: 0
+          # Later steps run test code that spawns Git. It must not inherit the
+          # checkout credential.
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            backend/package-lock.json
+      - name: Install root dependencies for cross-layer tests
+        working-directory: .
+        run: npm ci
+      - run: npm ci
+      - name: Refuse real dotenv inputs before the HAW-70 TypeScript suites
+        working-directory: .
+        shell: bash
+        run: |
+          set -uo pipefail
+          status=0
+          # The dedicated config control observes a loader route under a
+          # synthetic child environment. A real dotenv file or an ambient
+          # DOTENV_CONFIG_* override would make that observation depend on
+          # inputs this job does not control, so the job REFUSES rather than
+          # deleting or ignoring them. Names only are reported; no value is
+          # ever read or printed.
+          for candidate in .env .env.local backend/.env backend/.env.local; do
+            if [ -e "$candidate" ]; then
+              echo "refusing: $candidate is present and must not be supplied to this job"
+              status=1
+            fi
+          done
+          for name in $(compgen -v | grep '^DOTENV_CONFIG_' || true); do
+            echo "refusing: ambient $name is set"
+            status=1
+          done
+          if [ "$status" -ne 0 ]; then
+            echo 'The HAW-70 configuration control requires no real dotenv input.'
+          fi
+          exit "$status"
+      - name: HAW-70 narrow consumer typecheck
+        run: ./node_modules/.bin/tsc --noEmit -p tsconfig.haw70-scripts.json
+      - name: HAW-70 TypeScript suites, serial and nonconnecting
+        env:
+          # Set at the step, so both are in place before Node starts and before
+          # any loader initialises.
+          JITI_FS_CACHE: 'false'
+          TSX_DISABLE_CACHE: '1'
+        run: >-
+          node --import tsx --test --test-concurrency=1
+          scripts/haw70-upgrade-target.test.ts
+          scripts/haw70-upgrade-config.test.ts
+          scripts/haw70-upgrade-launch-plan.test.ts
+          scripts/haw70-upgrade-runner.test.ts
+
   backend-quality:
     name: Backend quality and database integration
     runs-on: ubuntu-latest
+    # ---------------------------------------------------------------------
+    # THIS JOB IS THE REQUIRED GATE FOR THE SOURCE SUITES.
+    #
+    # Repository evidence at the time of writing: the only required status
+    # checks on `main` are "Frontend quality" and this job's name, and there
+    # are no repository rulesets. Moving the HAW-70 source suites into their
+    # own job therefore took them OUT of every gate -- that job could fail or
+    # time out while both required checks went green and the pull request
+    # stayed mergeable. Splitting the job for feasibility was right; leaving
+    # the result ungated was not.
+    #
+    # `needs` ALONE IS NOT ENOUGH. GitHub skips a dependent job when its
+    # prerequisite fails, and a skipped required check can satisfy branch
+    # protection. So this job depends on the source suites AND runs
+    # unconditionally, and its first step refuses anything other than an
+    # explicit success -- failure, cancellation and skipping included.
+    #
+    # Nothing about branch protection changes, no admin bypass is used, and no
+    # runner class changes. The cost is real and is stated rather than denied:
+    # this job now starts only after the source suites finish, so the wall
+    # clock is their duration plus this job's instead of the larger of the two.
+    # ---------------------------------------------------------------------
+    needs: [haw70-source-suites]
+    if: always()
     timeout-minutes: 25
     env:
       DATABASE_URL: postgresql://hawkview_ci:hawkview_ci@127.0.0.1:5432/hawkview_ci
       HAWKVIEW_RUN_DATABASE_INTEGRATION_TESTS: '1'
       # This hosted backend job provisions the exact disposable loopback service.
       HAWKVIEW_CI_DISPOSABLE_POSTGRES: '1'
+      HAWKVIEW_HAW70_TENANT_DELETE_WITNESS: '1'
+      HAWKVIEW_HAW70_AUDIT_WRITER_WITNESS: '1'
+      HAWKVIEW_HAW70_DELETE_LOCK_ORDER_WITNESS: '1'
       TZ: UTC
     services:
       postgres:
@@ -73,7 +200,35 @@ jobs:
       run:
         working-directory: backend
     steps:
+      - name: Require the HAW-70 source suites to have succeeded
+        working-directory: .
+        shell: bash
+        env:
+          SOURCE_SUITES_RESULT: ${{ needs.haw70-source-suites.result }}
+        run: |
+          set -uo pipefail
+          # EXACT equality, not "is it failure". `success` is the only
+          # acceptable value: `failure`, `cancelled` and `skipped` all mean the
+          # source suites did not pass, and an unset value means the dependency
+          # was removed from this job, which must also refuse.
+          echo "haw70-source-suites result: ${SOURCE_SUITES_RESULT:-<unset>}"
+          if [ "${SOURCE_SUITES_RESULT:-}" != "success" ]; then
+            echo 'The HAW-70 source suites did not succeed, so this required check fails.'
+            echo 'This is the gate that keeps the split job inside branch protection.'
+            exit 1
+          fi
       - uses: actions/checkout@v4
+        with:
+          # The HAW-70 suites verify genuine Git objects: they walk raw ancestry
+          # to pinned commits, read the selected tree at those commits and hash
+          # the blobs. A shallow clone cannot satisfy any of that. The ref that
+          # actions/checkout resolves by default is deliberately NOT overridden,
+          # so a pull_request still runs against its merge context and PR
+          # integration testing is not replaced by head-only testing.
+          fetch-depth: 0
+          # Later steps run test code that spawns Git. It must not inherit the
+          # checkout credential.
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -85,11 +240,145 @@ jobs:
         working-directory: .
         run: npm ci
       - run: npm ci
+      # ---------------------------------------------------------------------
+      # HAW-70 TypeScript suites are NOT here. They run in the
+      # `haw70-source-suites` job, which has no database service at all.
+      #
+      # They were registered in this job, immediately before db:generate, so a
+      # failure was attributable to the HAW-70 closure rather than to database
+      # or application state. A separate job gives that attribution more
+      # strongly AND fixes a measured feasibility defect: the runner suite
+      # alone measured 1,605,733 ms (26m46s) running its 96 staged
+      # materialization cases serially, inside a 25-minute deadline that also
+      # has to cover the migration deploy, the physical database phase, the
+      # build, the image build and the cron smoke. The deadline below is
+      # PRESERVED at 25 minutes rather than extended, and no case is dropped.
+      #
+      # The staged baseline-to-candidate upgrade driver below stays here: it is
+      # the only HAW-70 step that needs the disposable database service.
+      # ---------------------------------------------------------------------
       - run: npm run db:generate
       - run: npm run db:validate
+      # -------------------------------------------------------------------
+      # HAW-70 STAGED UPGRADE, DEFAULT OFF.
+      #
+      # Reached ONLY by the exact conjunction of a workflow_dispatch event and
+      # the explicit 'haw70-upgrade' choice. A pull request cannot reach it,
+      # and neither can a default dispatch.
+      #
+      # It runs BEFORE any fresh migration, and the fresh migration and the
+      # database application suite below are skipped when it runs. That is not
+      # tidiness. The driver refuses a non-empty target, so a fresh deploy
+      # first would make it refuse; and after its scoped cleanup it
+      # deliberately retains the authority tombstones and the two fixture
+      # organizations, which must never be presented to the ordinary suite as
+      # a pristine database.
+      #
+      # The driver owns everything else: it materializes its own stage from
+      # this checkout, derives its own stage handoff, qualifies the installed
+      # Prisma before connecting, and performs all three deployment stages,
+      # the history and fixture checks, the backfill and catalog checks, the
+      # no-op redeploy and the scoped cleanup. Nothing here supplies a stage
+      # root, a source SHA, a URL, a binary or a command.
+      # -------------------------------------------------------------------
+      - name: HAW-70 staged baseline-to-candidate upgrade, explicit dispatch only
+        if: github.event_name == 'workflow_dispatch' && inputs.migration_profile == 'haw70-upgrade'
+        shell: bash
+        run: |
+          set -uo pipefail
+          # Resolve the setup-node executable BEFORE closing the environment,
+          # because the closed environment deliberately carries no PATH to it.
+          node_executable="$(command -v node)"
+          test -x "$node_executable"
+          echo "node executable:  $node_executable"
+          echo "checked out HEAD: $(git -C .. rev-parse HEAD)"
+          echo "checked out tree: $(git -C .. rev-parse HEAD^{tree})"
+          # A CLOSED environment, constructed here and handed to Node before it
+          # initialises. The hosted identity values are carried through EXACTLY
+          # as GitHub reports them and are never substituted: the driver's
+          # target guard requires GITHUB_SHA, GITHUB_WORKFLOW_SHA and the
+          # actual checkout to agree, and a mismatch must fail rather than be
+          # papered over. No stage handoff, NODE_OPTIONS, NODE_PATH, proxy,
+          # PG*, dotenv, Git-routing or credential variable is passed.
+          env -i \
+            PATH=/usr/bin:/bin \
+            CI="$CI" \
+            GITHUB_ACTIONS="$GITHUB_ACTIONS" \
+            RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            RUNNER_OS="$RUNNER_OS" \
+            GITHUB_REPOSITORY="$GITHUB_REPOSITORY" \
+            GITHUB_SERVER_URL="$GITHUB_SERVER_URL" \
+            GITHUB_API_URL="$GITHUB_API_URL" \
+            GITHUB_WORKFLOW="$GITHUB_WORKFLOW" \
+            GITHUB_JOB="$GITHUB_JOB" \
+            GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" \
+            GITHUB_REF_TYPE="$GITHUB_REF_TYPE" \
+            GITHUB_REF="$GITHUB_REF" \
+            GITHUB_WORKFLOW_REF="$GITHUB_WORKFLOW_REF" \
+            GITHUB_RUN_ID="$GITHUB_RUN_ID" \
+            GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+            GITHUB_SHA="$GITHUB_SHA" \
+            GITHUB_WORKFLOW_SHA="$GITHUB_WORKFLOW_SHA" \
+            HAWKVIEW_CI_MIGRATION_PROFILE=haw70-upgrade \
+            HAWKVIEW_RUN_HAW70_UPGRADE=1 \
+            HAWKVIEW_RUN_DATABASE_INTEGRATION_TESTS=1 \
+            HAWKVIEW_CI_DISPOSABLE_POSTGRES=1 \
+            HAWKVIEW_HAW70_TENANT_DELETE_WITNESS=1 \
+            HAWKVIEW_HAW70_AUDIT_WRITER_WITNESS=1 \
+            HAWKVIEW_HAW70_DELETE_LOCK_ORDER_WITNESS=1 \
+            DATABASE_URL=postgresql://hawkview_ci:hawkview_ci@127.0.0.1:5432/hawkview_ci \
+            TZ=UTC \
+            JITI_FS_CACHE=false \
+            TSX_DISABLE_CACHE=1 \
+            LANG=C \
+            LC_ALL=C \
+            "$node_executable" --import tsx --input-type=module -e '
+              const started = Date.now()
+              const runner = await import("./scripts/haw70-upgrade-runner.ts")
+              const limitMs = 1200000
+              let timer = null
+              const deadline = new Promise((resolve, reject) => {
+                timer = setTimeout(() => reject(new Error("haw70-timeout")), limitMs)
+              })
+              let outcome = null
+              try {
+                outcome = await Promise.race([
+                  runner.runHaw70StagedUpgrade({ environment: process.env }),
+                  deadline,
+                ])
+              } catch (error) {
+                if (timer !== null) clearTimeout(timer)
+                const timedOut = error instanceof Error && error.message === "haw70-timeout"
+                process.stdout.write(JSON.stringify({
+                  haw70: "refused",
+                  reason: timedOut ? "timeout" : "unexpected rejection",
+                  elapsedMs: Date.now() - started,
+                }) + "\n")
+                process.exit(1)
+              }
+              if (timer !== null) clearTimeout(timer)
+              process.stdout.write(JSON.stringify({
+                haw70: "outcome",
+                kind: outcome.kind,
+                completed: outcome.completed,
+                phase: outcome.phase,
+                failure: outcome.failure,
+                candidateCommit: outcome.candidateCommit,
+                counts: outcome.counts,
+                retained: outcome.retained,
+                elapsedMs: Date.now() - started,
+              }, null, 2) + "\n")
+              process.exit(outcome.completed === true ? 0 : 1)
+            '
       - name: Apply every committed migration
+        if: >-
+          !(github.event_name == 'workflow_dispatch'
+          && inputs.migration_profile == 'haw70-upgrade')
         run: npm run db:migrate:deploy
       - name: Backend tests, including real PostgreSQL isolation
+        if: >-
+          !(github.event_name == 'workflow_dispatch'
+          && inputs.migration_profile == 'haw70-upgrade')
         shell: bash
         run: |
           mapfile -t tests < <(find src -type f -name '*.test.ts' -print | sort)
@@ -99,6 +388,484 @@ jobs:
       - run: npm run build
       - name: Backend standalone script tests
         run: node --test scripts/*.test.mjs
+      # -----------------------------------------------------------------------
+      # HAW-70 MIXED-VERSION WITNESS, under kernel-enforced confinement.
+      #
+      # Process-level substitution cannot be the boundary, and that is measured:
+      # an ESM named import of a builtin is a snapshot binding, so reassigning
+      # the module object never reaches it, and a grandchild is outside the
+      # process entirely. So the witness runs as its OWN uid and the kernel
+      # confines that uid.
+      #
+      # By owner rather than job-wide, deliberately: the runner keeps its
+      # control-plane and artifact-upload access, which a job-wide rule breaks.
+      #
+      # THE POLICY IS BY EFFECTIVE DESTINATION, NOT BY PORT ALONE. A bare
+      # `--dport 5432` accept admits that port at ANY address, and the published
+      # service port is reached through Docker's nat OUTPUT redirection, so the
+      # filter table sees the container address rather than loopback. Both facts
+      # are handled: the DNAT target is discovered at run time and accepted
+      # explicitly, and every accept is address-scoped.
+      #
+      # REPLIES MUST FLOW. A dport-only policy blocked the witness HTTP
+      # server's replies, which leave for the client's ephemeral port. An
+      # ESTABLISHED,RELATED accept carries them.
+      # -----------------------------------------------------------------------
+      - name: Confine the HAW-70 witness process tree to its exact destinations
+        id: haw70-egress
+        if: github.event_name == 'workflow_dispatch' && inputs.migration_profile != 'haw70-upgrade'
+        shell: bash
+        env:
+          HAW70_WITNESS_API_PORT: '38080'
+          HAW70_WITNESS_JWKS_PORT: '38081'
+          # The candidate API process's own listener, and the loopback TLS
+          # endpoint the actual cron requester (HTTPS-only) is pointed at. Both
+          # are loopback-only accepts for this one uid, like the two above.
+          HAW70_WITNESS_CANDIDATE_API_PORT: '38082'
+          HAW70_WITNESS_TLS_PORT: '38083'
+        run: |
+          set -euo pipefail
+          node_bin="$(command -v node)"
+          sudo useradd --system --no-create-home --shell /usr/sbin/nologin haw70witness
+          uid="$(id -u haw70witness)"
+
+          # THE REGISTERED SERVICE, BY IDENTITY, failing closed on ambiguity.
+          # Taking the first DNAT rule that happens to mention 5432 would bind
+          # whatever container appeared first, which is not this job's service.
+          container="$(docker ps --filter 'ancestor=postgres:16-alpine' \
+            --filter 'publish=5432' --format '{{.ID}}')"
+          count="$(printf '%s\n' "${container}" | grep -c . || true)"
+          test "${count}" -eq 1 || { echo "expected exactly one registered postgres service, found ${count}"; exit 1; }
+          service_ip="$(docker inspect -f \
+            '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "${container}" | awk '{print $1}')"
+          printf '%s' "${service_ip}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' \
+            || { echo "could not resolve the registered service address"; exit 1; }
+          # And it must be the address this job's DNAT actually redirects to.
+          dnat="$(sudo iptables -t nat -S | grep -oE -- "--to-destination ${service_ip}:5432" | head -1 || true)"
+          test -n "${dnat}" || { echo "the registered service address is not the DNAT destination"; exit 1; }
+          echo "registered postgres service ${container} at ${service_ip}"
+
+          for command in iptables ip6tables; do
+            sudo "${command}" -N HAW70_WITNESS_OUT
+            # Replies leave for the client's ephemeral port.
+            sudo "${command}" -A HAW70_WITNESS_OUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+          done
+          # IPv4 accepts, every one address-scoped. There is deliberately NO
+          # IPv6 database allowance: the fixture is reached over IPv4 and an
+          # unproved ::1 accept was widening the policy for nothing.
+          sudo iptables -A HAW70_WITNESS_OUT -o lo -d 127.0.0.1 -p tcp --dport 5432 -j ACCEPT
+          sudo iptables -A HAW70_WITNESS_OUT -d "${service_ip}" -p tcp --dport 5432 -j ACCEPT
+          for declared in "${HAW70_WITNESS_API_PORT}" "${HAW70_WITNESS_JWKS_PORT}" \
+            "${HAW70_WITNESS_CANDIDATE_API_PORT}" "${HAW70_WITNESS_TLS_PORT}"; do
+            sudo iptables -A HAW70_WITNESS_OUT -o lo -d 127.0.0.1 -p tcp --dport "${declared}" -j ACCEPT
+          done
+          for command in iptables ip6tables; do
+            sudo "${command}" -A HAW70_WITNESS_OUT -j REJECT --reject-with icmp-port-unreachable \
+              2>/dev/null || sudo "${command}" -A HAW70_WITNESS_OUT -j REJECT
+            sudo "${command}" -I OUTPUT -m owner --uid-owner "${uid}" -j HAW70_WITNESS_OUT
+          done
+
+          rejected () { sudo "$1" -L HAW70_WITNESS_OUT -vxn | awk '/REJECT/ {print $1; exit}'; }
+          # CAUSAL CONTROLS. `/dev/tcp` takes HOST/PORT -- an earlier form passed
+          # HOST:PORT, which bash cannot open, so no packet was ever sent and
+          # the counters could not move. Each control now opens a real
+          # connection and requires the REJECT rule's own counter to advance,
+          # and each REPORTS the attempt's own error so a future failure is
+          # diagnosable rather than silent.
+          probe () {
+            local label="$1" command="$2" host="$3" port="$4" before after detail
+            before="$(rejected "${command}")"
+            detail="$(sudo -u haw70witness timeout 10 bash -c \
+              "exec 3<>/dev/tcp/${host}/${port}" 2>&1 || true)"
+            after="$(rejected "${command}")"
+            echo "  ${label} (${host}/${port}): ${command} REJECT ${before} -> ${after}"
+            if [ -n "${detail}" ]; then echo "      attempt said: ${detail}"; fi
+            if [ "${after}" -le "${before}" ]; then
+              echo "      FAILED: the rule did not match, so this control proves nothing"
+              return 1
+            fi
+          }
+          probe 'internet address'        iptables  93.184.216.34 443
+          probe 'unlisted loopback port'  iptables  127.0.0.1     9
+          probe 'remote same-port'        iptables  93.184.216.34 5432
+          # IPv6, ROUTE-INDEPENDENT. The previous control targeted an external
+          # address and measured 0 -> 0: the runner's lack of a route to it is
+          # plausible but was never measured, and either way the control proved
+          # nothing. ::1 is locally routable, and since there is deliberately no
+          # IPv6 database allowance, an undeclared ::1 port is rejected by this
+          # same chain -- so the packet reaches OUTPUT and the counter moves.
+          probe 'ipv6 undeclared loopback port' ip6tables ::1 9
+          # A DESCENDANT is confined too, which is the whole reason for owner
+          # matching rather than per-process substitution.
+          before_desc="$(rejected iptables)"
+          desc_detail="$(sudo -u haw70witness timeout 15 bash -c \
+            'bash -c "exec 3<>/dev/tcp/93.184.216.34/443"' 2>&1 || true)"
+          after_desc="$(rejected iptables)"
+          echo "  descendant process: REJECT ${before_desc} -> ${after_desc}"
+          if [ -n "${desc_detail}" ]; then echo "      attempt said: ${desc_detail}"; fi
+          test "${after_desc}" -gt "${before_desc}"
+          # UDP NAME RESOLUTION, as an actual owner-owned packet.
+          #
+          # A `node:dns` lookup can be answered from NSS or a cache and need
+          # never emit an owner-matched UDP datagram at all, so it could not
+          # establish anything. This sends a datagram to a forbidden literal
+          # address on port 53 from the confined uid and requires the counter to
+          # advance.
+          before_dns="$(rejected iptables)"
+          dns_detail="$(sudo -u haw70witness timeout 15 "${node_bin}" -e '
+            const dgram = require("node:dgram");
+            const socket = dgram.createSocket("udp4");
+            socket.on("error", (error) => { console.error(String(error.message)); socket.close(); });
+            socket.send(Buffer.from([0]), 53, "203.0.113.1", (error) => {
+              if (error) console.error(String(error.message));
+              socket.close();
+            });
+          ' 2>&1 || true)"
+          after_dns="$(rejected iptables)"
+          echo "  udp name resolution: REJECT ${before_dns} -> ${after_dns}"
+          if [ -n "${dns_detail}" ]; then echo "      attempt said: ${dns_detail}"; fi
+          test "${after_dns}" -gt "${before_dns}"
+
+          # POSITIVE CONTROLS, with actual replies. A dport-only policy blocked
+          # server responses, so a round trip -- not a connect -- is the proof.
+          sudo -u haw70witness timeout 10 bash -c 'exec 3<>/dev/tcp/127.0.0.1/5432' 2>/dev/null \
+            || { echo 'the fixture database is unreachable from the confined uid'; exit 1; }
+          echo '  fixture database reachable'
+          for declared in "${HAW70_WITNESS_API_PORT}" "${HAW70_WITNESS_JWKS_PORT}" \
+            "${HAW70_WITNESS_CANDIDATE_API_PORT}" "${HAW70_WITNESS_TLS_PORT}"; do
+            sudo -u haw70witness env HAW70_PROBE_PORT="${declared}" timeout 30 "${node_bin}" -e '
+              const http = require("node:http");
+              const port = Number(process.env.HAW70_PROBE_PORT);
+              const server = http.createServer((_request, response) => {
+                response.writeHead(200, { "content-type": "text/plain" });
+                response.end("haw70-reply");
+              });
+              server.listen(port, "127.0.0.1", () => {
+                http.get({ host: "127.0.0.1", port, path: "/" }, (response) => {
+                  let body = "";
+                  response.on("data", (chunk) => { body += chunk; });
+                  response.on("end", () => {
+                    server.close();
+                    if (body !== "haw70-reply") { console.error("no reply body"); process.exit(1); }
+                    process.exit(0);
+                  });
+                }).on("error", (error) => { console.error(String(error.message)); process.exit(1); });
+              });
+            ' || { echo "a declared endpoint could not complete a round trip on ${declared}"; exit 1; }
+            echo "  declared endpoint ${declared}: request and reply completed"
+          done
+
+          sudo iptables -L HAW70_WITNESS_OUT -vn
+          sudo ip6tables -L HAW70_WITNESS_OUT -vn
+          echo "uid=${uid}" >> "$GITHUB_OUTPUT"
+          echo "service_ip=${service_ip}" >> "$GITHUB_OUTPUT"
+          echo 'enforced=1' >> "$GITHUB_OUTPUT"
+      # Run 46931409864 died here with one line -- `Could not find
+      # 'src/tenants/...'` -- and that line is unactionable: node's test runner
+      # stats the path through a dirent cache that is `try { lstatSync(p) }
+      # catch { return null }`, so a missing path, an unsearchable ANCESTOR and
+      # a loader it never reached all print the same thing. This step measures
+      # the boundary instead, AS THE CONFINED UID, and names the fault.
+      - name: Measure the HAW-70 witness launch boundary and grant only what it names
+        id: haw70-boundary
+        if: github.event_name == 'workflow_dispatch' && inputs.migration_profile != 'haw70-upgrade'
+        shell: bash
+        working-directory: backend
+        run: |
+          set -euo pipefail
+          # The scratch is created HERE, and exported before anything can fail,
+          # so the teardown's invocation-scoped removal covers it even if this
+          # step is the one that breaks.
+          scratch="$(mktemp -d /tmp/haw70-witness-XXXXXX)"
+          echo "HAW70_SCRATCH=${scratch}" >> "$GITHUB_ENV"
+          sudo chown haw70witness "${scratch}"
+          sudo chmod 0700 "${scratch}"
+          printf '[safe]\n\tdirectory = %s\n' "$GITHUB_WORKSPACE" \
+            | sudo -u haw70witness tee "${scratch}/gitconfig" >/dev/null
+          node_bin="$(command -v node)"
+          # BOTH suites the witness step runs; the probe measures each itself.
+          suite=src/tenants/tenant-health-mixed-version.database-integration.test.ts
+          sequel=src/tenants/tenant-health-rollout-revert.database-integration.test.ts
+          # THE PROBE CANNOT LIVE IN THE TREE IT IS TESTING. If traversal into
+          # the checkout is exactly what is denied, a probe read from the
+          # checkout could not be loaded either, and the step would report
+          # node's own module error instead of the verdict. So it is STAGED
+          # into the witness-owned scratch -- which is under /tmp and always
+          # reachable -- and BOUND to the reviewed bytes by hash, so the staged
+          # copy cannot drift from the source this commit carries. It imports
+          # node: builtins only, so it needs nothing from node_modules.
+          probe_source=scripts/haw70-witness-launch-boundary.mjs
+          probe_sha="$(sha256sum "${probe_source}" | cut -d' ' -f1)"
+          sudo install -o haw70witness -g "$(id -gn haw70witness)" -m 0500 \
+            "${probe_source}" "${scratch}/launch-boundary.mjs"
+          staged_sha="$(sudo sha256sum "${scratch}/launch-boundary.mjs" | cut -d' ' -f1)"
+          [ "${probe_sha}" = "${staged_sha}" ] \
+            || { echo 'the staged probe does not match the reviewed source'; exit 1; }
+          echo "probe staged from ${probe_source} sha256 ${probe_sha}"
+          # Modes and owners for the record, as the runner, which can traverse.
+          # Guarded: `namei` lives in util-linux-extra and is not guaranteed on
+          # this image, and an absent tool must not abort the measurement.
+          namei -mol "${PWD}/${suite}" || echo 'namei unavailable; relying on the probe'
+          namei -mol "${PWD}/${sequel}" || echo 'namei unavailable; relying on the probe'
+          probe() {
+            sudo -u haw70witness env -i \
+              PATH=/usr/bin:/bin \
+              HOME="${scratch}" \
+              GIT_CONFIG_GLOBAL="${scratch}/gitconfig" \
+              GIT_CONFIG_NOSYSTEM=1 \
+              GITHUB_WORKSPACE="$GITHUB_WORKSPACE" \
+              GITHUB_SHA="$GITHUB_SHA" \
+              HAWKVIEW_HAW70_RELEASED_COMMIT=8acedbf42fffa9e9933d454280a7567589c33507 \
+              TZ=UTC \
+              "${node_bin}" "${scratch}/launch-boundary.mjs"
+          }
+          granted=''
+          for round in 1 2 3 4; do
+            set +e
+            output="$(probe 2>&1)"
+            verdict=$?
+            set -e
+            printf '%s\n' "${output}"
+            [ "${verdict}" -eq 0 ] && break
+            # 11 is the traversal verdict, and ONLY that one is answerable by a
+            # grant. Every other code -- wrong directory, unreadable suite,
+            # missing dependency, git identity -- is a real defect and must not
+            # be papered over with a permission change.
+            if [ "${verdict}" -ne 11 ]; then
+              echo "launch boundary refused with verdict ${verdict}; not a traversal fault, so nothing is granted"
+              exit "${verdict}"
+            fi
+            if [ "${round}" -eq 4 ]; then
+              echo 'the traversal grant did not converge in three rounds'; exit 11
+            fi
+            # The SHALLOWEST denial, because access(2) resolves the whole path:
+            # a block high up denies everything beneath it, so granting the
+            # deepest would change nothing.
+            blocker="$(printf '%s\n' "${output}" | awk '$1=="search" && $2=="DENIED" {print $3; exit}')"
+            if [ -z "${blocker}" ]; then echo 'the probe reported a traversal fault without naming a component'; exit 11; fi
+            # SEARCH ONLY, FOR THIS ONE UID. No read bit, so the directory
+            # still cannot be listed; no chown, no recursion, and no `chmod o+x`
+            # fallback, which would widen traversal for every account on the
+            # runner. If setfacl is unavailable this fails closed.
+            command -v setfacl >/dev/null \
+              || { echo 'setfacl is unavailable, and widening with chmod is not an acceptable substitute'; exit 11; }
+            # OWNERSHIP IS RECORDED BEFORE THE GRANT, NOT AFTER THE LOOP.
+            # `$GITHUB_ENV` is append-only and the last assignment of a name
+            # wins, so each round re-exports the cumulative list and the
+            # always-run teardown sees every component this invocation has
+            # touched -- even when THIS round's next probe fails on a
+            # dependency or git fault, when the fourth round does not converge,
+            # or when `setfacl` itself fails after partially applying. A record
+            # for a component that never received an entry costs nothing: the
+            # teardown removes an entry only where one is actually present.
+            granted="${granted}${granted:+:}${blocker}"
+            echo "HAW70_WITNESS_ACL_GRANTS=${granted}" >> "$GITHUB_ENV"
+            echo "granting search on ${blocker} to haw70witness only"
+            sudo setfacl -m 'u:haw70witness:--x' "${blocker}"
+            sudo getfacl -p "${blocker}" 2>/dev/null | grep -F 'user:haw70witness' || true
+          done
+          if [ -n "${granted}" ]; then echo "traversal granted on: ${granted}"; else echo 'no permission change was needed'; fi
+      - name: HAW-70 mixed-version witness, old and candidate on one schema
+        if: github.event_name == 'workflow_dispatch' && inputs.migration_profile != 'haw70-upgrade'
+        # A GATING BOUND INSIDE THE JOB'S UNCHANGED 25 MINUTES. On the last
+        # dispatch this step began about six minutes into the job and about a
+        # minute of steps followed it, so the step is bounded here: the steps
+        # after it, the confinement release among them, keep room inside the
+        # job's bound instead of meeting the job's own kill.
+        # This is the bound that stops work: at 16 minutes the step is killed
+        # and the always() release below ends the uid and lifts confinement.
+        # The new tests' own node:test bounds (9 and 6 minutes) only report a
+        # timeout: the timed-out body and its finally keep running, and a
+        # synchronous spawn inside it delays even the report. They are not
+        # claimed to add up with the inherited witness's unchanged 15 minutes.
+        timeout-minutes: 16
+        shell: bash
+        working-directory: backend
+        run: |
+          set -euo pipefail
+          scratch="${HAW70_SCRATCH}"
+          node_bin="$(command -v node)"
+          # `env -i` creates nothing, so every value the guard and the driver
+          # require is set EXPLICITLY -- including GITHUB_WORKSPACE, which the
+          # driver uses to derive the actual checkout, and the migration profile,
+          # which a fresh dispatch never sets.
+          sudo -u haw70witness env -i \
+            PATH=/usr/bin:/bin:/usr/local/bin \
+            HOME="${scratch}" \
+            GIT_CONFIG_GLOBAL="${scratch}/gitconfig" \
+            GIT_CONFIG_NOSYSTEM=1 \
+            GITHUB_WORKSPACE="$GITHUB_WORKSPACE" \
+            HAW70_WITNESS_SCRATCH="${scratch}" \
+            HAW70_WITNESS_API_PORT=38080 \
+            HAW70_WITNESS_JWKS_PORT=38081 \
+            HAW70_WITNESS_CANDIDATE_API_PORT=38082 \
+            HAW70_WITNESS_TLS_PORT=38083 \
+            CI="$CI" GITHUB_ACTIONS="$GITHUB_ACTIONS" \
+            RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" RUNNER_OS="$RUNNER_OS" \
+            GITHUB_REPOSITORY="$GITHUB_REPOSITORY" GITHUB_SERVER_URL="$GITHUB_SERVER_URL" \
+            GITHUB_API_URL="$GITHUB_API_URL" GITHUB_WORKFLOW="$GITHUB_WORKFLOW" \
+            GITHUB_JOB="$GITHUB_JOB" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" \
+            GITHUB_REF_TYPE="$GITHUB_REF_TYPE" GITHUB_REF="$GITHUB_REF" \
+            GITHUB_WORKFLOW_REF="$GITHUB_WORKFLOW_REF" GITHUB_RUN_ID="$GITHUB_RUN_ID" \
+            GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" GITHUB_SHA="$GITHUB_SHA" \
+            GITHUB_WORKFLOW_SHA="$GITHUB_WORKFLOW_SHA" \
+            DATABASE_URL="$DATABASE_URL" \
+            HAWKVIEW_CI_MIGRATION_PROFILE=fresh \
+            HAWKVIEW_CI_DISPOSABLE_POSTGRES=1 \
+            HAWKVIEW_RUN_DATABASE_INTEGRATION_TESTS=1 \
+            HAWKVIEW_HAW70_MIXED_VERSION_WITNESS=1 \
+            HAWKVIEW_HAW70_EGRESS_ENFORCED='${{ steps.haw70-egress.outputs.enforced }}' \
+            HAWKVIEW_HAW70_RELEASED_COMMIT=8acedbf42fffa9e9933d454280a7567589c33507 \
+            TZ=UTC JITI_FS_CACHE=false TSX_DISABLE_CACHE=1 \
+            /bin/sh -c "cd '${GITHUB_WORKSPACE}/backend' || exit 64; exec '${node_bin}' \
+              --import tsx --test --test-concurrency=1 \
+              src/tenants/tenant-health-mixed-version.database-integration.test.ts \
+              src/tenants/tenant-health-rollout-revert.database-integration.test.ts"
+      - name: Release the HAW-70 witness confinement
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.migration_profile != 'haw70-upgrade'
+        shell: bash
+        run: |
+          set -uo pipefail
+          status=0
+          uid="$(id -u haw70witness 2>/dev/null || true)"
+          if [ -n "${uid}" ]; then
+            sudo pkill -TERM -u "${uid}" || true
+            for _ in $(seq 1 20); do sudo pgrep -u "${uid}" >/dev/null || break; sleep 1; done
+            sudo pkill -KILL -u "${uid}" || true
+            sleep 2
+            if sudo pgrep -u "${uid}" >/dev/null; then
+              # A SURVIVOR KEEPS THE RESTRICTION. Lifting it here would hand a
+              # live process an unrestricted network, which is the opposite of
+              # the boundary's purpose. The chain stays and the step fails.
+              echo 'witness processes survived termination; confinement RETAINED'
+              sudo pgrep -alu "${uid}" || true
+              if [ -n "${HAW70_WITNESS_ACL_GRANTS:-}" ]; then
+                # The account is retained too, so these stay revocable BY NAME.
+                echo "traversal grants RETAINED with the account: ${HAW70_WITNESS_ACL_GRANTS}"
+              fi
+              exit 1
+            fi
+            for command in iptables ip6tables; do
+              sudo "${command}" -D OUTPUT -m owner --uid-owner "${uid}" -j HAW70_WITNESS_OUT || status=1
+              sudo "${command}" -F HAW70_WITNESS_OUT || status=1
+              sudo "${command}" -X HAW70_WITNESS_OUT || status=1
+            done
+            # REVOKE EXACTLY WHAT WAS GRANTED, WHILE THE ACCOUNT STILL
+            # EXISTS, AND KEEP THE ACCOUNT UNTIL EVERY REVOCATION IS PROVED.
+            # After `userdel` the entry can only be addressed by bare numeric
+            # uid, so an unproved revocation must never cost us the name that
+            # removing it needs: a widening would then outlive the account it
+            # was granted to. Only the components the probe itself named are
+            # touched.
+            #
+            # OWNERSHIP IS THREE-VALUED: present, verified absent, or UNKNOWN.
+            # A `getfacl | grep` condition cannot tell a successful read with no
+            # match from a read that FAILED -- a missing utility, an I/O error,
+            # an unresolvable path all produce the same false -- and an earlier
+            # version spent that ambiguity on `userdel`, which would delete the
+            # only name that can remove the entry. So inspection is classified
+            # explicitly, and ONLY a successful read showing no entry, or an
+            # object root can positively show is gone, releases ownership.
+            # Everything else is unknown: it fails the teardown and keeps the
+            # identity and the record.
+            acl_state() {
+              local directory="$1" output rc parent
+              if ! command -v getfacl >/dev/null 2>&1; then
+                printf 'unknown:getfacl-unavailable'; return 0
+              fi
+              output="$(sudo getfacl -p -- "${directory}" 2>/dev/null)"
+              rc=$?
+              if [ "${rc}" -eq 0 ]; then
+                case "${output}" in
+                  *user:haw70witness:*) printf 'present' ;;
+                  *) printf 'absent-entry' ;;
+                esac
+                return 0
+              fi
+              # The read itself failed, so absence has to be demonstrated
+              # rather than inferred from the failure. As root, an object under
+              # a directory root can stat that cannot itself be stat-ed is
+              # gone; anything else is unknown.
+              if sudo test -e "${directory}"; then
+                printf 'unknown:getfacl-status-%s' "${rc}"
+                return 0
+              fi
+              parent="$(dirname "${directory}")"
+              if sudo test -d "${parent}"; then printf 'absent-object'
+              else printf 'unknown:unresolvable-path'; fi
+            }
+            revoked=1
+            if [ -n "${HAW70_WITNESS_ACL_GRANTS:-}" ]; then
+              IFS=':' read -r -a granted <<< "${HAW70_WITNESS_ACL_GRANTS}"
+              for directory in "${granted[@]}"; do
+                [ -n "${directory}" ] || continue
+                before="$(acl_state "${directory}")"
+                case "${before}" in
+                  present)
+                    if ! sudo setfacl -x 'u:haw70witness' -- "${directory}"; then
+                      echo "the revocation of ${directory} FAILED; its grant is not released"
+                      revoked=0; status=1; continue
+                    fi
+                    after="$(acl_state "${directory}")"
+                    case "${after}" in
+                      absent-entry|absent-object)
+                        echo "the traversal grant on ${directory} was revoked and verified absent" ;;
+                      present)
+                        echo "the traversal grant on ${directory} survived teardown"
+                        revoked=0; status=1 ;;
+                      *)
+                        echo "the state of ${directory} after revocation is UNKNOWN (${after});"
+                        echo 'it is not released'
+                        revoked=0; status=1 ;;
+                    esac ;;
+                  absent-entry)
+                    # The record is written before the grant, so it can name a
+                    # component that never received an entry. A SUCCESSFUL read
+                    # showing none is a verified absence, not a failure.
+                    echo "no traversal grant is present on ${directory}" ;;
+                  absent-object)
+                    echo "the granted component ${directory} is gone; nothing to revoke" ;;
+                  *)
+                    echo "the state of ${directory} is UNKNOWN (${before}); it is not released"
+                    revoked=0; status=1 ;;
+                esac
+              done
+            fi
+            if [ "${revoked}" -eq 1 ]; then
+              sudo userdel haw70witness || status=1
+            else
+              echo 'the witness account is RETAINED: a traversal grant is still present,'
+              echo 'and after userdel it could no longer be removed by name'
+              status=1
+            fi
+          elif [ -n "${HAW70_WITNESS_ACL_GRANTS:-}" ]; then
+            # Grants were recorded but the account is already gone, so they can
+            # no longer be removed by name. Reported, not absorbed.
+            echo "traversal grants ${HAW70_WITNESS_ACL_GRANTS} cannot be revoked by name:"
+            echo 'the witness account no longer exists'
+            status=1
+          fi
+          # INVOCATION-SCOPED cleanup: this run's directory, not every match of
+          # a glob that a concurrent job could also own.
+          if [ -n "${HAW70_SCRATCH:-}" ]; then sudo rm -rf "${HAW70_SCRATCH}" || status=1; fi
+          for command in iptables ip6tables; do
+            if sudo "${command}" -S | grep -q 'HAW70_WITNESS_OUT'; then
+              echo "${command}: witness rules survived teardown"; status=1
+            fi
+          done
+          if id -u haw70witness >/dev/null 2>&1; then
+            # A surviving uid is normally a teardown failure, but ONE case is
+            # deliberate: an unproved revocation keeps the account precisely so
+            # the grant stays removable by name. Say which of the two it is,
+            # rather than printing "survived" over a decision made above.
+            if [ "${revoked:-1}" -eq 1 ]; then
+              echo 'witness uid survived'
+            else
+              echo 'witness uid RETAINED deliberately: the traversal grant above is unrevoked'
+            fi
+            status=1
+          fi
+          exit "${status}"
       - name: Build production runtime image for cron smoke
         run: docker build --tag hawkview-cron-smoke:ci .
       - name: Network-isolated production cron entrypoint smoke

@@ -350,7 +350,15 @@ function fixture(provider?: (db: Database, input: any) => Promise<any>) {
     verifyConnectedTenant: (input: any) => { dispatch.push('legacy'); return verify(input) },
   } as any, {} as any)
   // Preserve the response name contract; the real response-read still runs.
-  ;(service as any).mapTenant = (tenant: { displayName: string }) => ({ name: tenant.displayName })
+  // The response-name contract, plus the minimum the SERVING boundary needs.
+  // Every `mapTenant` caller now goes through `serveTenant`, which applies the
+  // source-authority currency verdict to `tenantHealth`, so a stub without one
+  // crashes the gate rather than bypassing it -- which is the point: there is no
+  // ungated path left to stub into.
+  ;(service as any).mapTenant = (tenant: { displayName: string }) => ({
+    name: tenant.displayName,
+    tenantHealth: { overallStatus: 'UNKNOWN', legacyHealthStatus: 'attention', attention: [] },
+  })
   return { db, service, dispatch, run: (id = db.tenant.id) => service.verifyConnectionForIdentity(identity, id) }
 }
 
@@ -474,7 +482,15 @@ function capturedSeamFixture(access: () => Promise<string>, providerFails = fals
     return { ...freshResult(), missingPermissions: [], missingNonConnectionPermissions: [] }
   }
   const service = new TenantsService(db as any, consent, {} as any)
-  ;(service as any).mapTenant = (tenant: { displayName: string }) => ({ name: tenant.displayName })
+  // The response-name contract, plus the minimum the SERVING boundary needs.
+  // Every `mapTenant` caller now goes through `serveTenant`, which applies the
+  // source-authority currency verdict to `tenantHealth`, so a stub without one
+  // crashes the gate rather than bypassing it -- which is the point: there is no
+  // ungated path left to stub into.
+  ;(service as any).mapTenant = (tenant: { displayName: string }) => ({
+    name: tenant.displayName,
+    tenantHealth: { overallStatus: 'UNKNOWN', legacyHealthStatus: 'attention', attention: [] },
+  })
   return { db, credentialReads: () => credentialReads, run: () => service.verifyConnectionForIdentity(identity, db.tenant.id) }
 }
 

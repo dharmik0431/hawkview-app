@@ -371,6 +371,7 @@ test('notifications cannot fall back to email or query data without a subject-li
 test('tenant list scopes authoritative snapshots and audit queries by organization and tenant', async () => {
   const observed: Record<string, unknown> = {}
   const auditReads: Array<{ sql: string; params: unknown[] }> = []
+  const observationCaptures: Array<{ sql: string; params: unknown[] }> = []
   const prisma = {
     user: {
       findUnique: async ({ where }: { where: unknown }) => {
@@ -395,8 +396,15 @@ test('tenant list scopes authoritative snapshots and audit queries by organizati
       },
     },
     // The tenant-scoped audit reader issues ONE parameterized raw read per
-    // bounded page of exact organization/tenant pairs.
+    // bounded page of exact organization/tenant pairs. The saved-health source
+    // observation capture is a different statement with a different purpose and
+    // is classified as such: counting it as an audit read would make the
+    // zero-tenant assertion below pass or fail for the wrong reason.
     $queryRawUnsafe: async (sql: string, ...params: unknown[]) => {
+      if (sql.includes('tenant_health_source_authority_state')) {
+        observationCaptures.push({ sql, params })
+        return []
+      }
       auditReads.push({ sql, params })
       return []
     },
@@ -439,6 +447,15 @@ test('tenant list scopes authoritative snapshots and audit queries by organizati
   // tenant list; a read that cannot be scoped to an exact pair is not issued.
   assert.equal(observed.auditWhere, undefined, 'the workspace-wide audit read is gone')
   assert.deepEqual(auditReads, [], 'zero authorized tenants must issue zero audit reads')
+  // The capture precedes the tenant read, so it cannot be scoped by tenant. It
+  // must therefore be bound to EXACTLY the authorized organizations and to
+  // nothing else: one statement, one parameter, the authorized set verbatim.
+  assert.equal(observationCaptures.length, 1,
+    'the source observation capture is one statement, issued before the tenant read')
+  assert.deepEqual(observationCaptures[0].params, [['organization-a']],
+    'the capture is bound to the authorized organizations and no others')
+  assert.doesNotMatch(observationCaptures[0].sql, /organization-a|organization-b/,
+    'no organization identifier is interpolated into the capture')
 })
 
 test('tenant bundle scopes sync state and daily usage by the readable tenant organization', async () => {

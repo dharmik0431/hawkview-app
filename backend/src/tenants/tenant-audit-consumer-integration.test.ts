@@ -9,6 +9,7 @@ import {
 } from './tenant-health-audit-evidence.js'
 import { TENANT_HEALTH_MODEL_VERSION, TENANT_HEALTH_RESOURCE_REGISTRY } from './tenant-health.js'
 import { TenantsService } from './tenants.service.js'
+import { createHealthPublicationDouble, syntheticAuthority } from './tenant-health-publication-test-double.js'
 
 /**
  * Consumer integration for the tenant-scoped audit-evidence reader.
@@ -172,6 +173,12 @@ type Options = {
   override?: (read: AuditRead, index: number) => unknown[] | Error | undefined
   previous?: Map<string, any>
   onCreate?: (data: any) => void
+  /** Scopes whose authority is absent, as a failed capture or missing grant. */
+  unauthorized?: readonly string[]
+  /** Appends landing between the capture and the fold. */
+  appendAfterCapture?: bigint
+  /** Make the publication transaction itself fail. */
+  publicationFails?: boolean
 }
 
 function harness(options: Options = {}) {
@@ -182,6 +189,30 @@ function harness(options: Options = {}) {
   const writes: any[] = []
   const events: string[] = []
   const concurrency = { activeReads: 0, peakReads: 0, activeHistory: 0, peakHistory: 0 }
+  // One live, unmoved authority per fixture tenant, so every evaluation this
+  // harness produces publishes and the history write/read counts these cases
+  // measure are unchanged by the protocol.
+  // A SEEDED PREDECESSOR NOW IMPLIES A POINTER. Dedupe is bound to the snapshot
+  // the authority CURRENTLY points at, because selecting any tagged row let an
+  // older evaluation suppress the first valid observation of a NEWER revision
+  // and leave a scope permanently unpointed. These fixtures seeded "there is a
+  // previous row" without the pointer that makes it the current answer, which
+  // was the latent assumption; pointing the synthetic authority at it states
+  // the precondition instead of relying on it.
+  const publication = createHealthPublicationDouble({
+    scopesFor: (organizationId) =>
+      tenants.filter(t => t.organization.id === organizationId).map(t => t.id),
+    appendAfterCapture: options.appendAfterCapture,
+    authority: (scope) => (options.unauthorized ?? []).includes(scope.customerTenantId)
+      ? null
+      : syntheticAuthority(previous.has(scope.customerTenantId)
+        ? { currentSnapshotId: `synthetic-previous-${scope.customerTenantId}`,
+          currentObservationSequence: 1n }
+        : {}),
+    // Above the seeded pointer's sequence, so a capture is NEWER than the
+    // predecessor it is compared against rather than being refused as stale.
+    firstObservation: 2n,
+  })
   const prisma: any = {
     user: { findUnique: async () => ({ disabledAt: null,
       memberships: (options.organizations ?? [ORG]).map(organizationId => ({
@@ -199,6 +230,11 @@ function harness(options: Options = {}) {
       findUniqueOrThrow: async () => tenants[0],
     },
     $queryRawUnsafe: async (sql: string, ...params: unknown[]) => {
+      // Answered before the audit projection and deliberately outside `reads`,
+      // `events` and the read-concurrency counters: those measure the audit
+      // evidence traversal, and publication statements are not part of it.
+      const answered = await publication.answer(sql, params)
+      if (answered !== undefined) return answered
       if (!sql.includes('directory_audit_logs')) return []
       const read = { sql, params, pairs: pairsOf(params) }
       const index = reads.length
@@ -230,15 +266,19 @@ function harness(options: Options = {}) {
         options.onCreate?.(data)
         events.push(`write:${data.customerTenantId}`)
         writes.push(data)
-        return data
+        return { id: `synthetic-snapshot-${writes.length}` }
       },
     },
     markInitialSyncDue: undefined,
   }
+  prisma.$transaction = async (run: (tx: unknown) => Promise<unknown>) => {
+    if (options.publicationFails) throw new Error('injected-publication-failure')
+    return run(prisma)
+  }
   const service = new TenantsService(prisma, consent as never, {} as never)
   const warnings: string[] = []
   ;(service as any).logger = { debug() {}, warn(message: string) { warnings.push(message) } }
-  return { service, prisma, reads, writes, events, concurrency, warnings, tenants }
+  return { service, prisma, reads, writes, events, concurrency, warnings, tenants, publication }
 }
 
 const list = (h: ReturnType<typeof harness>) =>
@@ -514,19 +554,57 @@ test('a verification return maps an unread window without reclassifying the publ
   assert.equal(h.reads.length, 0, 'no audit read is issued on the verification path')
 })
 
-test('every mapper call outside the tenant-list path passes no audit evidence', () => {
-  // A structural control over the seven mapping calls: the compiler already
+test('every served call outside the tenant-list path passes no audit evidence', () => {
+  // A structural control over the eight serving calls: the compiler already
   // requires the argument, and this pins that only the list path supplies one.
   const source = readFileSync(new URL('./tenants.service.ts', import.meta.url), 'utf8')
-  const calls = source.match(/this\.mapTenant\([^\n]*/g) ?? []
-  assert.equal(calls.length, 8, 'six non-list calls, plus the list page and its uncovered-tenant tail')
-  const unread = calls.filter(call => call.includes(', null, '))
+  // THE MAPPER IS NOW REACHED THROUGH EXACTLY ONE CALL SITE. Every response
+  // path goes through `serveTenant`, which maps, publishes and applies the
+  // source-authority currency verdict. That is what makes the gate structural
+  // rather than something each path has to remember: an ungated projection
+  // cannot reach a caller, because there is nowhere else to obtain one.
+  const mapperCalls = source.match(/this\.mapTenant\([^\n]*/g) ?? []
+  assert.equal(mapperCalls.length, 1, 'the mapper is called from serveTenant and nowhere else')
+  const serveIndex = source.indexOf('private async serveTenant(')
+  assert.ok(serveIndex >= 0)
+  assert.ok(source.indexOf(mapperCalls[0]!) > serveIndex,
+    'the one mapper call must be inside serveTenant')
+  // THE CONSOLIDATED SHAPE. Six single-tenant paths go through
+  // `captureThenServe`, which owns the capture-before-read order; the list
+  // path supplies its own page-wide capture and calls `serveTenant` twice, once
+  // per branch. Every one of the eight passes its audit argument, and exactly
+  // one of them supplies evidence.
+  //
+  // The whole line is matched, so the `await` that precedes each call is inside
+  // it: a forgotten await would return a promise as the tenant payload and
+  // silently drop the gate.
+  // Each call's ARGUMENTS span several lines, so each match is widened to the
+  // text up to its closing paren rather than to its first line.
+  const argumentsOf = (needle: string) => {
+    const found: string[] = []
+    for (let at = source.indexOf(needle); at >= 0; at = source.indexOf(needle, at + 1)) {
+      const lineStart = source.lastIndexOf('\n', at) + 1
+      found.push(source.slice(lineStart, source.indexOf('))', at) + 2))
+    }
+    return found
+  }
+  const single = argumentsOf('this.captureThenServe(')
+  assert.equal(single.length, 6, 'two verification and four reconnect paths')
+  const listCalls = argumentsOf('this.serveTenant(')
+    .filter(call => !call.includes('return this.serveTenant('))
+  assert.equal(listCalls.length, 2, 'the list page and its uncovered-tenant tail')
+  const calls = [...single, ...listCalls]
+  const unread = calls.filter(call => /\bnull\b/.test(call))
   assert.equal(unread.length, 7, 'two verification, four reconnect, and the list tail map an unread window')
-  const withEvidence = calls.filter(call => !call.includes(', null, '))
+  const withEvidence = calls.filter(call => call.includes('matched ? evidence :'))
   assert.equal(withEvidence.length, 1)
-  assert.match(withEvidence[0]!, /matched \? evidence :/)
   // The audit store is constructed in exactly one place.
   assert.equal((source.match(/this\.auditEvidenceStore\(\)/g) ?? []).length, 1)
+  // And every serving call is awaited: a forgotten await would return a promise
+  // as the tenant payload and silently drop the gate.
+  for (const call of calls) {
+    assert.match(call, /await this\.(captureThenServe|serveTenant)\(/, `not awaited: ${call}`)
+  }
 })
 
 // ---------------------------------------------------------------------------
@@ -653,18 +731,49 @@ test('the same event flips eligibility across each bound, so the bounds are the 
 
 test('the assessment time is not an HTTP-controlled input', async () => {
   const h = harness({ seeds: [] })
-  // The controller calls the entrypoint with no internals at all.
+  // The in-process list, called with no internals at all.
   const result = await h.service.listForIdentity(identity)
   const assessed = new Date(result.tenants[0]!.tenantHealth.auditEvidence.assessedAt)
   assert.ok(Number.isFinite(assessed.getTime()))
   assert.equal(h.reads.length, 1)
   assert.deepEqual(h.reads[0]!.params[2], assessed, 'the window uses the internally captured time')
-  // `internals` is the only way to supply a clock, and the HTTP controller does
-  // not pass it: the route hands over the authenticated identity and nothing
-  // from the request body, query or headers.
+  // `internals` is the only way to supply a clock, and the HTTP route cannot
+  // pass it: the route's entrypoint has no such parameter. It hands over the
+  // authenticated identity and an output sink -- nothing from the request body,
+  // query or headers -- and its window is the internally captured time too.
+  const routed = harness({ seeds: [] })
+  const served: any[] = []
+  await routed.service.serveFleetForIdentity(identity, { accept: (row) => { served.push(row) } })
+  const routedAssessed = new Date(served[0]!.tenantHealth.auditEvidence.assessedAt)
+  assert.ok(Number.isFinite(routedAssessed.getTime()))
+  assert.equal(routed.reads.length, 1)
+  assert.deepEqual(routed.reads[0]!.params[2], routedAssessed, 'the route\'s window uses the internally captured time')
+  assert.equal(TenantsService.prototype.serveFleetForIdentity.length, 2, 'the route entrypoint takes (identity, sink)')
+  const source = readFileSync(new URL('./tenants.service.ts', import.meta.url), 'utf8')
+  assert.match(source, /\n  async serveFleetForIdentity\(\n    identity: AuthenticatedIdentity,\n    sink: TenantFleetSink<[^\n,=]+>,\n  \) \{\n/,
+    'exactly two declared parameters, and no defaulted third one')
+  assert.deepEqual(source.match(/this\.traverseFleet\([^)]*\)/g), [
+    'this.traverseFleet(identity, internals, collector)',
+    'this.traverseFleet(identity, {}, sink)',
+  ], 'only the in-process list forwards internals; the route entrypoint passes none')
   const controller = readFileSync(new URL('./tenants.controller.ts', import.meta.url), 'utf8')
-  const routeCalls = controller.match(/listForIdentity\([^)]*\)/g) ?? []
-  assert.deepEqual(routeCalls, ['listForIdentity(request.auth)'])
+  assert.equal(controller.match(/listForIdentity\(/g), null, 'no route calls the entrypoint that accepts a clock')
+  const routeCalls = controller.match(/\b\w*FleetForIdentity\([^)]*\)/g) ?? []
+  assert.deepEqual(routeCalls, ['serveFleetForIdentity(request.auth, reply.sink)'])
+  assert.deepEqual(controller.match(/\btenantFleetReply(?:<[^>\n]*>)?\([^)]*\)/g), ['tenantFleetReply<unknown>(response)'],
+    'the sink comes from the reply over the response, not from the request')
+  // The whole route, so no other request input -- query, headers, body -- can
+  // be bound to it and handed over beside the identity.
+  const route = controller.slice(controller.indexOf('  @Get()\n  async list('))
+  assert.equal(route.slice(0, route.indexOf('\n  }\n') + 5), [
+    '  @Get()',
+    '  async list(@Req() request: AuthenticatedRequest, @Res() response: Response) {',
+    '    const reply = tenantFleetReply<unknown>(response)',
+    '    await this.tenantsService.serveFleetForIdentity(request.auth, reply.sink)',
+    '    await reply.send()',
+    '  }',
+    '',
+  ].join('\n'))
 })
 
 // ---------------------------------------------------------------------------
@@ -845,15 +954,37 @@ for (const fixture of CLOCK_FIXTURES) {
   assert.deepEqual(polled.syncFreshness, initial.syncFreshness)
   assert.deepEqual(polled.tenantHealth.data, initial.tenantHealth.data)
   assert.deepEqual(polled.tenantHealth.security, initial.tenantHealth.security)
-  // The ONLY difference between the two evaluations is the clock.
+  // Both evaluations are CONFIRMED CURRENT at the same source revision. That is
+  // the serving verdict, and it must not be weakened by a poll that writes no
+  // history row: a deduplicated evaluation whose predecessor IS the current
+  // pointer is still the current answer.
+  assert.equal(initial.tenantHealth.sourceAuthority.current, true)
+  assert.equal(polled.tenantHealth.sourceAuthority.current, true)
+  assert.ok(initial.tenantHealth.sourceAuthority.current
+    && polled.tenantHealth.sourceAuthority.current)
+  assert.equal(polled.tenantHealth.sourceAuthority.sourceRevision,
+    initial.tenantHealth.sourceAuthority.sourceRevision,
+    'no source moved between the two evaluations')
+  // The deduplicated poll reports the POINTER's observation -- the one that is
+  // actually current -- not the suppressed evaluation's own. Reporting the
+  // suppressed observation would claim currency for a row that was never
+  // written. The two harnesses are independent fixtures, so their sequence
+  // numbers are not comparable with each other; what matters is which row the
+  // served verdict identifies.
+  assert.equal(polled.tenantHealth.sourceAuthority.observationSequence, '1',
+    'a deduplicated poll identifies the current pointer, not the row it suppressed')
+  assert.equal(unchanged.writes.length, 0, 'and it wrote nothing')
+
+  // The ONLY other difference between the two evaluations is the clock.
   const withoutClock = (value: any) => {
     const copy = JSON.parse(JSON.stringify(value))
     delete copy.evaluatedAt
     delete copy.auditEvidence.assessedAt
+    delete copy.sourceAuthority.observationSequence
     return copy
   }
   assert.deepEqual(withoutClock(polled.tenantHealth), withoutClock(initial.tenantHealth),
-    'nothing but the assessment clock differs')
+    'nothing but the assessment clock and the observation differs')
   // The terms the deduplication signature ACTUALLY consumes, compared directly.
   // `tenantHealth.data.freshnessStatus` is a DIFFERENT derivation — tenant-health
   // computes it over the health resource registry, while the signature reads
@@ -1270,4 +1401,108 @@ test('the saved payload adds only the bounded audit summary to the existing proj
     'riskyIdentityCount', 'microsoftRiskSummary', 'attention', 'syncFreshness']) {
     assert.ok(field in payload, `the saved payload must preserve ${field}`)
   }
+})
+
+// ---------------------------------------------------------------------------
+// HAW-70 serving boundary: BOTH representations, through the real list service
+//
+// `mapTenant` spreads the health projection into the top level AND names it
+// under `tenantHealth`. The first serving gate replaced only the nested copy,
+// so a refused publication still returned a reassuring top-level HEALTHY to
+// every caller reading the legacy fields. A pure test of the nested helper
+// cannot see that: it has to be the actual response.
+// ---------------------------------------------------------------------------
+
+/** Every key the health projection contributes to BOTH representations. */
+const healthKeys = (row: any): string[] =>
+  Object.keys(row.tenantHealth).filter(key => key !== 'sourceAuthority')
+
+function assertRepresentationsAgree(row: any, context: string) {
+  for (const key of healthKeys(row)) {
+    assert.deepEqual(row[key], row.tenantHealth[key],
+      `${context}: top-level ${key} disagrees with the nested projection`)
+  }
+  // The verdict is carried by both as well, so a legacy caller can see it.
+  assert.deepEqual(row.sourceAuthority, row.tenantHealth.sourceAuthority, context)
+}
+
+for (const scenario of [
+  { name: 'missing authority', options: { unauthorized: [QUIET] }, reason: 'SOURCE_UNAUTHORIZED' },
+  { name: 'superseded source', options: { appendAfterCapture: 1n }, reason: 'SOURCE_SUPERSEDED' },
+  { name: 'publication error', options: { publicationFails: true }, reason: 'PUBLICATION_UNAVAILABLE' },
+] as const) {
+  test(`HAW-70 the list response gates BOTH representations: ${scenario.name}`, async () => {
+    const healthy = harness({ tenants: [tenantRow(QUIET)] })
+    const at = { now: () => NOW }
+    const baseline = (await healthy.service.listForIdentity(identity, at)).tenants[0]!
+    // The fixture must start from a CONFIRMED CURRENT, reassuring result, or
+    // the demotion below proves nothing.
+    assert.equal((baseline as any).sourceAuthority.current, true)
+    assertRepresentationsAgree(baseline, 'baseline')
+
+    const h = harness({ tenants: [tenantRow(QUIET)], ...scenario.options })
+    const row = (await h.service.listForIdentity(identity, at)).tenants[0]! as any
+    assert.equal(row.tenantHealth.sourceAuthority.current, false, scenario.name)
+    assert.equal(row.tenantHealth.sourceAuthority.reason, scenario.reason)
+    // THE GAP THIS CLOSES. Both representations are demoted, and neither can
+    // say healthy.
+    assert.notEqual(row.overallStatus, 'HEALTHY', `${scenario.name}: top-level status`)
+    assert.notEqual(row.legacyHealthStatus, 'healthy', `${scenario.name}: legacy field`)
+    assert.notEqual(row.tenantHealth.overallStatus, 'HEALTHY')
+    assert.notEqual(row.tenantHealth.legacyHealthStatus, 'healthy')
+    assertRepresentationsAgree(row, scenario.name)
+    // The limitation reaches the top-level attention list too, exactly once.
+    assert.equal(row.attention.filter((item: any) => item.key === 'evidence-source-authority').length,
+      1, `${scenario.name}: top-level attention`)
+    // Neighbouring fields are untouched: this is a health gate, not a fence on
+    // the whole response.
+    assert.equal(row.id, baseline.id)
+    assert.deepEqual(row.collectionReadiness, (baseline as any).collectionReadiness)
+    assert.equal(row.licenseCount, (baseline as any).licenseCount)
+    assert.deepEqual(row.organization, (baseline as any).organization)
+  })
+}
+
+test('HAW-70 a mutation in the capture-to-read gap makes the response report itself not current', async () => {
+  // THE ORDERING DEFECT, from the caller's side. With the capture taken after
+  // this request's own writes and before the final input read, a writer that
+  // commits in that gap makes the captured version stale relative to the inputs
+  // that were read -- and that must surface as NOT CURRENT rather than as
+  // calculated health labelled with a version it does not describe.
+  const h = harness({ tenants: [tenantRow(QUIET)], appendAfterCapture: 2n })
+  const row = (await h.service.listForIdentity(identity, { now: () => NOW })).tenants[0]! as any
+  assert.equal(row.tenantHealth.sourceAuthority.current, false)
+  assert.equal(row.tenantHealth.sourceAuthority.reason, 'SOURCE_SUPERSEDED')
+  assert.notEqual(row.overallStatus, 'HEALTHY')
+  // The evaluation is still RECORDED, tagged with the version it was computed
+  // from, so the gap costs currency and not evidence.
+  assert.equal(h.writes.length, 1)
+  assert.equal(h.writes[0].observationSequence !== null, true)
+  assert.equal(h.writes[0].sourceIncarnation !== null, true)
+})
+
+test('HAW-70 the capture precedes the final input read on every single-tenant path', () => {
+  // The order is enforced in ONE helper, so this is a structural control over
+  // that helper rather than over six call sites. Three paths previously read
+  // their input inside the statement that wrote it and captured afterwards --
+  // two of them marking the USERS sync state in between -- which labelled
+  // pre-write inputs with the post-write version.
+  const source = readFileSync(new URL('./tenants.service.ts', import.meta.url), 'utf8')
+  const helper = source.slice(source.indexOf('private async captureThenServe('))
+  const body = helper.slice(0, helper.indexOf('\n  }'))
+  const capture = body.indexOf('this.captureOneObservation(')
+  const read = body.indexOf('customerTenant.findUniqueOrThrow(')
+  const serve = body.indexOf('this.serveTenant(')
+  assert.ok(capture >= 0 && read >= 0 && serve >= 0, 'the helper must capture, read and serve')
+  assert.ok(capture < read, 'the capture must precede the final input read')
+  assert.ok(read < serve, 'and the read must precede the serving')
+  // Exactly one place captures, and exactly one place maps, so a call site
+  // cannot reintroduce the wrong order.
+  assert.equal((source.match(/this\.captureOneObservation\(/g) ?? []).length, 1)
+  assert.equal((source.match(/this\.mapTenant\(/g) ?? []).length, 1)
+  // All six single-tenant paths go through the helper, and none of them still
+  // passes a separately captured observation.
+  assert.equal((source.match(/this\.captureThenServe\(/g) ?? []).length, 6)
+  // And the served projection is spread over the top level as well as named.
+  assert.match(source, /return \{ \.\.\.row, \.\.\.served, tenantHealth: served \}/)
 })
