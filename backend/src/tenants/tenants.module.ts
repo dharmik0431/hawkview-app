@@ -15,6 +15,8 @@ import { IdentityRiskModule } from '../identity-risk/identity-risk.module.js'
 import { SecurityRequirementsController } from '../security-requirements/security-requirements.controller.js'
 import { SecurityRequirementsService } from '../security-requirements/security-requirements.service.js'
 import { BaselineLibraryController } from '../security-requirements/baseline-library.controller.js'
+import { PrismaService } from '../prisma/prisma.service.js'
+import { TenantHealthReconciliationGate } from './tenant-health-reconciliation-gate.js'
 
 @Module({
   imports: [
@@ -33,6 +35,14 @@ import { BaselineLibraryController } from '../security-requirements/baseline-lib
     IpGeolocationService,
     M365ManagementActivityService,
     SecurityRequirementsService,
+    {
+      // HAW-70 complete reconciliation gate, wired INACTIVE: `ready()` answers
+      // true without touching the database, exactly c65467f's behaviour.
+      // Enforcement is a separate, reviewed change.
+      provide: TenantHealthReconciliationGate,
+      useFactory: (prisma: PrismaService) => new TenantHealthReconciliationGate(prisma, { mode: 'inactive' }),
+      inject: [PrismaService],
+    },
   ],
 })
 export class TenantsModule {}

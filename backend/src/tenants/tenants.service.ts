@@ -7,6 +7,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common'
 import { captureConnectionVerification, publishConnectionVerification, publishCapturedConnectionRefresh, type VerificationPublication } from './connection-verification-store.js'
@@ -37,6 +38,11 @@ import {
   type SourceObservation,
 } from './tenant-health-source-publication.js'
 import { serveTenantHealth, type ServedTenantHealth } from './tenant-health-serving.js'
+import {
+  INACTIVE_RECONCILIATION_GATE,
+  TenantHealthReconciliationGate,
+  type ReconciliationReadiness,
+} from './tenant-health-reconciliation-gate.js'
 import { TenantFleetCollector, TenantFleetEmission, type TenantFleetSink, type TenantFleetSlot } from './tenant-fleet-response.js'
 import { CapturedVerificationCredentialsUnavailable, CustomerVerificationCredentialsUnavailable, MicrosoftConsentService } from '../microsoft/microsoft-consent.service.js'
 import { issueConsentOperation, claimConsentOperation, finishConsentOperation, type ConsentOperationKey, type ConsentTerminal, type PreparedConsentResult } from '../microsoft/consent-operation-store.js'
@@ -259,7 +265,13 @@ export class TenantsService {
     @Inject(MicrosoftConsentService)
     private readonly microsoftConsent: MicrosoftConsentService,
     @Inject(NotificationsService)
-    private readonly notifications: NotificationsService
+    private readonly notifications: NotificationsService,
+    // HAW-70: no source observation is captured, so no evaluation can be
+    // served as current, until the complete historical reconciliation is
+    // verified. Optional so every existing construction keeps c65467f's
+    // behaviour; the module wires it in `inactive` mode.
+    @Optional() @Inject(TenantHealthReconciliationGate)
+    private readonly reconciliationGate: ReconciliationReadiness = INACTIVE_RECONCILIATION_GATE,
   ) {}
 
   getMicrosoftAccessContract() {
@@ -1069,12 +1081,16 @@ export class TenantsService {
     //
     // A capture failure must not make the tenant list unavailable. Every scope
     // then publishes as untagged untrusted history, which is the same outcome
-    // as a scope with no authority row.
+    // as a scope with no authority row. Before the HAW-70 reconciliation is
+    // verified nothing is captured at all, with the same outcome: decided
+    // BEFORE capture, so no pre-reconciliation observation can become current.
     let observations: ReadonlyMap<string, SourceObservation> = new Map()
     try {
-      observations = await captureSourceObservations({
-        query: (sql, params) => this.prisma.$queryRawUnsafe<unknown[]>(sql, ...params) as Promise<never[]>,
-      }, organizationIds)
+      if (await this.reconciliationGate.ready()) {
+        observations = await captureSourceObservations({
+          query: (sql, params) => this.prisma.$queryRawUnsafe<unknown[]>(sql, ...params) as Promise<never[]>,
+        }, organizationIds)
+      }
     } catch (error) {
       this.logger.warn(`Tenant health source observation capture was unusable: ${
         error instanceof Error ? error.message : 'unknown error'}`)
@@ -1174,6 +1190,8 @@ export class TenantsService {
     scope: { organizationId: string; customerTenantId: string },
   ): Promise<SourceObservation | null> {
     try {
+      // Unverified HAW-70 reconciliation: served as unconfirmed, like a capture failure.
+      if (!(await this.reconciliationGate.ready())) return null
       return await captureSourceObservation(this.publicationQuery(), scope)
     } catch (error) {
       this.logger.warn(`Tenant health source observation capture was unusable: ${

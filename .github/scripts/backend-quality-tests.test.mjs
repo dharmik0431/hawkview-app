@@ -20,7 +20,8 @@ const paths = entries => entries.map(entry => entry.path);
 test('partition is the complete disjoint discovery, including the nonstandard real-PG file', () => {
   const entries = fixtureEntries();
   const plan = planTests(entries, paths(entries).reverse());
-  assert.equal(plan.database.length, 50);
+  assert.equal(plan.database.length, 51);
+  assert.ok(plan.database.includes('src/tenants/tenant-health-complete-reconciliation.database-integration.test.ts'));
   assert.ok(plan.database.includes('src/tenants/tenant-health-source-authority.database-integration.test.ts'));
   assert.ok(plan.database.includes('src/tenants/tenant-health-mixed-version.database-integration.test.ts'));
   assert.ok(plan.database.includes('src/tenants/tenant-health-rollout-revert.database-integration.test.ts'));
